@@ -1,0 +1,254 @@
+//! Provider abstraction: Gemini / Codex / Claude sign-in, models and usage.
+
+pub mod claude;
+pub mod codex;
+pub mod gemini;
+pub mod oauth;
+
+use std::sync::mpsc::Receiver;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderKind {
+    Gemini,
+    Codex,
+    Claude,
+}
+
+impl ProviderKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProviderKind::Gemini => "Gemini",
+            ProviderKind::Codex => "Codex",
+            ProviderKind::Claude => "Claude",
+        }
+    }
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::Codex => "codex",
+            ProviderKind::Claude => "claude",
+        }
+    }
+
+    pub fn all() -> [ProviderKind; 3] {
+        [ProviderKind::Gemini, ProviderKind::Codex, ProviderKind::Claude]
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "gemini" => Some(ProviderKind::Gemini),
+            "codex" => Some(ProviderKind::Codex),
+            "claude" => Some(ProviderKind::Claude),
+            _ => None,
+        }
+    }
+}
+
+/// A model exposed by a provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+}
+
+/// Quota / usage snapshot for a provider account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageInfo {
+    pub plan: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<String>,
+    pub detail: String,
+}
+
+/// Unified chat request used by the AI downloader.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub prompt: String,
+    pub model: String,
+}
+
+/// Unified chat response.
+#[derive(Debug, Clone, Default)]
+pub struct ChatResponse {
+    pub text: String,
+    pub usage: UsageInfo,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Events emitted while a login is in progress.
+#[derive(Debug, Clone)]
+pub enum LoginEvent {
+    Started { kind: ProviderKind },
+    OpenedBrowser { url: String },
+    Waiting,
+    Done {
+        kind: ProviderKind,
+        ok: bool,
+        message: String,
+        account: Option<crate::settings::ProviderAccount>,
+    },
+}
+
+/// Shared handle used by the UI to drive background work.
+pub struct LoginHandle {
+    pub events: Receiver<LoginEvent>,
+}
+
+/// Kick off a browser login for the given provider in a background thread.
+pub fn start_login(kind: ProviderKind) -> LoginHandle {
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let _ = tx.send(LoginEvent::Started { kind });
+        let result = match kind {
+            ProviderKind::Gemini => gemini::login(&tx),
+            ProviderKind::Codex => codex::login(&tx),
+            ProviderKind::Claude => claude::login(&tx),
+        };
+        match result {
+            Ok(account) => {
+                let _ = tx.send(LoginEvent::Done {
+                    kind,
+                    ok: true,
+                    message: format!("{} 로그인 완료", kind.label()),
+                    account: Some(account),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(LoginEvent::Done {
+                    kind,
+                    ok: false,
+                    message: e,
+                    account: None,
+                });
+            }
+        }
+    });
+
+    LoginHandle { events: rx }
+}
+
+/// Refresh an expired access token (if the provider supports it).
+pub fn refresh_token(kind: ProviderKind, account: &mut crate::settings::ProviderAccount) -> bool {
+    match kind {
+        ProviderKind::Gemini => gemini::refresh(account),
+        ProviderKind::Codex => codex::refresh(account),
+        ProviderKind::Claude => claude::refresh(account),
+    }
+}
+
+/// Fetch the list of available models for an account.
+pub fn list_models(kind: ProviderKind, account: &crate::settings::ProviderAccount) -> Vec<ModelInfo> {
+    match kind {
+        ProviderKind::Gemini => gemini::list_models(account),
+        ProviderKind::Codex => codex::list_models(account),
+        ProviderKind::Claude => claude::list_models(account),
+    }
+}
+
+/// Fetch usage / quota information for an account.
+pub fn fetch_usage(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+) -> Result<UsageInfo, String> {
+    match kind {
+        ProviderKind::Gemini => gemini::fetch_usage(account),
+        ProviderKind::Codex => codex::fetch_usage(account),
+        ProviderKind::Claude => claude::fetch_usage(account),
+    }
+}
+
+/// Send a chat completion request.
+pub fn chat(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: ChatRequest,
+) -> Result<ChatResponse, String> {
+    match kind {
+        ProviderKind::Gemini => gemini::chat(account, request),
+        ProviderKind::Codex => codex::chat(account, request),
+        ProviderKind::Claude => claude::chat(account, request),
+    }
+}
+
+/// Ask the provider to pick one song out of a candidate list and return its URL.
+pub fn pick_song(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    keyword: &str,
+    candidates: &[(String, String)],
+) -> Result<String, String> {
+    if candidates.is_empty() {
+        return Err("검색 결과가 없습니다.".into());
+    }
+
+    let listing = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (title, url))| format!("{}. {} | {}", i + 1, title, url))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let prompt = format!(
+        "다음은 YouTube 검색 결과 목록입니다.\n{listing}\n\n\
+         키워드: \"{keyword}\"\n\n\
+         이 중 노래 한 곡(플레이리스트/모음집 제외)을 고르고, \
+         반드시 소수점 없이 JSON만 출력하세요: {{\"index\": 숫자}}"
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let text = response.text.trim();
+    let json = oauth::url_decode(text);
+    if let Some(index) = extract_index(&json) {
+        if index >= 1 && index <= candidates.len() {
+            return Ok(candidates[index - 1].1.clone());
+        }
+    }
+
+    // Fallback: ask the model for the raw URL.
+    if let Some(url) = extract_url(&json) {
+        if candidates.iter().any(|(_, u)| u == &url) {
+            return Ok(url);
+        }
+    }
+
+    Err("모델이 곡을 선택하지 못했습니다.".into())
+}
+
+fn extract_index(text: &str) -> Option<usize> {
+    let cleaned = text.replace('{', " {").replace('}', " } ");
+    for token in cleaned.split_whitespace() {
+        let token = token.trim_matches(|c: char| !c.is_ascii_digit());
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(v) = token.parse::<usize>() {
+            if v > 0 && v < 1000 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn extract_url(text: &str) -> Option<String> {
+    let cleaned = text.trim();
+    let start = cleaned.find("http")?;
+    let rest = &cleaned[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+        .unwrap_or(rest.len());
+    Some(rest[..end].trim().to_string())
+}

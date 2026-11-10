@@ -1,0 +1,666 @@
+//! YT MP3 (Rust) - light and fast desktop player / downloader.
+
+// Some helper APIs are kept for upcoming features (metadata parsing, extra
+// provider endpoints, ...).
+#![allow(dead_code)]
+
+mod converter;
+mod library;
+mod player;
+mod providers;
+mod settings;
+mod ui;
+mod updater;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use converter::{Job, JobMode, JobOptions, JobStatus, QueueEvent};
+use player::Player;
+use providers::{LoginEvent, ProviderKind};
+use settings::Settings;
+use updater::UpdateState;
+
+use ui::ai_tab::{AiAction, AiTabState, AiTabView};
+use ui::common;
+use ui::convert_tab::{ConvertAction, ConvertTabState, ConvertTabView};
+use ui::player_tab::{PlayerTabState, PlayerTabView};
+use ui::settings_tab::{SettingsAction, SettingsTabState, SettingsTabView};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Player,
+    Convert,
+    Ai,
+    Settings,
+}
+
+/// Messages produced by background workers.
+enum WorkerMessage {
+    Queue(QueueEvent),
+    Usage(String, String),
+    AiPicked(String, Result<String, String>),
+}
+
+struct YtMp3App {
+    tab: Tab,
+    settings: Settings,
+    player: Player,
+    tracks: Vec<library::Track>,
+    tree: library::FolderNode,
+    jobs: Vec<Job>,
+    next_job_id: usize,
+    worker_tx: std::sync::mpsc::Sender<WorkerMessage>,
+    worker_rx: std::sync::mpsc::Receiver<WorkerMessage>,
+    cancel_flags: HashMap<usize, Arc<Mutex<bool>>>,
+    player_tab: PlayerTabState,
+    convert_tab: ConvertTabState,
+    ai_tab: AiTabState,
+    settings_tab: SettingsTabState,
+    update_state: UpdateState,
+    login_handle: Option<providers::LoginHandle>,
+    models_by_account: Vec<(String, Vec<(String, String)>)>,
+    usage_by_account: Vec<(String, String)>,
+    toast: Option<(String, bool, Instant)>,
+}
+
+impl YtMp3App {
+    fn new(settings: Settings) -> Result<Self, String> {
+        let player = Player::new()?;
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let tracks = library::scan(&settings.audio_root());
+        let tree = library::build_tree(&settings.audio_root(), &tracks);
+
+        Ok(Self {
+            tab: Tab::Player,
+            settings,
+            player,
+            tracks,
+            tree,
+            jobs: Vec::new(),
+            next_job_id: 1,
+            worker_tx,
+            worker_rx,
+            cancel_flags: HashMap::new(),
+            player_tab: PlayerTabState::default(),
+            convert_tab: ConvertTabState::default(),
+            ai_tab: AiTabState::default(),
+            settings_tab: SettingsTabState::default(),
+            update_state: UpdateState {
+                current_version: updater::current_version(),
+                ..Default::default()
+            },
+            login_handle: None,
+            models_by_account: Vec::new(),
+            usage_by_account: Vec::new(),
+            toast: None,
+        })
+    }
+
+    fn show_toast(&mut self, message: &str, error: bool) {
+        self.toast = Some((message.to_string(), error, Instant::now()));
+    }
+
+    fn reload_library(&mut self) {
+        self.tracks = library::scan(&self.settings.audio_root());
+        self.tree = library::build_tree(&self.settings.audio_root(), &self.tracks);
+    }
+
+    fn deps_ready(&self) -> bool {
+        converter::ytdlp_path(&self.settings.ytdlp_path).is_some()
+            && converter::ffmpeg_path(&self.settings.ffmpeg_path).is_some()
+    }
+
+    fn start_jobs(&mut self, urls: &[String], mode: JobMode) {
+        let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
+            self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
+            return;
+        };
+        let ffmpeg = converter::ffmpeg_path(&self.settings.ffmpeg_path);
+        let save_path = match mode {
+            JobMode::Audio => self.settings.audio_root(),
+            JobMode::Video => self.settings.video_root(),
+        };
+        let base_options = JobOptions {
+            mode,
+            quality: self.convert_tab.quality.clone(),
+            format: self.convert_tab.format.clone(),
+            video_quality: self.convert_tab.video_quality.clone(),
+            video_format: self.convert_tab.video_format.clone(),
+            save_path: save_path.clone(),
+        };
+
+        for url in urls {
+            let id = self.next_job_id;
+            self.next_job_id += 1;
+            self.jobs.push(Job {
+                id,
+                url: url.clone(),
+                title: url.clone(),
+                status: JobStatus::Waiting,
+                percent: 0.0,
+                eta: String::new(),
+                file_path: String::new(),
+                options: base_options.clone(),
+            });
+
+            let cancel = Arc::new(Mutex::new(false));
+            self.cancel_flags.insert(id, cancel.clone());
+            let tx = self.worker_tx.clone();
+            let url = url.clone();
+            let ytdlp = ytdlp.clone();
+            let ffmpeg = ffmpeg.clone();
+            let options = base_options.clone();
+            std::thread::spawn(move || {
+                let (job_tx, job_rx) = std::sync::mpsc::channel::<QueueEvent>();
+                let worker = tx.clone();
+                let forwarder = std::thread::spawn(move || {
+                    while let Ok(event) = job_rx.recv() {
+                        if worker.send(WorkerMessage::Queue(event)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                converter::run_job(
+                    id,
+                    &url,
+                    &options,
+                    &ytdlp,
+                    ffmpeg.as_deref(),
+                    job_tx.clone(),
+                    cancel,
+                );
+                drop(job_tx);
+                let _ = forwarder.join();
+            });
+        }
+    }
+
+    fn poll_workers(&mut self) {
+        while let Ok(message) = self.worker_rx.try_recv() {
+            match message {
+                WorkerMessage::Queue(event) => {
+                    if event.id == usize::MAX {
+                        continue;
+                    }
+                    let status = event.status.clone();
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == event.id) {
+                        job.status = status.clone();
+                        job.percent = event.percent;
+                        job.eta = event.eta.clone();
+                        if !event.title.is_empty() {
+                            job.title = event.title.clone();
+                        }
+                        if !event.file_path.is_empty() {
+                            job.file_path = event.file_path.clone();
+                        }
+                    }
+                    if status == JobStatus::Done {
+                        self.reload_library();
+                    }
+                }
+                WorkerMessage::Usage(id, text) => {
+                    self.usage_by_account.retain(|(uid, _)| uid != &id);
+                    self.usage_by_account.push((id, text));
+                }
+                WorkerMessage::AiPicked(keyword, result) => {
+                    self.ai_tab.busy = false;
+                    match result {
+                        Ok(url) => {
+                            self.ai_tab.last_picked = url.clone();
+                            self.ai_tab.status = format!("{} 곡 선택 완료 · 다운로드 시작", keyword);
+                            self.start_jobs(&[url], JobMode::Audio);
+                        }
+                        Err(e) => {
+                            let message = format!("AI 검색 실패: {e}");
+                            self.ai_tab.status = message.clone();
+                            self.show_toast(&message, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_login(&mut self) {
+        // Take the handle out so we are not holding an immutable borrow of self
+        // while we mutate the account list.
+        let Some(handle) = self.login_handle.take() else {
+            return;
+        };
+        let handle = Some(handle);
+
+        loop {
+            let event = match handle
+                .as_ref()
+                .and_then(|h| h.events.try_recv().ok())
+            {
+                Some(e) => e,
+                None => break,
+            };
+            match event {
+                LoginEvent::Started { kind } => {
+                    self.settings_tab.login_message = format!("{} 로그인 중...", kind.label());
+                    self.settings_tab.pending_login = Some(kind);
+                }
+                LoginEvent::OpenedBrowser { .. } => {
+                    self.settings_tab.login_message = "브라우저에서 로그인을 완료해주세요.".into();
+                }
+                LoginEvent::Waiting => {
+                    self.settings_tab.login_message = "로그인 대기 중...".into();
+                }
+                LoginEvent::Done {
+                    kind,
+                    ok,
+                    message,
+                    account,
+                } => {
+                    self.settings_tab.pending_login = None;
+                    self.settings_tab.login_message = message.clone();
+                    if ok {
+                        if let Some(mut account) = account {
+                            let existing = self
+                                .settings
+                                .accounts
+                                .iter()
+                                .any(|a| a.id == account.id);
+                            if !existing {
+                                account.id = format!(
+                                    "{}:{}",
+                                    kind.slug(),
+                                    providers::oauth::base64_url_encode(account.account.as_bytes())
+                                );
+                            }
+                            self.settings.accounts.push(account);
+                            let _ = self.settings.save();
+                            self.refresh_models();
+                            self.show_toast("로그인 완료", false);
+                        }
+                    } else {
+                        self.show_toast(&message, true);
+                    }
+                }
+            }
+        }
+
+        self.login_handle = handle;
+    }
+
+    fn refresh_models(&mut self) {
+        let mut result = Vec::new();
+        for account in &self.settings.accounts {
+            let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+                continue;
+            };
+            let models = providers::list_models(kind, account)
+                .into_iter()
+                .map(|m| (m.id, m.label))
+                .collect::<Vec<_>>();
+            result.push((account.id.clone(), models));
+        }
+        self.models_by_account = result;
+    }
+
+    fn refresh_usage(&mut self, account_id: &str) {
+        let Some(account) = self.settings.account(account_id).cloned() else {
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            return;
+        };
+        let tx = self.worker_tx.clone();
+        let id = account_id.to_string();
+        std::thread::spawn(move || {
+            let text = match providers::fetch_usage(kind, &account) {
+                Ok(info) => {
+                    let mut parts = vec![info.plan.clone()];
+                    if let Some(pct) = info.used_percent {
+                        parts.push(format!("사용률 {:.0}%", pct));
+                    }
+                    if let Some(reset) = &info.resets_at {
+                        parts.push(reset.clone());
+                    }
+                    if !info.detail.is_empty() {
+                        parts.push(info.detail.clone());
+                    }
+                    parts.join(" · ")
+                }
+                Err(e) => format!("사용량 조회 실패: {e}"),
+            };
+            let _ = tx.send(WorkerMessage::Usage(id, text));
+        });
+    }
+
+    /// Refresh OAuth access tokens that are about to expire.
+    fn refresh_expiring_tokens(&mut self) {
+        let now = updater::now_secs();
+        let mut changed = false;
+
+        for account in self.settings.accounts.iter_mut() {
+            if !account.is_logged_in() {
+                continue;
+            }
+            if account.expires_at > now + 120 {
+                continue;
+            }
+            let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+                continue;
+            };
+            if providers::refresh_token(kind, account) {
+                changed = true;
+            }
+        }
+
+        if changed {
+            let _ = self.settings.save();
+        }
+    }
+
+    fn start_ai_search(&mut self, keyword: &str, limit: u32) {
+        let Some(account) = self.settings.default_account().cloned() else {
+            self.show_toast("연결된 AI 계정이 없습니다.", true);
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            self.show_toast("지원하지 않는 계정입니다.", true);
+            return;
+        };
+        let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
+            self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
+            return;
+        };
+
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "YouTube 검색 중...".into();
+
+        let keyword = keyword.to_string();
+        let limit = limit as usize;
+        let tx = self.worker_tx.clone();
+        let account_model = if self.ai_tab.selected_model.is_empty() {
+            account.model.clone()
+        } else {
+            self.ai_tab.selected_model.clone()
+        };
+
+        std::thread::spawn(move || {
+            let candidates = converter::search_youtube(&ytdlp, &keyword, limit);
+            if candidates.is_empty() {
+                let _ = tx.send(WorkerMessage::AiPicked(
+                    keyword,
+                    Err("검색 결과가 없습니다.".into()),
+                ));
+                return;
+            }
+
+            let mut account = account;
+            if !account_model.is_empty() {
+                account.model = account_model;
+            }
+            let picked = providers::pick_song(kind, &account, &keyword, &candidates);
+            let _ = tx.send(WorkerMessage::AiPicked(keyword, picked));
+        });
+    }
+
+    fn check_update(&mut self) {
+        self.update_state.checking = true;
+        self.update_state.error.clear();
+        self.update_state.message = "업데이트 확인 중...".into();
+
+        match updater::fetch_latest() {
+            Ok((version, url, assets)) => {
+                self.update_state.latest_version = version.clone();
+                self.update_state.release_url = url;
+                self.update_state.update_available =
+                    updater::is_newer(&version, &self.update_state.current_version);
+                self.update_state.message = if self.update_state.update_available {
+                    format!("새 버전 {version} 을 사용할 수 있습니다.")
+                } else {
+                    "최신 버전입니다.".into()
+                };
+                if self.update_state.update_available {
+                    if let Some(asset) = updater::pick_asset(&assets).cloned() {
+                        self.update_state.asset = Some(asset);
+                    }
+                }
+            }
+            Err(e) => {
+                self.update_state.error = e;
+                self.update_state.message = "업데이트 확인 실패".into();
+            }
+        }
+        self.update_state.checking = false;
+        self.settings.last_update_check_at = updater::now_secs();
+        let _ = self.settings.save();
+    }
+
+    fn save(&mut self) {
+        let _ = self.settings.save();
+    }
+
+    /// Download the new release and replace the running executable.
+    fn apply_update(&mut self) {
+        let Some(asset) = self.update_state.asset.clone() else {
+            self.show_toast("설치할 업데이트 파일이 없습니다.", true);
+            return;
+        };
+        self.update_state.message = "새 버전을 다운로드하는 중...".into();
+        std::thread::spawn(move || {
+            let _ = updater::download_and_apply(&asset);
+        });
+    }
+}
+
+impl eframe::App for YtMp3App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.player.tick();
+        self.poll_workers();
+        self.poll_login();
+        self.refresh_expiring_tokens();
+
+        // Background work is polled from a timer so the UI stays responsive.
+        ctx.request_repaint_after(Duration::from_millis(200));
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("YT MP3");
+                ui.separator();
+                let tabs = [
+                    (Tab::Player, "🎵 플레이어"),
+                    (Tab::Convert, "⬇️ 변환"),
+                    (Tab::Ai, "AI 다운로더"),
+                    (Tab::Settings, "⚙️ 설정"),
+                ];
+                for (tab, label) in tabs {
+                    if ui.selectable_label(self.tab == tab, label).clicked() {
+                        self.tab = tab;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(format!("v{}", self.update_state.current_version));
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Player => {
+                let queue = self.tracks.clone();
+                let mut view = PlayerTabView {
+                    tracks: &self.tracks,
+                    tree: &self.tree,
+                    player: &mut self.player,
+                    state: &mut self.player_tab,
+                    queue,
+                    on_open_folder: &self.settings.audio_root(),
+                };
+                view.show(ui);
+            }
+            Tab::Convert => {
+                let deps_ready = self.deps_ready();
+                let mut view = ConvertTabView {
+                    state: &mut self.convert_tab,
+                    jobs: &self.jobs,
+                    deps_ready,
+                };
+                for action in view.show(ui) {
+                    match action {
+                        ConvertAction::Convert(urls, mode) => self.start_jobs(&urls, mode),
+                        ConvertAction::Cancel(id) => {
+                            if let Some(flag) = self.cancel_flags.get(&id) {
+                                if let Ok(mut guard) = flag.lock() {
+                                    *guard = true;
+                                }
+                            }
+                        }
+                        ConvertAction::Clear => {
+                            self.jobs.clear();
+                            self.cancel_flags.clear();
+                        }
+                    }
+                }
+            }
+            Tab::Ai => {
+                let accounts = self
+                    .settings
+                    .accounts
+                    .iter()
+                    .map(|a| (a.id.clone(), a.name.clone(), a.is_logged_in()))
+                    .collect::<Vec<_>>();
+                let models = self
+                    .models_by_account
+                    .iter()
+                    .find(|(id, _)| *id == self.ai_tab.selected_account)
+                    .map(|(_, list)| list.clone())
+                    .unwrap_or_default();
+                let mut view = AiTabView {
+                    state: &mut self.ai_tab,
+                    accounts,
+                    models,
+                };
+                for action in view.show(ui) {
+                    match action {
+                        AiAction::Search(keyword, limit) => self.start_ai_search(&keyword, limit),
+                        AiAction::RefreshUsage => {
+                            let id = self.settings.default_account().map(|a| a.id.clone());
+                            if let Some(id) = id {
+                                self.refresh_usage(&id);
+                            }
+                        }
+                    }
+                }
+            }
+            Tab::Settings => {
+                let mut view = SettingsTabView {
+                    state: &mut self.settings_tab,
+                    accounts: &self.settings.accounts,
+                    default_account_id: &self.settings.default_account_id,
+                    music_path: &mut self.settings.music_path,
+                    video_path: &mut self.settings.video_path,
+                    auto_update: &mut self.settings.auto_update_enabled,
+                    update_state: &self.update_state,
+                    models_by_account: &self.models_by_account,
+                    usage_by_account: &self.usage_by_account,
+                };
+                for action in view.show(ui) {
+                    match action {
+                        SettingsAction::Login(kind) => {
+                            self.settings_tab.pending_login = Some(kind);
+                            self.login_handle = Some(providers::start_login(kind));
+                        }
+                        SettingsAction::Logout(id) => {
+                            if let Some(account) = self.settings.account_mut(&id) {
+                                account.access_token.clear();
+                                account.refresh_token.clear();
+                                account.expires_at = 0;
+                            }
+                            self.save();
+                        }
+                        SettingsAction::Delete(id) => {
+                            self.settings.accounts.retain(|a| a.id != id);
+                            if self.settings.default_account_id == id {
+                                self.settings.default_account_id = self
+                                    .settings
+                                    .accounts
+                                    .iter()
+                                    .find(|a| a.is_logged_in())
+                                    .map(|a| a.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            self.models_by_account.retain(|(aid, _)| *aid != id);
+                            self.usage_by_account.retain(|(aid, _)| *aid != id);
+                            self.save();
+                        }
+                        SettingsAction::SetDefault(id) => {
+                            self.settings.default_account_id = id;
+                            self.save();
+                        }
+                        SettingsAction::SetModel(id, model) => {
+                            if let Some(account) = self.settings.account_mut(&id) {
+                                account.model = model;
+                            }
+                            self.save();
+                        }
+                        SettingsAction::RefreshUsage(id) => self.refresh_usage(&id),
+                        SettingsAction::CheckUpdate => self.check_update(),
+                        SettingsAction::ApplyUpdate => self.apply_update(),
+                        SettingsAction::PickFolder(audio) => {
+                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                let path = path.to_string_lossy().to_string();
+                                if audio {
+                                    self.settings.music_path = path;
+                                } else {
+                                    self.settings.video_path = path;
+                                }
+                                self.save();
+                                self.reload_library();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some((message, error, at)) = self.toast.clone() {
+            if at.elapsed() < Duration::from_secs(4) {
+                let color = if error {
+                    common::err_color()
+                } else {
+                    common::ok_color()
+                };
+                egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
+                    ui.label(egui::RichText::new(message).color(color));
+                });
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.volume = self.player.volume();
+        self.settings.last_track_path = self.player.current_path().to_string();
+        let _ = self.settings.save();
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let settings = Settings::load();
+    let mut options = eframe::NativeOptions::default();
+    options.viewport = options.viewport.clone().with_inner_size([1100.0, 720.0]);
+    options.viewport = options.viewport.with_min_inner_size([880.0, 600.0]);
+
+    eframe::run_native(
+        "YT MP3",
+        options,
+        Box::new(move |_cc| {
+            let app = YtMp3App::new(settings.clone()).map_err(|e| {
+                let error: Box<dyn std::error::Error + Send + Sync> =
+                    Box::new(std::io::Error::other(e));
+                error
+            })?;
+            Ok(Box::new(app))
+        }),
+    )
+}

@@ -1,0 +1,27 @@
+[package]
+name = "y2mp3-rust"
+version = "0.1.0"
+edition = "2021"
+description = "YT MP3 Converter (Rust / egui) - light and fast desktop audio player + downloader"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+rodio = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+dirs = "5"
+walkdir = "2"
+open = "5"
+rfd = "0.15"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+urlencoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
