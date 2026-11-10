@@ -43,7 +43,7 @@ enum Tab {
 enum WorkerMessage {
     Queue(QueueEvent),
     Usage(String, String),
-    AiPicked(String, Result<String, String>),
+    AiPicked(String, Result<(String, providers::UsageInfo, String), String>),
 }
 
 struct YtMp3App {
@@ -83,7 +83,7 @@ impl YtMp3App {
             _ => Tab::Player,
         };
 
-        Ok(Self {
+        let mut app = Self {
             tab,
             settings,
             player,
@@ -106,7 +106,11 @@ impl YtMp3App {
             models_by_account: Vec::new(),
             usage_by_account: Vec::new(),
             toast: None,
-        })
+        };
+
+        // Restore the model list for already signed-in accounts.
+        app.refresh_models();
+        Ok(app)
     }
 
     fn show_toast(&mut self, message: &str, error: bool) {
@@ -218,9 +222,20 @@ impl YtMp3App {
                 WorkerMessage::AiPicked(keyword, result) => {
                     self.ai_tab.busy = false;
                     match result {
-                        Ok(url) => {
+                        Ok((url, usage, model)) => {
                             self.ai_tab.last_picked = url.clone();
                             self.ai_tab.status = format!("{} 곡 선택 완료 · 다운로드 시작", keyword);
+                            self.apply_usage_info(&usage);
+                            // Remember the model that actually worked.
+                            if !model.is_empty() {
+                                if let Some(account) = self.settings.default_account_mut() {
+                                    if account.model != model {
+                                        account.model = model.clone();
+                                        let _ = self.settings.save();
+                                        self.refresh_models();
+                                    }
+                                }
+                            }
                             self.start_jobs(&[url], JobMode::Audio);
                         }
                         Err(e) => {
@@ -324,23 +339,22 @@ impl YtMp3App {
         let id = account_id.to_string();
         std::thread::spawn(move || {
             let text = match providers::fetch_usage(kind, &account) {
-                Ok(info) => {
-                    let mut parts = vec![info.plan.clone()];
-                    if let Some(pct) = info.used_percent {
-                        parts.push(format!("사용률 {:.0}%", pct));
-                    }
-                    if let Some(reset) = &info.resets_at {
-                        parts.push(reset.clone());
-                    }
-                    if !info.detail.is_empty() {
-                        parts.push(info.detail.clone());
-                    }
-                    parts.join(" · ")
-                }
+                Ok(info) => format_usage(&info),
                 Err(e) => format!("사용량 조회 실패: {e}"),
             };
             let _ = tx.send(WorkerMessage::Usage(id, text));
         });
+    }
+
+    /// Store usage information reported by a chat request.
+    fn apply_usage_info(&mut self, usage: &providers::UsageInfo) {
+        let Some(account) = self.settings.default_account() else {
+            return;
+        };
+        let id = account.id.clone();
+        let text = format_usage(usage);
+        self.usage_by_account.retain(|(uid, _)| uid != &id);
+        self.usage_by_account.push((id, text));
     }
 
     /// Refresh OAuth access tokens that are about to expire.
@@ -462,6 +476,32 @@ impl YtMp3App {
     }
 }
 
+/// Format a usage snapshot into a single readable line.
+fn format_usage(info: &providers::UsageInfo) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    if !info.plan.is_empty() {
+        parts.push(info.plan.clone());
+    }
+    if let Some(pct) = info.used_percent {
+        parts.push(format!("사용률 {pct:.0}%"));
+    }
+    if let Some(reset) = &info.resets_at {
+        if !reset.is_empty() {
+            parts.push(reset.clone());
+        }
+    }
+    if !info.detail.is_empty() {
+        parts.push(info.detail.clone());
+    }
+
+    if parts.is_empty() {
+        "사용량 정보 없음".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 impl eframe::App for YtMp3App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.tick();
@@ -547,6 +587,7 @@ impl eframe::App for YtMp3App {
                     state: &mut self.ai_tab,
                     accounts,
                     models,
+                    usage_by_account: &self.usage_by_account,
                 };
                 for action in view.show(ui) {
                     match action {

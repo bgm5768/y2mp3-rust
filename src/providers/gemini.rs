@@ -266,7 +266,10 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
         plan: "Google AI Studio".into(),
         used_percent: None,
         resets_at: None,
-        detail: format!("인증된 모델 {} 개", list_models(account).len()),
+        detail: format!(
+            "사용 가능 모델 {} 개 · 요청별 토큰만 집계됩니다",
+            list_models(account).len()
+        ),
     })
 }
 
@@ -316,10 +319,14 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
             plan: "Google AI Studio".into(),
             used_percent: None,
             resets_at: None,
-            detail: format!("입력 {} 토큰 · 출력 {} 토큰", usage.prompt_token_count, usage.candidates_token_count),
+            detail: format!(
+                "입력 {} 토큰 · 출력 {} 토큰",
+                usage.prompt_token_count, usage.candidates_token_count
+            ),
         },
         input_tokens: usage.prompt_token_count,
         output_tokens: usage.candidates_token_count,
+        model: model.to_string(),
     })
 }
 

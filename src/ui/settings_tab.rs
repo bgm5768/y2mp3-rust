@@ -6,6 +6,17 @@ use crate::providers::ProviderKind;
 use crate::settings::ProviderAccount;
 use crate::updater::UpdateState;
 
+/// Tooltip explaining what the usage column means.
+const USAGE_HELP: &str = "\
+사용량 안내
+
+• 사용률(%) : 해당 구독 한도(5시간 창 / 주간 창 등)를 얼마나 소모했는지
+• 초기화    : 한도가 다시 초기화될 때까지 남은 시간
+• 토큰      : 마지막 요청에서 사용한 입력·출력 토큰 수
+• 플랜      : 현재 구독 등급 (free / plus / pro ...)
+
+Codex(ChatGPT) 는 구독 사용량을 %로, Gemini/Claude 는 요청별 토큰을 표시합니다.";
+
 pub struct SettingsTabState {
     pub pending_login: Option<ProviderKind>,
     pub login_message: String,
@@ -84,7 +95,11 @@ impl SettingsTabView<'_> {
                     let logged = account.is_logged_in();
 
                     ui.label(RichText::new(&account.name).strong());
-                    ui.label(account.kind.clone());
+                    ui.label(
+                        ProviderKind::from_slug(&account.kind)
+                            .map(|k| k.label().to_string())
+                            .unwrap_or_else(|| account.kind.clone()),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(if logged { "로그인됨" } else { "로그인 필요" })
@@ -139,12 +154,13 @@ impl SettingsTabView<'_> {
                         .map(|(_, text)| text.clone())
                         .unwrap_or_else(|| {
                             if logged {
-                                "조회 안 함".to_string()
+                                "조회 안 함 (사용량 버튼을 누르세요)".to_string()
                             } else {
                                 "-".to_string()
                             }
                         });
-                    ui.label(usage_text);
+                    ui.label(usage_text)
+                        .on_hover_text(USAGE_HELP);
 
                     ui.horizontal(|ui| {
                         if logged {

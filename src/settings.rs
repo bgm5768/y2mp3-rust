@@ -168,6 +168,14 @@ impl Settings {
         self.accounts.iter().find(|a| a.is_logged_in())
     }
 
+    pub fn default_account_mut(&mut self) -> Option<&mut ProviderAccount> {
+        if self.default_account_id.is_empty() {
+            let index = self.accounts.iter().position(|a| a.is_logged_in())?;
+            return self.accounts.get_mut(index);
+        }
+        self.accounts.iter_mut().find(|a| a.id == self.default_account_id)
+    }
+
     pub fn accounts_of_kind(&self, kind: &str) -> Vec<&ProviderAccount> {
         self.accounts
             .iter()

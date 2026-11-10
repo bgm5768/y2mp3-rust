@@ -77,6 +77,9 @@ pub struct ChatResponse {
     pub usage: UsageInfo,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The model that actually served the request (may differ from the
+    /// requested one when the provider rejected it and we fell back).
+    pub model: String,
 }
 
 /// Events emitted while a login is in progress.
@@ -181,7 +184,7 @@ pub fn pick_song(
     account: &crate::settings::ProviderAccount,
     keyword: &str,
     candidates: &[(String, String)],
-) -> Result<String, String> {
+) -> Result<(String, UsageInfo, String), String> {
     if candidates.is_empty() {
         return Err("검색 결과가 없습니다.".into());
     }
@@ -213,14 +216,14 @@ pub fn pick_song(
     let json = oauth::url_decode(text);
     if let Some(index) = extract_index(&json) {
         if index >= 1 && index <= candidates.len() {
-            return Ok(candidates[index - 1].1.clone());
+            return Ok((candidates[index - 1].1.clone(), response.usage, response.model));
         }
     }
 
     // Fallback: ask the model for the raw URL.
     if let Some(url) = extract_url(&json) {
         if candidates.iter().any(|(_, u)| u == &url) {
-            return Ok(url);
+            return Ok((url, response.usage, response.model));
         }
     }
 

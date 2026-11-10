@@ -37,6 +37,7 @@ pub struct AiTabView<'a> {
     pub state: &'a mut AiTabState,
     pub accounts: Vec<(String, String, bool)>,
     pub models: Vec<(String, String)>,
+    pub usage_by_account: &'a [(String, String)],
 }
 
 impl AiTabView<'_> {
@@ -60,7 +61,10 @@ impl AiTabView<'_> {
                     .desired_width(320.0),
             );
             ui.label("개수");
-            ui.add(egui::Slider::new(&mut self.state.limit, 1..=20).text("곡"));
+            ui.add_sized(
+                [140.0, 20.0],
+                egui::Slider::new(&mut self.state.limit, 1..=20).text("곡"),
+            );
             let has_account = !self.accounts.is_empty();
             let enabled = has_account && !self.state.busy && !self.state.keyword.trim().is_empty();
             let label = if self.state.busy {
@@ -122,6 +126,15 @@ impl AiTabView<'_> {
 
         ui.separator();
         ui.label(RichText::new(self.state.status.clone()).color(egui::Color32::GRAY));
+
+        // Usage of the account that will be used for the search.
+        if let Some((_, text)) = self
+            .usage_by_account
+            .iter()
+            .find(|(id, _)| *id == self.state.selected_account)
+        {
+            ui.label(RichText::new(format!("사용량 · {text}")).color(egui::Color32::GRAY));
+        }
 
         if !self.state.last_picked.is_empty() {
             ui.label("선택된 URL:");

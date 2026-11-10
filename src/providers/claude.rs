@@ -220,15 +220,61 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
     }
 
     let profile: AccountResponse = response.json().map_err(|e| e.to_string())?;
+    let plan = profile
+        .organization
+        .map(|o| o.name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Claude Pro/Max".into());
+
     Ok(UsageInfo {
-        plan: profile
-            .organization
-            .map(|o| o.name)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Claude Pro/Max".into()),
+        plan: format!("{plan} 플랜"),
         used_percent: None,
         resets_at: None,
-        detail: "Claude 구독 사용량 기준".into(),
+        detail: "구독 사용률은 요청 응답의 rate limit 헤더로 확인됩니다 (사용 후 표시됨)"
+            .into(),
+    })
+}
+
+/// Parse the Anthropic rate limit headers (per-minute TPM / RPM limits).
+fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<UsageInfo> {
+    let get = |name: &str| -> Option<f64> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+    };
+
+    let tokens_limit = get("anthropic-ratelimit-tokens-limit");
+    let tokens_remaining = get("anthropic-ratelimit-tokens-remaining");
+    let requests_limit = get("anthropic-ratelimit-requests-limit");
+    let requests_remaining = get("anthropic-ratelimit-requests-remaining");
+
+    let token_percent = match (tokens_limit, tokens_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0.0 => Some((limit - remaining) / limit * 100.0),
+        _ => None,
+    };
+    let request_percent = match (requests_limit, requests_remaining) {
+        (Some(limit), Some(remaining)) if limit > 0.0 => Some((limit - remaining) / limit * 100.0),
+        _ => None,
+    };
+
+    if token_percent.is_none() && request_percent.is_none() {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    if let Some(pct) = token_percent {
+        parts.push(format!("분당 토큰 한도 사용률 {pct:.0}%"));
+    }
+    if let Some(pct) = request_percent {
+        parts.push(format!("분당 요청 한도 사용률 {pct:.0}%"));
+    }
+
+    Some(UsageInfo {
+        plan: "Claude".into(),
+        used_percent: token_percent.or(request_percent),
+        resets_at: Some("1분마다 초기화".into()),
+        detail: parts.join(" · "),
     })
 }
 
@@ -260,6 +306,8 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
         ));
     }
 
+    let header_usage = parse_rate_limit_headers(response.headers());
+
     let parsed: MessageResponse = response.json().map_err(|e| e.to_string())?;
     let text = parsed
         .content
@@ -271,15 +319,27 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
         output_tokens: 0,
     });
 
+    let mut usage_info = header_usage.unwrap_or(UsageInfo {
+        plan: "Claude".into(),
+        used_percent: None,
+        resets_at: None,
+        detail: String::new(),
+    });
+    let token_text = format!(
+        "입력 {} 토큰 · 출력 {} 토큰",
+        usage.input_tokens, usage.output_tokens
+    );
+    if usage_info.detail.is_empty() {
+        usage_info.detail = token_text;
+    } else {
+        usage_info.detail = format!("{} · {}", usage_info.detail, token_text);
+    }
+
     Ok(ChatResponse {
         text,
-        usage: UsageInfo {
-            plan: "Claude".into(),
-            used_percent: None,
-            resets_at: None,
-            detail: format!("입력 {} 토큰 · 출력 {} 토큰", usage.input_tokens, usage.output_tokens),
-        },
+        usage: usage_info,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        model: model.to_string(),
     })
 }
