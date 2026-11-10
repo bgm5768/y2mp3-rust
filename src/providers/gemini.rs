@@ -8,12 +8,44 @@ use super::oauth::{self, Pkce};
 use super::{ChatRequest, ChatResponse, LoginEvent, ModelInfo, UsageInfo};
 use crate::settings::ProviderAccount;
 
-/// Public "installed app" client id used by Google's own desktop tooling.
-const CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+/// OAuth client used for Gemini login.
+///
+/// This is the same public "installed application" client that the official
+/// Gemini CLI ships with. Google treats it as a confidential client, so the
+/// secret has to be sent during the token exchange.
+///
+/// Reference: https://github.com/google-gemini/gemini-cli
+/// (packages/core/src/code_assist/oauth2.ts)
+///
+/// You can override them with the `GEMINI_OAUTH_CLIENT_ID` /
+/// `GEMINI_OAUTH_CLIENT_SECRET` environment variables if you prefer to use
+/// your own Desktop app OAuth client.
+const DEFAULT_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+const DEFAULT_CLIENT_SECRET: &str = "REMOVED_CLIENT_SECRET";
+
+fn client_id() -> String {
+    std::env::var("GEMINI_OAUTH_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_string())
+}
+
+fn client_secret() -> String {
+    std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
+        .unwrap_or_else(|_| DEFAULT_CLIENT_SECRET.to_string())
+}
+
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
+const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// Code Assist endpoint — this is what the official Gemini CLI talks to with
+/// the very same OAuth credentials. Used as a fallback when the public
+/// Generative Language API rejects the token.
+const CODE_ASSIST_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+
+/// Scopes required for Gemini / Code Assist access.
+const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
+https://www.googleapis.com/auth/userinfo.email \
+https://www.googleapis.com/auth/userinfo.profile";
 
 pub const DEFAULT_MODEL: &str = "gemini-2.0-flash";
 
@@ -99,18 +131,21 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     let pkce = Pkce::new();
     let state = oauth::base64_url_encode(&rand::random::<[u8; 16]>());
     let (port, rx) = oauth::start_loopback_server().map_err(|e| e.to_string())?;
-    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+    // Use the exact same callback path as the official Gemini CLI so that the
+    // loopback redirect is accepted by the OAuth client.
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
 
     let query = oauth::build_query(&[
-        ("client_id", CLIENT_ID),
+        ("client_id", &client_id()),
         ("redirect_uri", &redirect_uri),
         ("response_type", "code"),
-        ("scope", "openid email profile https://www.googleapis.com/auth/cloud-platform"),
+        ("scope", SCOPES),
         ("code_challenge", &pkce.challenge),
         ("code_challenge_method", "S256"),
         ("state", &state),
         ("access_type", "offline"),
         ("prompt", "consent"),
+        ("include_granted_scopes", "true"),
     ]);
 
     let url = format!("{AUTH_URL}?{query}");
@@ -133,11 +168,12 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     let response = http
         .post(TOKEN_URL)
         .form(&[
-            ("client_id", CLIENT_ID),
-            ("code", &callback.code),
-            ("code_verifier", &pkce.verifier),
+            ("client_id", client_id().as_str()),
+            ("client_secret", client_secret().as_str()),
+            ("code", callback.code.as_str()),
+            ("code_verifier", pkce.verifier.as_str()),
             ("grant_type", "authorization_code"),
-            ("redirect_uri", &redirect_uri),
+            ("redirect_uri", redirect_uri.as_str()),
         ])
         .send()
         .map_err(|e| e.to_string())?;
@@ -182,8 +218,9 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
     let Ok(response) = http
         .post(TOKEN_URL)
         .form(&[
-            ("client_id", CLIENT_ID),
-            ("refresh_token", &account.refresh_token),
+            ("client_id", client_id().as_str()),
+            ("client_secret", client_secret().as_str()),
+            ("refresh_token", account.refresh_token.as_str()),
             ("grant_type", "refresh_token"),
         ])
         .send()
@@ -247,6 +284,141 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
     models
 }
 
+/// Cached Code Assist project id (resolved once per session).
+static PROJECT_CACHE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Ask Code Assist which project the signed-in user should use.
+fn load_code_assist_project(
+    http: &reqwest::blocking::Client,
+    access_token: &str,
+) -> Option<String> {
+    if let Ok(cache) = PROJECT_CACHE.lock() {
+        if let Some(project) = cache.as_ref() {
+            return Some(project.clone());
+        }
+    }
+
+    let body = serde_json::json!({
+        "cloudaicompanionProject": serde_json::Value::Null,
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI",
+            "duetProject": serde_json::Value::Null
+        },
+        "mode": "HEALTH_CHECK"
+    });
+
+    let response = http
+        .post(format!("{CODE_ASSIST_ENDPOINT}:loadCodeAssist"))
+        .bearer_auth(access_token)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .ok()?;
+
+    if !response.status().is_success() {
+        return None;
+    }
+
+    let value: serde_json::Value = response.json().ok()?;
+    let project = value
+        .get("currentProject")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())?;
+
+    if let Ok(mut cache) = PROJECT_CACHE.lock() {
+        *cache = Some(project.clone());
+    }
+    Some(project)
+}
+
+/// Send the request through the Code Assist API (Gemini CLI compatible).
+fn chat_via_code_assist(
+    http: &reqwest::blocking::Client,
+    account: &ProviderAccount,
+    model: &str,
+    prompt: &str,
+) -> Result<ChatResponse, String> {
+    let project = load_code_assist_project(http, &account.access_token)
+        .ok_or_else(|| "Code Assist 프로젝트 조회에 실패했습니다.".to_string())?;
+
+    let body = serde_json::json!({
+        "model": model,
+        "project": project,
+        "request": {
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": prompt }]
+            }],
+            "generationConfig": { "temperature": 0.2 }
+        }
+    });
+
+    let response = http
+        .post(format!("{CODE_ASSIST_ENDPOINT}:generateContent"))
+        .bearer_auth(&account.access_token)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .map_err(|e| e.to_string())?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "요청 실패 ({}): {}",
+            status,
+            response.text().unwrap_or_default()
+        ));
+    }
+
+    let value: serde_json::Value = response.json().map_err(|e| e.to_string())?;
+    let text = value
+        .get("response")
+        .and_then(|r| r.get("candidates"))
+        .and_then(|c| c.as_array())
+        .map(|candidates| {
+            candidates
+                .iter()
+                .filter_map(|c| c.get("content"))
+                .filter_map(|c| c.get("parts"))
+                .filter_map(|p| p.as_array())
+                .flatten()
+                .filter_map(|p| p.get("text"))
+                .filter_map(|t| t.as_str())
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    let usage = value
+        .get("response")
+        .and_then(|r| r.get("usageMetadata"));
+    let input_tokens = usage
+        .and_then(|u| u.get("promptTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output_tokens = usage
+        .and_then(|u| u.get("candidatesTokenCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    Ok(ChatResponse {
+        text,
+        usage: UsageInfo {
+            plan: "Google AI Studio".into(),
+            used_percent: None,
+            resets_at: None,
+            detail: format!(
+                "입력 {} 토큰 · 출력 {} 토큰",
+                input_tokens, output_tokens
+            ),
+        },
+        input_tokens,
+        output_tokens,
+        model: model.to_string(),
+    })
+}
+
 pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
     let http = client()?;
     let response = http
@@ -293,11 +465,27 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "요청 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
+        let body_text = response.text().unwrap_or_default();
+
+        // The public API sometimes refuses OAuth tokens (project not set up,
+        // API not enabled, ...). Retry through Code Assist, which is what the
+        // official Gemini CLI uses with the same credentials.
+        if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            match chat_via_code_assist(&http, account, model, &request.prompt) {
+                Ok(result) => return Ok(result),
+                Err(fallback_error) => {
+                    return Err(format!(
+                        "요청 실패 ({}): {}\n(Code Assist 폴백도 실패: {})",
+                        status, body_text, fallback_error
+                    ));
+                }
+            }
+        }
+
+        return Err(format!("요청 실패 ({}): {}", status, body_text));
     }
 
     let parsed: GenerateResponse = response.json().map_err(|e| e.to_string())?;

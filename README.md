@@ -70,6 +70,20 @@ cargo run --release
 3. 완료되면 표에 `로그인됨` 으로 표시되고 사용량·모델 선택이 활성화됩니다
 4. 토큰은 `%APPDATA%\y2mp3-rust\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다
 
+### Gemini 로그인 참고
+
+- Google OAuth은 **confidential client** 라서 토큰 교환 시 `client_secret` 이 필요합니다.
+  공식 Gemini CLI가 사용하는 OAuth client(client id + secret)를 그대로 사용합니다.
+- 리다이렉트는 `http://127.0.0.1:<random>/oauth2callback` (loopback) 를 사용합니다.
+- 기본적으로는 Generative Language API(`generativelanguage.googleapis.com`)로 호출하고,
+  토큰이 거부되면 **Code Assist API**(`cloudcode-pa.googleapis.com`, Gemini CLI와 동일 경로)로
+  자동으로 폴백합니다.
+- 자체 OAuth client를 쓰려면 환경변수로 덮어쓸 수 있습니다:
+  ```bash
+  set GEMINI_OAUTH_CLIENT_ID=xxxx.apps.googleusercontent.com
+  set GEMINI_OAUTH_CLIENT_SECRET=REMOVED_CLIENT_SECRET
+  ```
+
 ### 사용량 표시 기준
 
 | 제공자 | 표시 내용 |

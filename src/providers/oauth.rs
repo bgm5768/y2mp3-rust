@@ -205,3 +205,67 @@ pub fn url_decode(value: &str) -> String {
 pub fn open_browser(url: &str) {
     let _ = open::that(url);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_server_captures_code() {
+        let (port, rx) = start_loopback_server().unwrap();
+
+        // Simulate the browser redirecting back to us.
+        let url = format!("http://127.0.0.1:{port}/oauth2callback?code=the-code&state=the-state");
+        std::thread::spawn(move || {
+            let _ = open::that(url);
+        });
+
+        let callback = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("callback not received");
+
+        assert_eq!(callback.code, "the-code");
+        assert_eq!(callback.state, "the-state");
+        assert!(callback.error.is_empty());
+    }
+
+    #[test]
+    fn loopback_server_captures_error() {
+        let (port, rx) = start_loopback_server().unwrap();
+
+        let url = format!("http://127.0.0.1:{port}/oauth2callback?error=access_denied");
+        std::thread::spawn(move || {
+            let _ = open::that(url);
+        });
+
+        let callback = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("callback not received");
+
+        assert_eq!(callback.error, "access_denied");
+    }
+
+    #[test]
+    fn pkce_challenge_matches_verifier() {
+        use sha2::Digest;
+        let pkce = Pkce::new();
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(pkce.verifier.as_bytes()));
+        assert_eq!(pkce.challenge, expected);
+        assert!(pkce.verifier.len() >= 43);
+    }
+
+    #[test]
+    fn query_builder_skips_empty_values() {
+        let query = build_query(&[("a", "1"), ("b", ""), ("c", "x y")]);
+        assert!(query.contains("a=1"));
+        assert!(!query.contains("b="));
+        assert!(query.contains("c=x%20y"));
+    }
+
+    #[test]
+    fn url_decode_handles_escapes() {
+        assert_eq!(url_decode("a%20b+c"), "a b c");
+        assert_eq!(url_decode("%ED%95%9C"), "한");
+    }
+}
