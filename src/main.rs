@@ -43,6 +43,7 @@ enum Tab {
 enum WorkerMessage {
     Queue(QueueEvent),
     Usage(String, String),
+    ProbedModels(String, Vec<providers::ModelInfo>),
     AiPicked(String, Result<(String, providers::UsageInfo, String), String>),
 }
 
@@ -63,7 +64,7 @@ struct YtMp3App {
     settings_tab: SettingsTabState,
     update_state: UpdateState,
     login_handle: Option<providers::LoginHandle>,
-    models_by_account: Vec<(String, Vec<(String, String)>)>,
+    models_by_account: Vec<(String, Vec<providers::ModelInfo>)>,
     usage_by_account: Vec<(String, String)>,
     toast: Option<(String, bool, Instant)>,
 }
@@ -219,6 +220,24 @@ impl YtMp3App {
                     self.usage_by_account.retain(|(uid, _)| uid != &id);
                     self.usage_by_account.push((id, text));
                 }
+                WorkerMessage::ProbedModels(id, models) => {
+                    self.models_by_account.retain(|(uid, _)| uid != &id);
+                    self.models_by_account.push((id.clone(), models));
+                    let usable = self
+                        .models_by_account
+                        .iter()
+                        .find(|(uid, _)| *uid == id)
+                        .map(|(_, list)| {
+                            list.iter()
+                                .filter(|m| m.status == providers::ModelStatus::Works)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    self.show_toast(
+                        &format!("사용 가능한 모델 {usable}개 / 전체 {}개", models_len(&self, &id)),
+                        usable > 0,
+                    );
+                }
                 WorkerMessage::AiPicked(keyword, result) => {
                     self.ai_tab.busy = false;
                     match result {
@@ -319,13 +338,68 @@ impl YtMp3App {
             let Some(kind) = ProviderKind::from_slug(&account.kind) else {
                 continue;
             };
-            let models = providers::list_models(kind, account)
-                .into_iter()
-                .map(|m| (m.id, m.label))
-                .collect::<Vec<_>>();
+            let models = providers::list_models(kind, account);
             result.push((account.id.clone(), models));
         }
         self.models_by_account = result;
+    }
+
+    /// Re-fetch the model list of a single account (from the provider API).
+    fn refresh_models_for(&mut self, account_id: &str) {
+        let Some(account) = self.settings.account(account_id).cloned() else {
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            return;
+        };
+        let models = providers::list_models(kind, &account);
+        let count = models.len();
+        self.models_by_account.retain(|(id, _)| id != account_id);
+        self.models_by_account.push((account_id.to_string(), models));
+
+        // Pick the first model when the account has none yet.
+        if let Some(account) = self.settings.account_mut(account_id) {
+            if account.model.is_empty() {
+                if let Some((_, list)) = self.models_by_account.iter().find(|(id, _)| id == account_id) {
+                    if let Some(first) = list.first() {
+                        account.model = first.id.clone();
+                    }
+                }
+            }
+        }
+        let _ = self.settings.save();
+
+        if count == 0 {
+            self.show_toast("모델 목록을 가져오지 못했습니다. 다시 로그인해주세요.", true);
+        } else {
+            self.show_toast(&format!("모델 {count}개를 불러왔습니다."), false);
+        }
+    }
+
+    /// Ask the provider which models actually work for the account.
+    fn probe_models_for(&mut self, account_id: &str) {
+        let Some(account) = self.settings.account(account_id).cloned() else {
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            return;
+        };
+        let Some((_, models)) = self.models_by_account.iter().find(|(id, _)| id == account_id) else {
+            return;
+        };
+        let models = models.clone();
+        if models.is_empty() {
+            self.show_toast("먼저 모델 목록을 새로고침해주세요.", true);
+            return;
+        }
+
+        self.show_toast("모델 사용 가능 여부를 확인하는 중...", false);
+        let tx = self.worker_tx.clone();
+        let id = account_id.to_string();
+        std::thread::spawn(move || {
+            let probed = providers::probe_models(kind, &account, &models);
+            let _ = tx.send(WorkerMessage::ProbedModels(id, probed));
+        });
     }
 
     fn refresh_usage(&mut self, account_id: &str) {
@@ -402,10 +476,18 @@ impl YtMp3App {
         let keyword = keyword.to_string();
         let limit = limit as usize;
         let tx = self.worker_tx.clone();
-        let account_model = if self.ai_tab.selected_model.is_empty() {
+        let account_model = if !self.ai_tab.selected_model.is_empty() {
+            self.ai_tab.selected_model.clone()
+        } else if !account.model.is_empty() {
             account.model.clone()
         } else {
-            self.ai_tab.selected_model.clone()
+            // Fall back to the first model the provider reports for this account.
+            self.models_by_account
+                .iter()
+                .find(|(id, _)| *id == account.id)
+                .and_then(|(_, list)| list.first())
+                .map(|m| m.id.clone())
+                .unwrap_or_default()
         };
 
         std::thread::spawn(move || {
@@ -474,6 +556,47 @@ impl YtMp3App {
             let _ = updater::download_and_apply(&asset);
         });
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_usage_payload_is_parsed() {
+        // Real payload shape returned by chatgpt.com/backend-api/codex/usage
+        let payload = serde_json::json!({
+            "user_id": "user-123",
+            "email": "someone@example.com",
+            "plan_type": "free",
+            "rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": 99,
+                    "limit_window_seconds": 2592000,
+                    "reset_after_seconds": 1536318,
+                    "reset_at": 1795835805
+                },
+                "secondary_window": null
+            },
+            "credits": { "has_credits": false, "balance": null }
+        });
+
+        let usage = crate::providers::codex::parse_usage_json(&payload);
+        assert_eq!(usage.used_percent, Some(99.0));
+        assert!(usage.plan.contains("free"));
+        assert!(usage.detail.contains("30일 창"));
+        assert!(usage.detail.contains("사용률 99%"));
+        assert!(usage.resets_at.is_some());
+    }
+}
+fn models_len(app: &YtMp3App, id: &str) -> usize {
+    app.models_by_account
+        .iter()
+        .find(|(uid, _)| uid == id)
+        .map(|(_, list)| list.len())
+        .unwrap_or(0)
 }
 
 /// Format a usage snapshot into a single readable line.
@@ -653,6 +776,8 @@ impl eframe::App for YtMp3App {
                             self.save();
                         }
                         SettingsAction::RefreshUsage(id) => self.refresh_usage(&id),
+                        SettingsAction::RefreshModels(id) => self.refresh_models_for(&id),
+                        SettingsAction::ProbeModels(id) => self.probe_models_for(&id),
                         SettingsAction::CheckUpdate => self.check_update(),
                         SettingsAction::ApplyUpdate => self.apply_update(),
                         SettingsAction::PickFolder(audio) => {

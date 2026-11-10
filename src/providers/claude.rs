@@ -194,12 +194,53 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
     true
 }
 
-pub fn list_models(_account: &ProviderAccount) -> Vec<ModelInfo> {
-    vec![
-        ModelInfo { id: "claude-sonnet-4-5".into(), label: "Claude Sonnet 4.5".into() },
-        ModelInfo { id: "claude-opus-4-1".into(), label: "Claude Opus 4.1".into() },
-        ModelInfo { id: "claude-haiku-4-5".into(), label: "Claude Haiku 4.5".into() },
-    ]
+#[derive(Deserialize)]
+struct ModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    display_name: String,
+}
+
+/// Fetch the real model list from the Anthropic API.
+pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
+    let Ok(http) = client() else {
+        return Vec::new();
+    };
+    let Ok(response) = http
+        .get(format!("{API_BASE}/models"))
+        .bearer_auth(&account.access_token)
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+    else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(list) = response.json::<ModelsResponse>() else {
+        return Vec::new();
+    };
+
+    list.data
+        .into_iter()
+        .filter(|m| !m.id.is_empty())
+        .map(|m| {
+            let label = if m.display_name.is_empty() {
+                m.id.clone()
+            } else {
+                m.display_name.clone()
+            };
+            ModelInfo::new(m.id, label)
+        })
+        .collect()
 }
 
 pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {

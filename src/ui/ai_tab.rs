@@ -36,7 +36,7 @@ pub enum AiAction {
 pub struct AiTabView<'a> {
     pub state: &'a mut AiTabState,
     pub accounts: Vec<(String, String, bool)>,
-    pub models: Vec<(String, String)>,
+    pub models: Vec<crate::providers::ModelInfo>,
     pub usage_by_account: &'a [(String, String)],
 }
 
@@ -108,13 +108,17 @@ impl AiTabView<'_> {
                     .selected_text(
                         self.models
                             .iter()
-                            .find(|(id, _)| *id == self.state.selected_model)
-                            .map(|(_, label)| label.clone())
+                            .find(|m| m.id == self.state.selected_model)
+                            .map(|m| m.label.clone())
                             .unwrap_or_else(|| "모델 선택".into()),
                     )
                     .show_ui(ui, |ui| {
-                        for (id, label) in &self.models {
-                            ui.selectable_value(&mut self.state.selected_model, id.clone(), label.clone());
+                        for model in &self.models {
+                            ui.selectable_value(
+                                &mut self.state.selected_model,
+                                model.id.clone(),
+                                model.label.clone(),
+                            );
                         }
                     });
 

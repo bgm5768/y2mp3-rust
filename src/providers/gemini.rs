@@ -42,8 +42,12 @@ const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Generative Language API rejects the token.
 const CODE_ASSIST_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 
-/// Scopes required for Gemini / Code Assist access.
+/// Scopes required for Gemini access.
+///
+/// `generative-language.retriever` is the scope the Generative Language API
+/// checks; without it the API answers 403 "insufficient authentication scopes".
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
+https://www.googleapis.com/auth/generative-language.retriever \
 https://www.googleapis.com/auth/userinfo.email \
 https://www.googleapis.com/auth/userinfo.profile";
 
@@ -79,6 +83,8 @@ struct ModelEntry {
     name: String,
     #[serde(default)]
     display_name: String,
+    #[serde(default)]
+    supported_generation_methods: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -242,44 +248,43 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
 }
 
 pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
-    let fallback = vec![
-        ModelInfo { id: "gemini-2.0-flash".into(), label: "Gemini 2.0 Flash".into() },
-        ModelInfo { id: "gemini-2.0-flash-lite".into(), label: "Gemini 2.0 Flash Lite".into() },
-        ModelInfo { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into() },
-        ModelInfo { id: "gemini-2.5-flash".into(), label: "Gemini 2.5 Flash".into() },
-    ];
     let Ok(http) = client() else {
-        return fallback;
+        return Vec::new();
     };
     let Ok(response) = http
         .get(format!("{API_BASE}/models"))
         .bearer_auth(&account.access_token)
         .send()
     else {
-        return fallback;
+        return Vec::new();
     };
     if !response.status().is_success() {
-        return fallback;
+        return Vec::new();
     }
     let Ok(list) = response.json::<ModelListResponse>() else {
-        return fallback;
+        return Vec::new();
     };
+
     let mut models: Vec<ModelInfo> = list
         .models
         .iter()
-        .filter(|m| m.name.contains("generateContent"))
-        .map(|m| ModelInfo {
-            id: m.name.trim_start_matches("models/").to_string(),
-            label: if m.display_name.is_empty() {
-                m.name.trim_start_matches("models/").to_string()
+        .filter(|m| {
+            m.supported_generation_methods.is_empty()
+                || m.supported_generation_methods
+                    .iter()
+                    .any(|method| method == "generateContent")
+        })
+        .map(|m| {
+            let id = m.name.trim_start_matches("models/").to_string();
+            let label = if m.display_name.is_empty() {
+                id.clone()
             } else {
                 m.display_name.clone()
-            },
+            };
+            ModelInfo::new(id, label)
         })
         .collect();
-    if models.is_empty() {
-        return fallback;
-    }
+
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models
 }

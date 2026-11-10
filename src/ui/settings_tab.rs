@@ -38,6 +38,8 @@ pub enum SettingsAction {
     SetDefault(String),
     SetModel(String, String),
     RefreshUsage(String),
+    RefreshModels(String),
+    ProbeModels(String),
     CheckUpdate,
     ApplyUpdate,
     PickFolder(bool),
@@ -51,7 +53,7 @@ pub struct SettingsTabView<'a> {
     pub video_path: &'a mut String,
     pub auto_update: &'a mut bool,
     pub update_state: &'a UpdateState,
-    pub models_by_account: &'a [(String, Vec<(String, String)>)],
+    pub models_by_account: &'a [(String, Vec<crate::providers::ModelInfo>)],
     pub usage_by_account: &'a [(String, String)],
 }
 
@@ -122,21 +124,45 @@ impl SettingsTabView<'_> {
                         .map(|(_, list)| list.clone())
                         .unwrap_or_default();
                     if models.is_empty() {
-                        ui.label(RichText::new("-").color(egui::Color32::GRAY));
+                        ui.label(
+                            RichText::new("불러오기 실패")
+                                .color(crate::ui::common::warn_color()),
+                        )
+                        .on_hover_text(
+                            "모델 목록을 가져오지 못했습니다. 로그아웃 후 다시 로그인해주세요.",
+                        );
                     } else {
                         let mut selected_model = account.model.clone();
                         egui::ComboBox::from_id_salt(("model", account.id.clone()))
-                            .width(180.0)
+                            .width(220.0)
                             .selected_text(
                                 models
                                     .iter()
-                                    .find(|(id, _)| *id == account.model)
-                                    .map(|(_, label)| label.clone())
+                                    .find(|m| m.id == account.model)
+                                    .map(|m| format!("{}{}", m.label, m.status.label()))
                                     .unwrap_or_else(|| account.model.clone()),
                             )
                             .show_ui(ui, |ui| {
-                                for (id, label) in &models {
-                                    ui.selectable_value(&mut selected_model, id.clone(), label.clone());
+                                for model in &models {
+                                    let color = match model.status {
+                                        crate::providers::ModelStatus::Works => {
+                                            crate::ui::common::ok_color()
+                                        }
+                                        crate::providers::ModelStatus::Unsupported => {
+                                            crate::ui::common::err_color()
+                                        }
+                                        crate::providers::ModelStatus::Unknown => {
+                                            egui::Color32::GRAY
+                                        }
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(
+                                            &mut selected_model,
+                                            model.id.clone(),
+                                            model.label.clone(),
+                                        );
+                                        ui.colored_label(color, model.status.label());
+                                    });
                                 }
                             });
                         if selected_model != account.model {
@@ -166,6 +192,12 @@ impl SettingsTabView<'_> {
                         if logged {
                             if ui.button("사용량").clicked() {
                                 actions.push(SettingsAction::RefreshUsage(account.id.clone()));
+                            }
+                            if ui.button("모델 새로고침").clicked() {
+                                actions.push(SettingsAction::RefreshModels(account.id.clone()));
+                            }
+                            if ui.button("사용 가능 확인").clicked() {
+                                actions.push(SettingsAction::ProbeModels(account.id.clone()));
                             }
                             if ui.button("로그아웃").clicked() {
                                 actions.push(SettingsAction::Logout(account.id.clone()));

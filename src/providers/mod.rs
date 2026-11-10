@@ -47,11 +47,45 @@ impl ProviderKind {
     }
 }
 
+/// Availability of a model for the signed-in account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ModelStatus {
+    /// Not checked yet.
+    #[default]
+    Unknown,
+    /// The provider confirmed the model can be used.
+    Works,
+    /// The provider rejected the model for this account/plan.
+    Unsupported,
+}
+
+impl ModelStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ModelStatus::Unknown => "",
+            ModelStatus::Works => " 사용 가능",
+            ModelStatus::Unsupported => " 사용 불가",
+        }
+    }
+}
+
 /// A model exposed by a provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub status: ModelStatus,
+}
+
+impl ModelInfo {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            status: ModelStatus::Unknown,
+        }
+    }
 }
 
 /// Quota / usage snapshot for a provider account.
@@ -145,12 +179,50 @@ pub fn refresh_token(kind: ProviderKind, account: &mut crate::settings::Provider
 }
 
 /// Fetch the list of available models for an account.
+///
+/// The list always comes from the provider API — never from a hardcoded table.
 pub fn list_models(kind: ProviderKind, account: &crate::settings::ProviderAccount) -> Vec<ModelInfo> {
     match kind {
         ProviderKind::Gemini => gemini::list_models(account),
         ProviderKind::Codex => codex::list_models(account),
         ProviderKind::Claude => claude::list_models(account),
     }
+}
+
+/// Ask the provider which of the given models actually work for this account.
+///
+/// Sends a tiny request per model and marks the result.
+pub fn probe_models(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    models: &[ModelInfo],
+) -> Vec<ModelInfo> {
+    let mut result = Vec::with_capacity(models.len());
+    for model in models {
+        let mut probe = account.clone();
+        probe.model = model.id.clone();
+        let ok = match chat(
+            kind,
+            &probe,
+            ChatRequest {
+                prompt: "ping".into(),
+                model: model.id.clone(),
+            },
+        ) {
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        result.push(ModelInfo {
+            id: model.id.clone(),
+            label: model.label.clone(),
+            status: if ok {
+                ModelStatus::Works
+            } else {
+                ModelStatus::Unsupported
+            },
+        });
+    }
+    result
 }
 
 /// Fetch usage / quota information for an account.

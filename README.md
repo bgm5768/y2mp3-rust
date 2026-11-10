@@ -84,6 +84,25 @@ cargo run --release
   set GEMINI_OAUTH_CLIENT_SECRET=REMOVED_CLIENT_SECRET
   ```
 
+### 모델 목록 (하드코딩 아님)
+
+모델 목록은 **항상 제공자 API에서 직접 조회**합니다.
+
+| 제공자 | 모델 목록 API |
+| --- | --- |
+| Codex | `GET https://chatgpt.com/backend-api/models` |
+| Gemini | `GET https://generativelanguage.googleapis.com/v1beta/models` |
+| Claude | `GET https://api.anthropic.com/v1/models` |
+
+설정 탭의 계정 행에서:
+
+- **모델 새로고침** — 해당 계정의 모델 목록을 다시 조회
+- **사용 가능 확인** — 각 모델에 실제로 최소 요청을 보내서
+  `사용 가능` / `사용 불가` 를 표시 (플랜/롤아웃에 따라 계정마다 다릅니다)
+
+요청이 `model_not_found` 로 거절되면, 해당 계정에서 실제로 되는 모델을
+API 목록 순서대로 자동 폴백합니다.
+
 ### 사용량 표시 기준
 
 | 제공자 | 표시 내용 |

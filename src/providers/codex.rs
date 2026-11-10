@@ -13,12 +13,21 @@ const AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const API_BASE: &str = "https://chatgpt.com/backend-api/codex";
 
-pub const DEFAULT_MODEL: &str = "gpt-5";
+/// Model catalogue endpoint (different path from the Codex responses API).
+const MODELS_URL: &str = "https://chatgpt.com/backend-api/models";
 
-/// Models that a ChatGPT (OAuth) account may use, ordered by preference.
-/// `gpt-5-codex` is only available on some plans / API-key accounts, so we
-/// fall back automatically when the server rejects it.
-const FALLBACK_MODELS: &[&str] = &["gpt-5", "gpt-5-codex", "gpt-5-mini", "codex-mini-latest"];
+pub const DEFAULT_MODEL: &str = "";
+
+/// The account's default model, or the first model the backend reports.
+pub fn default_model(account: &ProviderAccount) -> String {
+    if !account.model.is_empty() {
+        return account.model.clone();
+    }
+    list_models(account)
+        .first()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -157,7 +166,7 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         access_token: token.access_token,
         refresh_token: token.refresh_token,
         expires_at: super::gemini::now_secs() + token.expires_in.max(0) as u64,
-        model: DEFAULT_MODEL.into(),
+        model: String::new(),
         usage: Default::default(),
     })
 }
@@ -195,13 +204,53 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
     true
 }
 
-pub fn list_models(_account: &ProviderAccount) -> Vec<ModelInfo> {
-    vec![
-        ModelInfo { id: "gpt-5".into(), label: "GPT-5 (ChatGPT 계정 권장)".into() },
-        ModelInfo { id: "gpt-5-codex".into(), label: "GPT-5 Codex (일부 플랜 전용)".into() },
-        ModelInfo { id: "gpt-5-mini".into(), label: "GPT-5 mini".into() },
-        ModelInfo { id: "codex-mini-latest".into(), label: "Codex mini".into() },
-    ]
+#[derive(Deserialize)]
+struct ChatGPTModelsResponse {
+    #[serde(default)]
+    models: Vec<ChatGPTModel>,
+}
+
+#[derive(Deserialize)]
+struct ChatGPTModel {
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+}
+
+/// Fetch the real model list from the ChatGPT backend.
+pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
+    let Ok(http) = client() else {
+        return Vec::new();
+    };
+    let Ok(response) = http
+        .get(MODELS_URL)
+        .bearer_auth(&account.access_token)
+        .header("Accept", "application/json")
+        .send()
+    else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(list) = response.json::<ChatGPTModelsResponse>() else {
+        return Vec::new();
+    };
+
+    list.models
+        .into_iter()
+        .filter(|m| !m.slug.is_empty())
+        .filter(|m| !m.slug.contains("reserved_gate"))
+        .map(|m| {
+            let label = if m.title.is_empty() {
+                m.slug.clone()
+            } else {
+                m.title.clone()
+            };
+            ModelInfo::new(m.slug, label)
+        })
+        .collect()
 }
 
 pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
@@ -227,62 +276,73 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
 }
 
 /// Parse the ChatGPT `/usage` payload into a readable summary.
-fn parse_usage_json(value: &serde_json::Value) -> UsageInfo {
+///
+/// The payload looks like:
+/// ```json
+/// { "plan_type": "free",
+///   "rate_limit": { "allowed": true, "limit_reached": false,
+///     "primary_window": { "used_percent": 99,
+///                        "limit_window_seconds": 2592000,
+///                        "reset_after_seconds": 1536318 },
+///     "secondary_window": null } }
+/// ```
+pub fn parse_usage_json(value: &serde_json::Value) -> UsageInfo {
     let plan = value
         .get("plan_type")
         .and_then(|v| v.as_str())
         .unwrap_or("ChatGPT")
         .to_string();
 
-    let primary = value.get("rate_limits").and_then(|v| v.get("primary"));
-    let secondary = value.get("rate_limits").and_then(|v| v.get("secondary"));
+    let rate_limit = value.get("rate_limit");
+    let primary = rate_limit.and_then(|v| v.get("primary_window"));
+    let secondary = rate_limit.and_then(|v| v.get("secondary_window"));
 
     let primary_percent = primary
         .and_then(|v| v.get("used_percent"))
         .and_then(|v| v.as_f64());
-    let primary_window = primary
-        .and_then(|v| v.get("window_minutes"))
+    let primary_window_secs = primary
+        .and_then(|v| v.get("limit_window_seconds"))
         .and_then(|v| v.as_i64());
     let primary_reset = primary
-        .and_then(|v| v.get("resets_in_seconds"))
+        .and_then(|v| v.get("reset_after_seconds"))
         .and_then(|v| v.as_i64());
 
     let secondary_percent = secondary
         .and_then(|v| v.get("used_percent"))
         .and_then(|v| v.as_f64());
-    let secondary_window = secondary
-        .and_then(|v| v.get("window_minutes"))
-        .and_then(|v| v.as_i64());
 
     let credits = value.get("credits").and_then(|v| v.get("balance")).and_then(|v| v.as_f64());
+    let limit_reached = rate_limit
+        .and_then(|v| v.get("limit_reached"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut detail_parts: Vec<String> = Vec::new();
 
     if let Some(pct) = primary_percent {
-        let window = primary_window
-            .map(|m| format!("{m}분 창"))
+        let window = primary_window_secs
+            .map(|s| format_window(s))
             .unwrap_or_else(|| "기본 창".to_string());
         detail_parts.push(format!("{window} 사용률 {pct:.0}%"));
         if let Some(reset) = primary_reset {
-            detail_parts.push(format!("{reset}초 후 초기화"));
+            detail_parts.push(format_duration(reset));
         }
     }
 
     if let Some(pct) = secondary_percent {
-        let window = secondary_window
-            .map(|m| format!("{m}분 창"))
-            .unwrap_or_else(|| "장기 창".to_string());
-        detail_parts.push(format!("{window} 사용률 {pct:.0}%"));
+        detail_parts.push(format!("장기 창 사용률 {pct:.0}%"));
     }
 
     if let Some(balance) = credits {
         detail_parts.push(format!("크레딧 잔액 {balance:.1}"));
     }
 
+    if limit_reached {
+        detail_parts.push("한도 도달".to_string());
+    }
+
     if detail_parts.is_empty() {
-        detail_parts.push(format!(
-            "{plan} 플랜은 구독 사용량 조회를 지원하지 않습니다 (요청별 토큰만 집계됩니다)."
-        ));
+        detail_parts.push("구독 사용량 정보 없음 (요청별 토큰만 집계됩니다)".to_string());
     }
 
     UsageInfo {
@@ -290,6 +350,17 @@ fn parse_usage_json(value: &serde_json::Value) -> UsageInfo {
         used_percent: primary_percent,
         resets_at: primary_reset.map(format_duration),
         detail: detail_parts.join(" · "),
+    }
+}
+
+/// Describe a quota window length in seconds.
+fn format_window(seconds: i64) -> String {
+    if seconds % (60 * 60 * 24) == 0 {
+        format!("{}일 창", seconds / (60 * 60 * 24))
+    } else if seconds % (60 * 60) == 0 {
+        format!("{}시간 창", seconds / (60 * 60))
+    } else {
+        format!("{}분 창", seconds / 60)
     }
 }
 
@@ -347,16 +418,19 @@ fn parse_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<Usag
 pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatResponse, String> {
     let http = client()?;
 
-    // Build the candidate model list: the user's choice first, then the
-    // fallbacks. Some ChatGPT plans reject `gpt-5-codex`, so we retry.
+    // Candidate models: the user's choice first, then every model the account
+    // is actually allowed to use (fetched from the ChatGPT backend).
     let mut candidates: Vec<String> = Vec::new();
     if !request.model.is_empty() {
         candidates.push(request.model.clone());
     }
-    for model in FALLBACK_MODELS {
-        if !candidates.iter().any(|m| m == model) {
-            candidates.push((*model).to_string());
+    for model in list_models(account) {
+        if !candidates.iter().any(|m| *m == model.id) {
+            candidates.push(model.id);
         }
+    }
+    if candidates.is_empty() {
+        candidates.push("gpt-5-codex".to_string());
     }
 
     let mut last_error = String::new();
