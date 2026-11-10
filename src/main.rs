@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod converter;
+mod fonts;
 mod library;
 mod player;
 mod providers;
@@ -74,8 +75,16 @@ impl YtMp3App {
         let tracks = library::scan(&settings.audio_root());
         let tree = library::build_tree(&settings.audio_root(), &tracks);
 
+        // Allows starting on a specific tab (useful for testing / shortcuts).
+        let tab = match std::env::var("Y2MP3_TAB").as_deref() {
+            Ok("convert") => Tab::Convert,
+            Ok("ai") => Tab::Ai,
+            Ok("settings") => Tab::Settings,
+            _ => Tab::Player,
+        };
+
         Ok(Self {
-            tab: Tab::Player,
+            tab,
             settings,
             player,
             tracks,
@@ -468,10 +477,10 @@ impl eframe::App for YtMp3App {
                 ui.heading("YT MP3");
                 ui.separator();
                 let tabs = [
-                    (Tab::Player, "🎵 플레이어"),
-                    (Tab::Convert, "⬇️ 변환"),
+                    (Tab::Player, "♪ 플레이어"),
+                    (Tab::Convert, "↓ 변환"),
                     (Tab::Ai, "AI 다운로더"),
-                    (Tab::Settings, "⚙️ 설정"),
+                    (Tab::Settings, "⚙ 설정"),
                 ];
                 for (tab, label) in tabs {
                     if ui.selectable_label(self.tab == tab, label).clicked() {
@@ -654,7 +663,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "YT MP3",
         options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            // Register a CJK capable font so Korean text renders correctly.
+            fonts::setup(&cc.egui_ctx);
+
             let app = YtMp3App::new(settings.clone()).map_err(|e| {
                 let error: Box<dyn std::error::Error + Send + Sync> =
                     Box::new(std::io::Error::other(e));

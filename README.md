@@ -77,6 +77,24 @@ cargo run --release
 3. `AI가 찾아서 자동으로 다운로드` 클릭
 4. AI가 검색 결과에서 한 곡을 직접 골라 URL을 알려주고, 자동으로 MP3 변환·다운로드가 진행됩니다
 
+## 글꼴 (한글 렌더링)
+
+egui 기본 폰트는 라틴 문자만 지원해서 한글이 깨져 보입니다.
+`src/fonts.rs` 가 실행 시점에 한글 capable 폰트를 자동으로 등록합니다.
+
+우선순위:
+1. `resources/fonts/` 에 번들된 폰트 (`KoreanFont.ttf`)
+2. 시스템 폰트 — Windows `malgun.ttf`, macOS `AppleSDGothicNeo.ttc`, Linux `NotoSansCJK`
+3. 이모지 `seguiemj.ttf`, 심볼 `seguisym.ttf` (화살표, 재생 버튼 등)
+
+폰트를 직접 지정하고 싶으면 `resources/fonts/` 에 `.ttf` 를 넣으면 자동으로 우선 사용됩니다.
+
+## 탭 바로가기
+
+```bash
+Y2MP3_TAB=settings cargo run --release   # player | convert | ai | settings
+```
+
 ## 프로젝트 구조
 
 ```text
@@ -84,6 +102,7 @@ y2mp3-rust/
 ├── Cargo.toml
 └── src/
     ├── main.rs              # 앱 부트스트랩, 탭 라우팅, 백그라운드 워커 폴링
+    ├── fonts.rs             # 한글/이모지 폰트 자동 등록
     ├── settings.rs          # JSON 설정 저장 (계정, 폴더, prefs)
     ├── library.rs           # 음악 폴더 스캔 + 디렉터리 트리
     ├── player.rs            # rodio 재생 엔진

@@ -53,7 +53,7 @@ impl AiTabView<'_> {
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.label("🔍 키워드");
+            ui.label("🔎 키워드");
             ui.add(
                 egui::TextEdit::singleline(&mut self.state.keyword)
                     .hint_text("아이유 밤편지, NewJeans, Oasis 곡")

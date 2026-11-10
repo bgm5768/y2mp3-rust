@@ -115,14 +115,17 @@ impl PlayerTabView<'_> {
         let mut seek_requested: Option<std::time::Duration> = None;
 
         ui.horizontal(|ui| {
-            if ui.button("⏮").clicked() {
+            if ui.button("◀◀").clicked() {
                 self.play_previous();
             }
-            if ui.button(if self.player.is_playing() { "⏸" } else { "▶" }).clicked() {
+            if ui.button(if self.player.is_playing() { "❙❙" } else { "▶" }).clicked() {
                 self.player.toggle();
             }
-            if ui.button("⏭").clicked() {
+            if ui.button("▶▶").clicked() {
                 self.play_next();
+            }
+            if ui.button("■").clicked() {
+                self.player.stop();
             }
             ui.label(format_time(position));
             if ui
@@ -138,7 +141,7 @@ impl PlayerTabView<'_> {
             }
             ui.label(format_time(duration));
             ui.separator();
-            ui.label("🔊");
+            ui.label("🔈");
             let mut volume = self.player.volume();
             if ui
                 .add_sized(
