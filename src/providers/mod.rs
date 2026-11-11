@@ -359,25 +359,137 @@ impl PlanItem {
     }
 }
 
-/// What the assistant should do with the request.
+/// What the assistant decided to do with a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestKind {
+pub enum ActionKind {
     /// Find and download new songs / videos.
     Download,
-    /// Clean up the library: names, tags, folders, duplicates.
+    /// Clean up the library (names, tags, folders, duplicates).
     Tidy,
-    /// Build a play queue out of the existing library.
+    /// Build a play queue out of the library.
     Queue,
 }
 
-impl RequestKind {
+impl ActionKind {
     pub fn label(&self) -> &'static str {
         match self {
-            RequestKind::Download => "받기 (다운로드)",
-            RequestKind::Tidy => "파일 정리 · 태그",
-            RequestKind::Queue => "큐 만들기",
+            ActionKind::Download => "곡/영상 찾아서 받기",
+            ActionKind::Tidy => "파일 정리 · 태그",
+            ActionKind::Queue => "재생 큐 만들기",
         }
     }
+
+    pub fn from_name(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "download" | "downloads" | "find" | "search" | "받기" | "다운로드" => {
+                Some(ActionKind::Download)
+            }
+            "tidy" | "organize" | "organise" | "cleanup" | "clean" | "tag" | "tags" | "정리"
+            | "태그" => Some(ActionKind::Tidy),
+            "queue" | "playlist" | "큐" | "재생목록" | "대기열" => Some(ActionKind::Queue),
+            _ => None,
+        }
+    }
+}
+
+/// Ask the assistant which actions a request needs.
+///
+/// The user does not have to pick a mode: the assistant reads the request and
+/// decides (downloading, tidying the library, building a queue - or a mix).
+pub fn plan_actions(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+) -> Result<(Vec<ActionKind>, String, UsageInfo, String), String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("요청 내용을 입력해주세요.".into());
+    }
+
+    let prompt = format!(
+        "사용자 요청: \"{request}\"\n\n\
+         이 요청을 처리하려면 어떤 작업이 필요한지 골라주세요.\n\
+         - download: YouTube에서 새 곡/영상을 찾아서 다운로드\n\
+         - tidy: 파일 정리 (이름을 '가수 - 제목' 으로 바꾸기, 태그 채우기, \
+         장르/가수 폴더로 분류, 중복 파일 정리)\n\
+         - queue: 지금 가지고 있는 곡들로 재생 큐 만들기\n\
+         - 여러 작업이 필요하면 여러 개를 고르세요.\n\
+         - reason: 왜 그렇게 판단했는지 한 문장\n\
+         - 반드시 소수점 없이 JSON만 출력하세요:\n\
+         {{\"actions\":[\"download\"],\"reason\":\"...\"}}"
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let (actions, reason) = parse_actions(&response.text);
+    if actions.is_empty() {
+        return Err("요청을 어떤 작업으로 처리할지 판단하지 못했습니다.".into());
+    }
+    Ok((actions, reason, response.usage, response.model))
+}
+
+/// Parse the JSON answer of the provider into a list of actions.
+pub fn parse_actions(text: &str) -> (Vec<ActionKind>, String) {
+    let cleaned = strip_code_fence(text);
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        let actions: Vec<ActionKind> = value
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let name = match entry {
+                            serde_json::Value::String(text) => text.clone(),
+                            other => other
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        };
+                        ActionKind::from_name(&name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !actions.is_empty() {
+            let reason = value
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            return (actions, reason);
+        }
+    }
+
+    // Fallback: look for the keywords in the plain answer.
+    let mut actions = Vec::new();
+    let lower = cleaned.to_lowercase();
+    for (needle, action) in [
+        ("download", ActionKind::Download),
+        ("tidy", ActionKind::Tidy),
+        ("organize", ActionKind::Tidy),
+        ("tag", ActionKind::Tidy),
+        ("queue", ActionKind::Queue),
+        ("playlist", ActionKind::Queue),
+    ] {
+        if lower.contains(needle) && !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    if actions.is_empty() {
+        actions.push(ActionKind::Download);
+    }
+    (actions, String::new())
 }
 
 /// One file the assistant wants to clean up.
@@ -927,6 +1039,20 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].0, "C:/m/a.mp3");
         assert_eq!(tracks[0].1, "비 오는 날");
+    }
+
+    #[test]
+    fn parses_the_actions() {
+        let (actions, reason) = parse_actions(r#"{"actions":["tidy","queue"],"reason":"정리 후 큐"}"#);
+        assert_eq!(actions, vec![ActionKind::Tidy, ActionKind::Queue]);
+        assert_eq!(reason, "정리 후 큐");
+
+        let (actions, _) = parse_actions(r#"{"actions":["download"],"reason":""}"#);
+        assert_eq!(actions, vec![ActionKind::Download]);
+
+        // Broken JSON falls back to the keywords.
+        let (actions, _) = parse_actions("I will tidy the files first");
+        assert_eq!(actions, vec![ActionKind::Tidy]);
     }
 }
 

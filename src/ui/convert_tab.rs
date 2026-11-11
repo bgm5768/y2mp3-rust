@@ -12,6 +12,8 @@ pub struct ConvertTabState {
     pub video_quality: String,
     pub video_format: String,
     pub last_analysis: String,
+    /// The job queue can be folded away.
+    pub show_queue: bool,
 }
 
 impl Default for ConvertTabState {
@@ -24,6 +26,7 @@ impl Default for ConvertTabState {
             video_quality: "best".into(),
             video_format: "mp4".into(),
             last_analysis: String::new(),
+            show_queue: false,
         }
     }
 }
@@ -192,7 +195,14 @@ impl ConvertTabView<'_> {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("작업 큐").strong());
+            let mut show_queue = self.state.show_queue;
+            if ui
+                .selectable_label(show_queue, "▾ 작업 큐")
+                .clicked()
+            {
+                show_queue = !show_queue;
+            }
+            self.state.show_queue = show_queue;
             ui.label(
                 RichText::new(self.summary()).small().color(egui::Color32::GRAY),
             );
@@ -200,6 +210,10 @@ impl ConvertTabView<'_> {
                 actions.push(ConvertAction::Clear);
             }
         });
+
+        if !self.state.show_queue {
+            return actions;
+        }
 
         if self.jobs.is_empty() {
             ui.label(

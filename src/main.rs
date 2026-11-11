@@ -27,7 +27,7 @@ use eframe::egui;
 
 use converter::{Job, JobMode, JobOptions, JobStatus, QueueEvent};
 use player::Player;
-use providers::{LoginEvent, ProviderKind, RequestKind};
+use providers::{LoginEvent, ProviderKind};
 use settings::Settings;
 use updater::UpdateState;
 
@@ -60,6 +60,8 @@ enum WorkerMessage {
     QueuePlan(Result<(Vec<(String, String)>, providers::UsageInfo, String), String>),
     /// The assistant picked the next song (auto DJ).
     NextTrack(Option<String>),
+    /// The assistant decided what has to be done with the request.
+    AiActions(Result<(Vec<providers::ActionKind>, String, providers::UsageInfo, String), String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
 }
@@ -437,6 +439,48 @@ impl YtMp3App {
                 WorkerMessage::AiChatNote(note) => {
                     self.ai_tab.status = note;
                 }
+                WorkerMessage::AiActions(result) => {
+                    match result {
+                        Ok((actions, reason, usage, _model)) => {
+                            self.apply_usage_info(&usage);
+                            let labels: Vec<String> = actions
+                                .iter()
+                                .map(|action| action.label().to_string())
+                                .collect();
+                            let mut note = format!("{} 할게요.", labels.join(" + "));
+                            if !reason.is_empty() {
+                                note.push(' ');
+                                note.push_str(&reason);
+                            }
+                            self.ai_tab
+                                .messages
+                                .push(ChatMessage::assistant(note));
+                            self.ai_tab.status = "작업 중...".into();
+
+                            let prompt = self.ai_tab.last_prompt.clone();
+                            for action in actions {
+                                match action {
+                                    providers::ActionKind::Download => {
+                                        self.start_ai_download(&prompt)
+                                    }
+                                    providers::ActionKind::Tidy => {
+                                        self.start_library_plan(&prompt)
+                                    }
+                                    providers::ActionKind::Queue => {
+                                        self.start_queue_plan(&prompt)
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let message = format!("요청을 이해하지 못했습니다: {e}");
+                            self.ai_tab.busy = false;
+                            self.ai_tab.status = message.clone();
+                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                            self.show_toast(&message, true);
+                        }
+                    }
+                }
                 WorkerMessage::LibraryPlan(result) => {
                     self.ai_tab.busy = false;
                     match result {
@@ -801,13 +845,38 @@ impl YtMp3App {
         }
     }
 
-    /// Start the request the user asked for (download / tidy / queue).
+    /// Start a request. The assistant decides what has to be done.
     fn start_ai_request(&mut self, prompt: &str) {
-        match self.ai_tab.request_kind {
-            RequestKind::Download => self.start_ai_chat(prompt),
-            RequestKind::Tidy => self.start_library_plan(prompt),
-            RequestKind::Queue => self.start_queue_plan(prompt),
+        if self.ai_tab.busy {
+            return;
         }
+        let Some(account) = self.active_ai_account() else {
+            self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            self.show_toast("지원하지 않는 계정입니다.", true);
+            return;
+        };
+
+        self.ai_tab.messages.push(ChatMessage::user(prompt));
+        self.ai_tab.last_prompt = prompt.to_string();
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "요청을 이해하는 중...".into();
+
+        let mut account = account;
+        if account.kind == "gemini" {
+            account.model = providers::gemini::DEFAULT_MODEL.to_string();
+        } else if !self.ai_tab.selected_model.is_empty() {
+            account.model = self.ai_tab.selected_model.clone();
+        }
+
+        let prompt = prompt.to_string();
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = providers::plan_actions(kind, &account, &prompt);
+            let _ = tx.send(WorkerMessage::AiActions(result));
+        });
     }
 
     /// Ask the assistant to clean up the music library.
@@ -824,7 +893,6 @@ impl YtMp3App {
             return;
         };
 
-        self.ai_tab.messages.push(ChatMessage::user(prompt));
         self.ai_tab.busy = true;
         self.ai_tab.status = "라이브러리를 정리하는 중...".into();
 
@@ -910,7 +978,6 @@ impl YtMp3App {
             return;
         };
 
-        self.ai_tab.messages.push(ChatMessage::user(prompt));
         self.ai_tab.busy = true;
         self.ai_tab.status = "큐를 만드는 중...".into();
 
@@ -988,7 +1055,7 @@ impl YtMp3App {
     }
     /// Turn a free-form request into a list of songs and download them.
     /// Turn a free-form request into a list of items and download them.
-    fn start_ai_chat(&mut self, prompt: &str) {
+    fn start_ai_download(&mut self, prompt: &str) {
         if self.ai_tab.busy {
             return;
         }
@@ -1002,7 +1069,6 @@ impl YtMp3App {
             return;
         };
 
-        self.ai_tab.messages.push(ChatMessage::user(prompt));
         self.ai_tab.busy = true;
         self.ai_tab.status = "AI가 곡 목록을 만드는 중...".into();
 

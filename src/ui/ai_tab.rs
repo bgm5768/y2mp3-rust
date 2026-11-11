@@ -1,8 +1,4 @@
-//! AI downloader tab: a small chat that turns a request into downloads.
-//!
-//! The user writes what they want in plain Korean ("J-POP 노래중 스파이에어 은혼
-//! 노래 중복안되게 받아줘"), the provider turns it into a list of songs and the
-//! app searches YouTube for every one of them.
+//! AI downloader tab: a chat that turns a request into downloads.
 
 use egui::RichText;
 
@@ -39,8 +35,8 @@ impl ChatMessage {
 pub struct AiTabState {
     /// The request the user is typing.
     pub prompt_input: String,
-    /// What the assistant should do with the request.
-    pub request_kind: crate::providers::RequestKind,
+    /// The last request (used when the assistant picks the actions).
+    pub last_prompt: String,
     pub selected_account: String,
     pub selected_model: String,
     pub status: String,
@@ -58,7 +54,7 @@ impl Default for AiTabState {
     fn default() -> Self {
         Self {
             prompt_input: String::new(),
-            request_kind: crate::providers::RequestKind::Download,
+            last_prompt: String::new(),
             selected_account: String::new(),
             selected_model: String::new(),
             status: "무엇을 찾아볼까요? 원하는 곡을 문장으로 적어주세요.".into(),
@@ -89,37 +85,83 @@ pub struct AiTabView<'a> {
 }
 
 /// Example requests shown when the conversation is still empty.
-const EXAMPLES: [&str; 2] = [
+const EXAMPLES: [&str; 3] = [
     "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.",
     "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘",
+    "내 음악 파일 이름이랑 태그 정리하고 장르별로 분류해줘",
 ];
 
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
         let mut actions = Vec::new();
 
-        // Compact header: title + the provider that answers.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("AI 다운로더").strong());
-            if !self.active_provider.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "· 자동으로 {} 사용",
-                        self.active_provider
-                    ))
-                    .small()
-                    .color(egui::Color32::GRAY),
-                );
-            }
-        });
+        // Top bar: account, model and the usage button.
+        if !self.accounts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("AI").strong());
+                egui::ComboBox::from_id_salt("ai-account")
+                    .width(160.0)
+                    .selected_text(
+                        self.accounts
+                            .iter()
+                            .find(|(id, _, _)| *id == self.state.selected_account)
+                            .map(|(_, name, _)| name.clone())
+                            .unwrap_or_else(|| "선택".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (id, name, logged) in &self.accounts {
+                            let text = if *logged {
+                                name.clone()
+                            } else {
+                                format!("{name} (로그인 필요)")
+                            };
+                            ui.selectable_value(&mut self.state.selected_account, id.clone(), text);
+                        }
+                    });
 
-        // Conversation.
+                egui::ComboBox::from_id_salt("ai-model")
+                    .width(160.0)
+                    .selected_text(
+                        self.models
+                            .iter()
+                            .find(|m| m.id == self.state.selected_model)
+                            .map(|m| m.label.clone())
+                            .unwrap_or_else(|| "모델 선택".into()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for model in &self.models {
+                            ui.selectable_value(
+                                &mut self.state.selected_model,
+                                model.id.clone(),
+                                model.label.clone(),
+                            );
+                        }
+                    });
+
+                if ui.button("사용량 새로고침").clicked() {
+                    actions.push(AiAction::RefreshUsage);
+                }
+            });
+            ui.separator();
+        }
+
+        // The chat fills the window, the input stays at the bottom and the
+        // URL section below still has room.
+        let input_height = 74.0;
+        let url_section = 170.0;
+        let chat_height = (ui.available_height() - input_height - url_section).max(80.0);
+
         egui::ScrollArea::vertical()
             .id_salt("ai-chat")
             .auto_shrink([false, false])
-            .max_height(76.0)
+            .max_height(chat_height)
             .show(ui, |ui| {
                 if self.state.messages.is_empty() {
+                    ui.label(
+                        RichText::new("예시")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
                     for example in EXAMPLES {
                         let response = ui.add(
                             egui::Label::new(RichText::new(format!("· {example}")).small())
@@ -156,16 +198,27 @@ impl AiTabView<'_> {
                 }
             });
 
-        // Input.
+        // Input box (Enter sends, Shift+Enter makes a new line).
         ui.add_space(4.0);
         let mut send = false;
-        let input = egui::TextEdit::multiline(&mut self.state.prompt_input)
-            .hint_text("예) J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘. (Ctrl+Enter)")
+        let output = egui::TextEdit::multiline(&mut self.state.prompt_input)
+            .hint_text("무엇을 해드릴까요? (Enter 로 전송)")
             .desired_rows(2)
-            .desired_width(ui.available_width());
-        let output = input.show(ui);
-        // Ctrl+Enter sends the request.
-        if output.response.ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
+            .desired_width(ui.available_width())
+            .show(ui);
+
+        let enter = output
+            .response
+            .ctx
+            .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        if enter {
+            // egui already inserted the line break - take it away again.
+            if self.state.prompt_input.ends_with('\n') {
+                self.state.prompt_input.pop();
+            }
+            if self.state.prompt_input.ends_with('\r') {
+                self.state.prompt_input.pop();
+            }
             send = true;
         }
 
@@ -184,23 +237,6 @@ impl AiTabView<'_> {
             {
                 send = true;
             }
-            // What should the assistant do with the request?
-            egui::ComboBox::from_id_salt("ai-request-kind")
-                .width(140.0)
-                .selected_text(self.state.request_kind.label())
-                .show_ui(ui, |ui| {
-                    for kind in [
-                        crate::providers::RequestKind::Download,
-                        crate::providers::RequestKind::Tidy,
-                        crate::providers::RequestKind::Queue,
-                    ] {
-                        ui.selectable_value(
-                            &mut self.state.request_kind,
-                            kind,
-                            kind.label(),
-                        );
-                    }
-                });
             ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
         });
 
@@ -210,56 +246,6 @@ impl AiTabView<'_> {
                 self.state.prompt_input.clear();
                 actions.push(AiAction::Send(prompt));
             }
-        }
-
-        // Account + model.
-        if !self.accounts.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("계정");
-                egui::ComboBox::from_id_salt("ai-account")
-                    .width(165.0)
-                    .selected_text(
-                        self.accounts
-                            .iter()
-                            .find(|(id, _, _)| *id == self.state.selected_account)
-                            .map(|(_, name, _)| name.clone())
-                            .unwrap_or_else(|| "선택".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (id, name, logged) in &self.accounts {
-                            let text = if *logged {
-                                name.clone()
-                            } else {
-                                format!("{name} (로그인 필요)")
-                            };
-                            ui.selectable_value(&mut self.state.selected_account, id.clone(), text);
-                        }
-                    });
-
-                ui.label("모델");
-                egui::ComboBox::from_id_salt("ai-model")
-                    .width(165.0)
-                    .selected_text(
-                        self.models
-                            .iter()
-                            .find(|m| m.id == self.state.selected_model)
-                            .map(|m| m.label.clone())
-                            .unwrap_or_else(|| "모델 선택".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for model in &self.models {
-                            ui.selectable_value(
-                                &mut self.state.selected_model,
-                                model.id.clone(),
-                                model.label.clone(),
-                            );
-                        }
-                    });
-
-                if ui.button("사용량 새로고침").clicked() {
-                    actions.push(AiAction::RefreshUsage);
-                }
-            });
         }
 
         // Status + usage in one line.
