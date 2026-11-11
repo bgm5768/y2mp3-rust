@@ -115,6 +115,11 @@ impl YtMp3App {
 
         // Restore the model list for already signed-in accounts.
         app.refresh_models();
+        // Fetch the quota of the default account in the background so the
+        // settings tab shows it right away.
+        if let Some(account) = app.settings.default_account().cloned() {
+            app.refresh_usage(&account.id);
+        }
         Ok(app)
     }
 
@@ -347,6 +352,7 @@ impl YtMp3App {
                                 kind.slug(),
                                 providers::oauth::base64_url_encode(account.account.as_bytes())
                             );
+                            let account_id = account.id.clone();
                             self.settings.accounts.retain(|a| a.id != account.id);
                             self.settings.accounts.push(account);
                             if self.settings.default_account_id.is_empty() {
@@ -355,6 +361,8 @@ impl YtMp3App {
                             }
                             let _ = self.settings.save();
                             self.refresh_models();
+                            // Show the quota/quota info right away.
+                            self.refresh_usage(&account_id);
                             self.show_toast("로그인 완료", false);
                         }
                     } else {
