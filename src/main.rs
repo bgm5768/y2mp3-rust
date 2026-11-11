@@ -673,6 +673,77 @@ impl YtMp3App {
 
 #[cfg(test)]
 mod tests {
+    /// Full AI flow: search YouTube, let the provider pick a song, download it.
+    ///
+    /// Run with: `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires network access and a signed-in provider"]
+    fn ai_picks_a_song_and_downloads_it() {
+        let settings = crate::settings::Settings::load();
+        let Some(account) = settings
+            .accounts
+            .iter()
+            .find(|a| a.is_logged_in())
+            .cloned()
+        else {
+            panic!("no signed-in account found in {}", crate::settings::Settings::config_path().display());
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        println!("using account: {} ({})", account.name, account.kind);
+
+        let ytdlp = crate::converter::ytdlp_path("").expect("yt-dlp not found");
+        let ffmpeg = crate::converter::ffmpeg_path("");
+
+        let candidates = crate::converter::search_youtube(&ytdlp, "아이유 밤편지", 5);
+        assert!(!candidates.is_empty(), "yt-dlp search returned nothing");
+
+        let (url, _usage, _model) =
+            crate::providers::pick_song(kind, &account, "아이유 밤편지", &candidates)
+                .expect("the provider did not pick a song");
+        println!("picked: {url}");
+
+        let dir = std::env::temp_dir().join("y2mp3-ai-download-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = crate::converter::JobOptions {
+            mode: crate::converter::JobMode::Audio,
+            quality: "192".into(),
+            format: "mp3".into(),
+            video_quality: "best".into(),
+            video_format: "mp4".into(),
+            save_path: dir.to_string_lossy().to_string(),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::Mutex::new(false));
+        crate::converter::run_job(
+            1,
+            &url,
+            &options,
+            &ytdlp,
+            ffmpeg.as_deref(),
+            tx,
+            cancel,
+        );
+
+        let mut finished = false;
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(240)) {
+            match event.status {
+                crate::converter::JobStatus::Done => {
+                    finished = true;
+                    println!("downloaded: {}", event.file_path);
+                }
+                crate::converter::JobStatus::Error(error) => panic!("download failed: {error}"),
+                _ => {}
+            }
+        }
+        assert!(finished, "the download never finished");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(!files.is_empty(), "no file was written");
+    }
+
     #[test]
     fn codex_usage_payload_is_parsed() {
         // Real payload shape returned by chatgpt.com/backend-api/codex/usage
