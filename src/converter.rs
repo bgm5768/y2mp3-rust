@@ -166,30 +166,84 @@ pub fn analyze_input(text: &str) -> (Vec<String>, Vec<String>, usize) {
     (valid, invalid, duplicates)
 }
 
+/// Run a program with a timeout and return (success, stdout, stderr).
+///
+/// `yt-dlp` can hang when YouTube stalls; without a timeout the whole
+/// request would never finish.
+pub fn run_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<(bool, String, String)> {
+    let mut child = hidden_command(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+            buffer
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+            buffer
+        })
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    };
+
+    let out = stdout
+        .and_then(|handle| handle.join().ok())
+        .map(|buffer| String::from_utf8_lossy(&buffer).to_string())
+        .unwrap_or_default();
+    let err = stderr
+        .and_then(|handle| handle.join().ok())
+        .map(|buffer| String::from_utf8_lossy(&buffer).to_string())
+        .unwrap_or_default();
+    Some((status.map(|s| s.success()).unwrap_or(false), out, err))
+}
+
 /// Search YouTube using yt-dlp and return `(title, url)` pairs.
 pub fn search_youtube(ytdlp: &Path, query: &str, limit: usize) -> Vec<(String, String)> {
-    let output = hidden_command(ytdlp)
-        .args([
-            &format!("ytsearch{limit}:{query}"),
-            "--dump-json",
-            "--skip-download",
-            "--no-warnings",
-            "--flat-playlist",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-
-    let Ok(output) = output else {
+    let args = [
+        format!("ytsearch{limit}:{query}"),
+        "--dump-json".to_string(),
+        "--skip-download".to_string(),
+        "--no-warnings".to_string(),
+        "--flat-playlist".to_string(),
+    ];
+    let borrowed: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let Some((_, stdout, _)) = run_with_timeout(
+        ytdlp,
+        &borrowed,
+        std::time::Duration::from_secs(60),
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
 
-    let text = String::from_utf8_lossy(&output.stdout);
     let mut results = Vec::new();
-    for line in text.lines() {
+    for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -589,6 +643,23 @@ pub fn spawn_queue() -> (Sender<QueueEvent>, Receiver<QueueEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_hanging_process_is_killed() {
+        let start = std::time::Instant::now();
+        // `ping -n 6` sleeps for about five seconds.
+        let result = run_with_timeout(
+            Path::new("cmd"),
+            &["/C", "ping -n 6 127.0.0.1 > nul"],
+            std::time::Duration::from_secs(2),
+        );
+        assert!(result.is_none(), "the process should have timed out");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the timeout did not work"
+        );
+    }
 
     /// End-to-end download check (needs network + yt-dlp/ffmpeg).
     ///

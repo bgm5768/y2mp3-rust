@@ -3,7 +3,6 @@
 //! Everything the assistant plans for the music folder is applied here.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use crate::providers::FilePlan;
 
@@ -127,33 +126,35 @@ pub fn write_tags(
         .to_string();
     let temp = path.with_file_name(format!("{file_name}.tagging.{extension}"));
 
-    let mut command = crate::converter::hidden_command(ffmpeg);
-    command
-        .arg("-y")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(path)
-        .arg("-c")
-        .arg("copy")
-        .arg("-id3v2_version")
-        .arg("3");
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        path.to_string_lossy().to_string(),
+        "-c".into(),
+        "copy".into(),
+        "-id3v2_version".into(),
+        "3".into(),
+    ];
     for (key, value) in tags {
-        command
-            .arg("-metadata")
-            .arg(format!("{key}={value}"));
+        args.push("-metadata".into());
+        args.push(format!("{key}={value}"));
     }
-    command.arg(&temp);
+    args.push(temp.to_string_lossy().to_string());
 
-    let output = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("ffmpeg 실행 실패: {e}"))?;
-
-    if !output.status.success() {
+    let borrowed: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let Some((success, _, error)) = crate::converter::run_with_timeout(
+        ffmpeg,
+        &borrowed,
+        std::time::Duration::from_secs(120),
+    ) else {
         let _ = std::fs::remove_file(&temp);
-        let error = String::from_utf8_lossy(&output.stderr);
+        return Err("ffmpeg 이 응답하지 않아 태그를 쓰지 못했습니다.".into());
+    };
+
+    if !success {
+        let _ = std::fs::remove_file(&temp);
         return Err(format!(
             "태그를 쓰지 못했습니다: {}",
             error.lines().last().unwrap_or("알 수 없는 오류")

@@ -53,15 +53,15 @@ enum WorkerMessage {
     /// Progress note of the AI chat.
     AiChatNote(String),
     /// The chat finished: the songs to download (or an error).
-    AiChatDone(Result<(Vec<PlannedItem>, providers::UsageInfo, String), String>),
+    AiChatDone(u64, Result<(Vec<PlannedItem>, providers::UsageInfo, String), String>),
     /// The library clean-up plan is ready.
-    LibraryPlan(Result<(Vec<providers::FilePlan>, providers::UsageInfo, String), String>),
+    LibraryPlan(u64, Result<(Vec<providers::FilePlan>, providers::UsageInfo, String), String>),
     /// The queue plan is ready.
-    QueuePlan(Result<(Vec<(String, String)>, providers::UsageInfo, String), String>),
+    QueuePlan(u64, Result<(Vec<(String, String)>, providers::UsageInfo, String), String>),
     /// The assistant picked the next song (auto DJ).
     NextTrack(Option<String>),
     /// The assistant decided what has to be done with the request.
-    AiActions(Result<(Vec<providers::ActionKind>, String, providers::UsageInfo, String), String>),
+    AiActions(u64, Result<(Vec<providers::ActionKind>, String, providers::UsageInfo, String), String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
 }
@@ -154,6 +154,10 @@ struct YtMp3App {
     usage_by_account: Vec<(String, String)>,
     tool_status: deps::ToolStatus,
     installing_tool: Option<String>,
+    /// Id of the running AI request (older results are ignored).
+    ai_request_id: u64,
+    /// When the running request started (watchdog).
+    ai_busy_since: Option<Instant>,
     toast: Option<(String, bool, Instant)>,
 }
 
@@ -198,6 +202,8 @@ impl YtMp3App {
             usage_by_account: Vec::new(),
             tool_status,
             installing_tool: None,
+            ai_request_id: 0,
+            ai_busy_since: None,
             toast: None,
         };
 
@@ -439,7 +445,10 @@ impl YtMp3App {
                 WorkerMessage::AiChatNote(note) => {
                     self.ai_tab.status = note;
                 }
-                WorkerMessage::AiActions(result) => {
+                WorkerMessage::AiActions(id, result) => {
+                    if id != self.ai_request_id {
+                        return;
+                    }
                     match result {
                         Ok((actions, reason, usage, _model)) => {
                             self.apply_usage_info(&usage);
@@ -481,7 +490,10 @@ impl YtMp3App {
                         }
                     }
                 }
-                WorkerMessage::LibraryPlan(result) => {
+                WorkerMessage::LibraryPlan(id, result) => {
+                    if id != self.ai_request_id {
+                        return;
+                    }
                     self.ai_tab.busy = false;
                     match result {
                         Ok((plans, usage, _model)) => {
@@ -514,7 +526,10 @@ impl YtMp3App {
                         }
                     }
                 }
-                WorkerMessage::QueuePlan(result) => {
+                WorkerMessage::QueuePlan(id, result) => {
+                    if id != self.ai_request_id {
+                        return;
+                    }
                     self.ai_tab.busy = false;
                     match result {
                         Ok((tracks, usage, _model)) => {
@@ -563,7 +578,10 @@ impl YtMp3App {
                         self.player_tab.status = format!("AI가 다음 곡을 골랐습니다: {}", track.title);
                     }
                 }
-                WorkerMessage::AiChatDone(result) => {
+                WorkerMessage::AiChatDone(id, result) => {
+                    if id != self.ai_request_id {
+                        return;
+                    }
                     self.ai_tab.busy = false;
                     match result {
                         Ok((planned, usage, model)) => {
@@ -845,6 +863,23 @@ impl YtMp3App {
         }
     }
 
+    /// Start a new AI request. Older results are ignored from then on.
+    fn next_request_id(&mut self) -> u64 {
+        self.ai_request_id += 1;
+        self.ai_request_id
+    }
+
+    /// Stop the running request (the late result is ignored).
+    fn cancel_ai_request(&mut self) {
+        self.ai_request_id += 1;
+        self.ai_tab.busy = false;
+        self.ai_busy_since = None;
+        self.ai_tab.status = "요청을 취소했습니다.".into();
+        self.ai_tab
+            .messages
+            .push(ChatMessage::assistant("요청을 취소했습니다."));
+    }
+
     /// Start a request. The assistant decides what has to be done.
     fn start_ai_request(&mut self, prompt: &str) {
         if self.ai_tab.busy {
@@ -872,18 +907,22 @@ impl YtMp3App {
         }
 
         let prompt = prompt.to_string();
+        let id = self.next_request_id();
         let tx = self.worker_tx.clone();
         std::thread::spawn(move || {
-            let result = providers::plan_actions(kind, &account, &prompt);
-            let _ = tx.send(WorkerMessage::AiActions(result));
+            // A panic must not leave the UI waiting forever.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                providers::plan_actions(kind, &account, &prompt)
+            }))
+            .unwrap_or_else(|_| {
+                Err("요청 처리 중 오류가 발생했습니다.".to_string())
+            });
+            let _ = tx.send(WorkerMessage::AiActions(id, result));
         });
     }
 
     /// Ask the assistant to clean up the music library.
     fn start_library_plan(&mut self, prompt: &str) {
-        if self.ai_tab.busy {
-            return;
-        }
         let Some(account) = self.active_ai_account() else {
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
             return;
@@ -911,10 +950,14 @@ impl YtMp3App {
             .collect();
 
         let prompt = prompt.to_string();
+        let id = self.next_request_id();
         let tx = self.worker_tx.clone();
         std::thread::spawn(move || {
-            let result = providers::plan_library(kind, &account, &prompt, &files);
-            let _ = tx.send(WorkerMessage::LibraryPlan(result));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                providers::plan_library(kind, &account, &prompt, &files)
+            }))
+            .unwrap_or_else(|_| Err("정리 계획 생성 중 오류가 발생했습니다.".to_string()));
+            let _ = tx.send(WorkerMessage::LibraryPlan(id, result));
         });
     }
 
@@ -966,9 +1009,6 @@ impl YtMp3App {
 
     /// Ask the assistant to build a play queue out of the library.
     fn start_queue_plan(&mut self, prompt: &str) {
-        if self.ai_tab.busy {
-            return;
-        }
         let Some(account) = self.active_ai_account() else {
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
             return;
@@ -995,10 +1035,14 @@ impl YtMp3App {
             .collect();
 
         let prompt = prompt.to_string();
+        let id = self.next_request_id();
         let tx = self.worker_tx.clone();
         std::thread::spawn(move || {
-            let result = providers::plan_queue(kind, &account, &prompt, &candidates);
-            let _ = tx.send(WorkerMessage::QueuePlan(result));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                providers::plan_queue(kind, &account, &prompt, &candidates)
+            }))
+            .unwrap_or_else(|_| Err("큐 생성 중 오류가 발생했습니다.".to_string()));
+            let _ = tx.send(WorkerMessage::QueuePlan(id, result));
         });
     }
 
@@ -1056,9 +1100,6 @@ impl YtMp3App {
     /// Turn a free-form request into a list of songs and download them.
     /// Turn a free-form request into a list of items and download them.
     fn start_ai_download(&mut self, prompt: &str) {
-        if self.ai_tab.busy {
-            return;
-        }
         // Use whatever provider is signed in (default account first).
         let Some(account) = self.active_ai_account() else {
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
@@ -1105,6 +1146,7 @@ impl YtMp3App {
         }
 
         let prompt = prompt.to_string();
+        let id = self.next_request_id();
         let tx = self.worker_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(WorkerMessage::AiChatNote(
@@ -1114,7 +1156,7 @@ impl YtMp3App {
             let (items, usage, model) = match providers::plan_items(kind, &account, &prompt) {
                 Ok(result) => result,
                 Err(e) => {
-                    let _ = tx.send(WorkerMessage::AiChatDone(Err(e)));
+                    let _ = tx.send(WorkerMessage::AiChatDone(id, Err(e)));
                     return;
                 }
             };
@@ -1125,9 +1167,10 @@ impl YtMp3App {
             )));
 
             let Some(ytdlp) = converter::ytdlp_path("") else {
-                let _ = tx.send(WorkerMessage::AiChatDone(Err(
-                    "yt-dlp 를 찾을 수 없습니다. 변환 탭에서 설치해주세요.".into(),
-                )));
+                let _ = tx.send(WorkerMessage::AiChatDone(
+                    id,
+                    Err("yt-dlp 를 찾을 수 없습니다. 변환 탭에서 설치해주세요.".into()),
+                ));
                 return;
             };
 
@@ -1193,7 +1236,7 @@ impl YtMp3App {
                 });
             }
 
-            let _ = tx.send(WorkerMessage::AiChatDone(Ok((planned, usage, model))));
+            let _ = tx.send(WorkerMessage::AiChatDone(id, Ok((planned, usage, model))));
         });
     }
 
@@ -1740,6 +1783,24 @@ impl eframe::App for YtMp3App {
             self.start_auto_dj();
         }
 
+        // Watchdog: a request that never answers must not block the app.
+        if self.ai_tab.busy {
+            let since = self.ai_busy_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(240) {
+                self.ai_request_id += 1;
+                self.ai_tab.busy = false;
+                self.ai_busy_since = None;
+                let message = "요청이 너무 오래 걸려 중단했습니다. 다시 시도해보세요.".to_string();
+                self.ai_tab.status = message.clone();
+                self.ai_tab
+                    .messages
+                    .push(ChatMessage::assistant(message.clone()));
+                self.show_toast(&message, true);
+            }
+        } else {
+            self.ai_busy_since = None;
+        }
+
         // Background work is polled from a timer so the UI stays responsive.
         ctx.request_repaint_after(Duration::from_millis(200));
 
@@ -1850,6 +1911,7 @@ impl eframe::App for YtMp3App {
                     match action {
                         AiAction::Send(prompt) => self.start_ai_request(&prompt),
                         AiAction::ApplyTidy => self.apply_library_plan(),
+                        AiAction::Cancel => self.cancel_ai_request(),
                         AiAction::RefreshUsage => {
                             // Refresh the usage of the account that is
                             // currently selected in the combo.

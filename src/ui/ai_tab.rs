@@ -73,6 +73,8 @@ pub enum AiAction {
     RefreshUsage,
     /// Apply the library clean-up plan.
     ApplyTidy,
+    /// Stop the running request.
+    Cancel,
 }
 
 pub struct AiTabView<'a> {
@@ -223,19 +225,20 @@ impl AiTabView<'_> {
         }
 
         ui.horizontal_wrapped(|ui| {
-            let label = if self.state.busy {
-                "작업 중..."
+            if self.state.busy {
+                if ui.button("취소").clicked() {
+                    actions.push(AiAction::Cancel);
+                }
             } else {
-                "보내기"
-            };
-            if ui
-                .add_enabled(
-                    !self.state.busy && !self.state.prompt_input.trim().is_empty(),
-                    egui::Button::new(label),
-                )
-                .clicked()
-            {
-                send = true;
+                if ui
+                    .add_enabled(
+                        !self.state.prompt_input.trim().is_empty(),
+                        egui::Button::new("보내기"),
+                    )
+                    .clicked()
+                {
+                    send = true;
+                }
             }
             ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
         });
