@@ -359,6 +359,319 @@ impl PlanItem {
     }
 }
 
+/// What the assistant should do with the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    /// Find and download new songs / videos.
+    Download,
+    /// Clean up the library: names, tags, folders, duplicates.
+    Tidy,
+    /// Build a play queue out of the existing library.
+    Queue,
+}
+
+impl RequestKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RequestKind::Download => "받기 (다운로드)",
+            RequestKind::Tidy => "파일 정리 · 태그",
+            RequestKind::Queue => "큐 만들기",
+        }
+    }
+}
+
+/// One file the assistant wants to clean up.
+#[derive(Debug, Clone, Default)]
+pub struct FilePlan {
+    /// Path of the file (as reported by the app).
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub mood: String,
+    pub language: String,
+    pub year: String,
+    /// Target folder, e.g. `J-POP/SPYAIR`.
+    pub folder: String,
+    /// Path of the file this one duplicates (it is moved aside, not deleted).
+    pub duplicate_of: String,
+}
+
+impl FilePlan {
+    /// File name the file should get.
+    pub fn file_name(&self) -> String {
+        let title = self.title.trim();
+        let artist = self.artist.trim();
+        if artist.is_empty() || title.is_empty() {
+            if title.is_empty() {
+                artist.to_string()
+            } else {
+                title.to_string()
+            }
+        } else {
+            format!("{artist} - {title}")
+        }
+    }
+
+    /// Tags that are written into the file.
+    pub fn tags(&self) -> Vec<(&'static str, String)> {
+        let mut tags: Vec<(&'static str, String)> = Vec::new();
+        let mut push = |key: &'static str, value: &str| {
+            let value = value.trim();
+            if !value.is_empty() {
+                tags.push((key, value.to_string()));
+            }
+        };
+        push("title", &self.title);
+        push("artist", &self.artist);
+        push("album", &self.album);
+        push("genre", &self.genre);
+        push("date", &self.year);
+        let mut comment = Vec::new();
+        if !self.mood.trim().is_empty() {
+            comment.push(format!("무드: {}", self.mood.trim()));
+        }
+        if !self.language.trim().is_empty() {
+            comment.push(format!("언어: {}", self.language.trim()));
+        }
+        if !comment.is_empty() {
+            tags.push(("comment", comment.join(" · ")));
+        }
+        tags
+    }
+}
+
+/// Ask the assistant to clean up the music library.
+///
+/// `files` holds `(path, file name)` of every audio file.
+pub fn plan_library(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+    files: &[(String, String)],
+) -> Result<(Vec<FilePlan>, UsageInfo, String), String> {
+    if files.is_empty() {
+        return Err("음악 폴더에 정리할 파일이 없습니다.".into());
+    }
+
+    let listing = files
+        .iter()
+        .enumerate()
+        .map(|(i, (path, name))| format!("{}. {name} | {path}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let prompt = format!(
+        "다음은 음악 폴더의 파일 목록입니다.\n{listing}\n\n\
+         사용자 요청: \"{request}\"\n\n\
+         각 파일을 정리해서 아래 정보를 채우세요.\n\
+         - title: 곡 제목 (파일명에서 가수와 제목을 분리하세요)\n\
+         - artist: 가수\n\
+         - album: 앨범 (모르면 빈 문자열)\n\
+         - genre: 장르\n\
+         - mood: 무드/분위기 (한 단어)\n\
+         - language: 노래 언어\n\
+         - year: 발매 연도 (모르면 빈 문자열)\n\
+         - folder: 분류 폴더. \"장르/가수\" 형식 (예: \"J-POP/SPYAIR\"). 없으면 빈 문자열\n\
+         - duplicate_of: 같은 곡의 다른 파일이 있으면 그 파일의 path, 없으면 빈 문자열\n\
+         - 반드시 소수점 없이 JSON만 출력하세요:\n\
+         {{\"files\":[{{\"path\":\"...\",\"title\":\"...\",\"artist\":\"...\",\"album\":\"...\",\
+         \"genre\":\"...\",\"mood\":\"...\",\"language\":\"...\",\"year\":\"...\",\"folder\":\"...\",\
+         \"duplicate_of\":\"\"}}]}}",
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let plans = parse_file_plan(&response.text);
+    if plans.is_empty() {
+        return Err("AI가 정리 계획을 만들지 못했습니다.".into());
+    }
+    Ok((plans, response.usage, response.model))
+}
+
+/// Parse the JSON answer of the provider into file plans.
+pub fn parse_file_plan(text: &str) -> Vec<FilePlan> {
+    let cleaned = strip_code_fence(text);
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        if let Some(entries) = value.get("files").and_then(|v| v.as_array()) {
+            let plans: Vec<FilePlan> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let text_of = |key: &str| -> String {
+                        entry
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    };
+                    let path = text_of("path");
+                    if path.is_empty() {
+                        return None;
+                    }
+                    Some(FilePlan {
+                        path,
+                        title: text_of("title"),
+                        artist: text_of("artist"),
+                        album: text_of("album"),
+                        genre: text_of("genre"),
+                        mood: text_of("mood"),
+                        language: text_of("language"),
+                        year: text_of("year"),
+                        folder: text_of("folder"),
+                        duplicate_of: text_of("duplicate_of"),
+                    })
+                })
+                .collect();
+            if !plans.is_empty() {
+                return plans;
+            }
+        }
+    }
+
+    // Fallback: read the plain text pairs.
+    let mut plans = Vec::new();
+    for (path, name) in plain_pairs(&cleaned, "path", "title") {
+        plans.push(FilePlan {
+            path,
+            title: name,
+            ..Default::default()
+        });
+    }
+    plans
+}
+
+/// Ask the assistant to build a play queue out of the library.
+///
+/// `candidates` holds `(path, display name)` of every track.
+pub fn plan_queue(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+    candidates: &[(String, String)],
+) -> Result<(Vec<(String, String)>, UsageInfo, String), String> {
+    if candidates.is_empty() {
+        return Err("음악 폴더에 곡이 없습니다.".into());
+    }
+
+    let listing = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (path, name))| format!("{}. {name} | {path}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let prompt = format!(
+        "다음은 음악 폴더의 곡 목록입니다.\n{listing}\n\n\
+         사용자 요청: \"{request}\"\n\n\
+         요청에 맞는 곡을 골라 재생 순서대로 나열하세요.\n\
+         - 이미 있는 곡만 고르세요.\n\
+         - 같은 곡을 두 번 고르지 마세요.\n\
+         - reason: 그 곡을 고른 이유 (한 문장)\n\
+         - 반드시 소수점 없이 JSON만 출력하세요:\n\
+         {{\"tracks\":[{{\"path\":\"...\",\"reason\":\"...\"}}]}}",
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let tracks = parse_queue_plan(&response.text);
+    if tracks.is_empty() {
+        return Err("AI가 큐를 만들지 못했습니다.".into());
+    }
+    Ok((tracks, response.usage, response.model))
+}
+
+/// Parse the JSON answer of the provider into a queue.
+pub fn parse_queue_plan(text: &str) -> Vec<(String, String)> {
+    let cleaned = strip_code_fence(text);
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        if let Some(entries) = value.get("tracks").and_then(|v| v.as_array()) {
+            let tracks: Vec<(String, String)> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let path = entry
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    let reason = entry
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    Some((path, reason))
+                })
+                .collect();
+            if !tracks.is_empty() {
+                return tracks;
+            }
+        }
+    }
+
+    // Fallback: plain "path" list.
+    let mut tracks = Vec::new();
+    let mut rest = cleaned.as_str();
+    while let Some(start) = rest.find("\"path\"") {
+        let tail = &rest[start + 6..];
+        let Some(quote) = tail.find('"') else { break };
+        let tail = &tail[quote + 1..];
+        let Some(end) = tail.find('"') else { break };
+        tracks.push((tail[..end].to_string(), String::new()));
+        rest = &tail[end + 1..];
+    }
+    tracks
+}
+
+/// Find `"key": "value"` pairs in a plain text answer.
+fn plain_pairs(text: &str, key: &str, value_key: &str) -> Vec<(String, String)> {
+    fn value_after(text: &str, key: &str) -> Option<String> {
+        let needle = format!("\"{key}\"");
+        let start = text.find(&needle)? + needle.len();
+        let rest = &text[start..];
+        let colon = rest.find(':')? + 1;
+        let rest = &rest[colon..];
+        let quote = rest.find('"')? + 1;
+        let rest = &rest[quote..];
+        let end = rest.find('"')?;
+        Some(rest[..end].trim().to_string())
+    }
+
+    let mut pairs = Vec::new();
+    let mut rest = text;
+    while let Some(first) = value_after(rest, key) {
+        let second = value_after(rest, value_key).unwrap_or_default();
+        let consumed = rest.find(&format!("\"{key}\"")).map(|i| i + key.len() + 2).unwrap_or(rest.len());
+        rest = &rest[consumed.min(rest.len())..];
+        if first.is_empty() {
+            continue;
+        }
+        pairs.push((first, second));
+    }
+    pairs
+}
+
 /// Ask the provider to turn a free-form request into a list of items.
 ///
 /// The provider answers with JSON so the app can search YouTube for every
@@ -586,6 +899,34 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "밤편지");
         assert_eq!(items[0].artist, "아이유");
+    }
+
+    #[test]
+    fn parses_a_file_plan() {
+        let answer = r#"{"files":[
+            {"path":"C:/m/a.mp3","title":"밤편지","artist":"아이유","album":"album","genre":"J-POP","mood":"감성","language":"한국어","year":"2016","folder":"J-POP/아이유","duplicate_of":""},
+            {"path":"C:/m/b.mp3","title":"밤편지","artist":"아이유","folder":"","duplicate_of":"C:/m/a.mp3"}
+        ]}"#;
+        let plans = parse_file_plan(answer);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].file_name(), "아이유 - 밤편지");
+        assert_eq!(plans[0].folder, "J-POP/아이유");
+        assert_eq!(plans[1].duplicate_of, "C:/m/a.mp3");
+
+        let tags = plans[0].tags();
+        assert!(tags.iter().any(|(key, value)| *key == "title" && value == "밤편지"));
+        assert!(tags.iter().any(|(key, value)| *key == "artist" && value == "아이유"));
+        assert!(tags.iter().any(|(key, value)| *key == "genre" && value == "J-POP"));
+        assert!(tags.iter().any(|(key, value)| *key == "comment" && value.contains("감성")));
+    }
+
+    #[test]
+    fn parses_a_queue_plan() {
+        let answer = r#"{"tracks":[{"path":"C:/m/a.mp3","reason":"비 오는 날"},{"path":"C:/m/b.mp3","reason":""}]}"#;
+        let tracks = parse_queue_plan(answer);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].0, "C:/m/a.mp3");
+        assert_eq!(tracks[0].1, "비 오는 날");
     }
 }
 

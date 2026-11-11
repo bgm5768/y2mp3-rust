@@ -39,6 +39,8 @@ impl ChatMessage {
 pub struct AiTabState {
     /// The request the user is typing.
     pub prompt_input: String,
+    /// What the assistant should do with the request.
+    pub request_kind: crate::providers::RequestKind,
     pub selected_account: String,
     pub selected_model: String,
     pub status: String,
@@ -48,12 +50,15 @@ pub struct AiTabState {
     pub messages: Vec<ChatMessage>,
     /// Skip songs that are already in the music folder.
     pub skip_duplicates: bool,
+    /// A library clean-up plan waiting for the user's confirmation.
+    pub pending_tidy: Vec<crate::providers::FilePlan>,
 }
 
 impl Default for AiTabState {
     fn default() -> Self {
         Self {
             prompt_input: String::new(),
+            request_kind: crate::providers::RequestKind::Download,
             selected_account: String::new(),
             selected_model: String::new(),
             status: "무엇을 찾아볼까요? 원하는 곡을 문장으로 적어주세요.".into(),
@@ -61,6 +66,7 @@ impl Default for AiTabState {
             last_picked: String::new(),
             messages: Vec::new(),
             skip_duplicates: true,
+            pending_tidy: Vec::new(),
         }
     }
 }
@@ -69,6 +75,8 @@ pub enum AiAction {
     /// The user sent a request.
     Send(String),
     RefreshUsage,
+    /// Apply the library clean-up plan.
+    ApplyTidy,
 }
 
 pub struct AiTabView<'a> {
@@ -176,12 +184,24 @@ impl AiTabView<'_> {
             {
                 send = true;
             }
+            // What should the assistant do with the request?
+            egui::ComboBox::from_id_salt("ai-request-kind")
+                .width(140.0)
+                .selected_text(self.state.request_kind.label())
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        crate::providers::RequestKind::Download,
+                        crate::providers::RequestKind::Tidy,
+                        crate::providers::RequestKind::Queue,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.state.request_kind,
+                            kind,
+                            kind.label(),
+                        );
+                    }
+                });
             ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
-            ui.label(
-                RichText::new("개수는 요청에 적으면 그대로, 없으면 AI가 정합니다.")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
         });
 
         if send {
@@ -262,6 +282,22 @@ impl AiTabView<'_> {
                 );
             }
         });
+
+        // A clean-up plan waits for the user's confirmation.
+        if !self.state.pending_tidy.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("정리 계획 {}개 준비됨", self.state.pending_tidy.len()))
+                        .small(),
+                );
+                if ui.button("정리 적용").clicked() {
+                    actions.push(AiAction::ApplyTidy);
+                }
+                if ui.button("취소").clicked() {
+                    self.state.pending_tidy.clear();
+                }
+            });
+        }
 
         actions
     }

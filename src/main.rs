@@ -10,6 +10,7 @@
 mod converter;
 mod deps;
 mod fonts;
+mod library_ops;
 mod library;
 mod player;
 mod providers;
@@ -18,6 +19,7 @@ mod ui;
 mod updater;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,12 +27,11 @@ use eframe::egui;
 
 use converter::{Job, JobMode, JobOptions, JobStatus, QueueEvent};
 use player::Player;
-use providers::{LoginEvent, ProviderKind};
+use providers::{LoginEvent, ProviderKind, RequestKind};
 use settings::Settings;
 use updater::UpdateState;
 
-use ui::ai_tab::{AiAction, AiTabState, AiTabView, ChatMessage};
-use ui::common;
+use ui::ai_tab::{AiAction, AiTabState, AiTabView, ChatMessage};use ui::common;
 use ui::convert_tab::{ConvertAction, ConvertTabState, ConvertTabView};
 use ui::player_tab::{PlayerTabState, PlayerTabView};
 use ui::settings_tab::{SettingsAction, SettingsTabState, SettingsTabView};
@@ -53,6 +54,12 @@ enum WorkerMessage {
     AiChatNote(String),
     /// The chat finished: the songs to download (or an error).
     AiChatDone(Result<(Vec<PlannedItem>, providers::UsageInfo, String), String>),
+    /// The library clean-up plan is ready.
+    LibraryPlan(Result<(Vec<providers::FilePlan>, providers::UsageInfo, String), String>),
+    /// The queue plan is ready.
+    QueuePlan(Result<(Vec<(String, String)>, providers::UsageInfo, String), String>),
+    /// The assistant picked the next song (auto DJ).
+    NextTrack(Option<String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
 }
@@ -430,6 +437,88 @@ impl YtMp3App {
                 WorkerMessage::AiChatNote(note) => {
                     self.ai_tab.status = note;
                 }
+                WorkerMessage::LibraryPlan(result) => {
+                    self.ai_tab.busy = false;
+                    match result {
+                        Ok((plans, usage, _model)) => {
+                            self.apply_usage_info(&usage);
+                            let mut summary = Vec::new();
+                            for plan in &plans {
+                                let mut line = format!("· {}", plan.file_name());
+                                if !plan.folder.trim().is_empty() {
+                                    line.push_str(&format!("  [{}]", plan.folder.trim()));
+                                }
+                                if !plan.duplicate_of.trim().is_empty() {
+                                    line.push_str(" (중복)");
+                                }
+                                summary.push(line);
+                            }
+                            self.ai_tab.pending_tidy = plans;
+                            self.ai_tab
+                                .messages
+                                .push(ChatMessage::assistant(format!(
+                                    "정리 계획을 만들었습니다. 확인 후 '정리 적용'을 누르세요.\n{}",
+                                    summary.join("\n")
+                                )));
+                            self.ai_tab.status = "정리 계획이 준비되었습니다.".into();
+                        }
+                        Err(e) => {
+                            let message = format!("정리 계획을 만들지 못했습니다: {e}");
+                            self.ai_tab.status = message.clone();
+                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                            self.show_toast(&message, true);
+                        }
+                    }
+                }
+                WorkerMessage::QueuePlan(result) => {
+                    self.ai_tab.busy = false;
+                    match result {
+                        Ok((tracks, usage, _model)) => {
+                            self.apply_usage_info(&usage);
+                            let mut queue: Vec<library::Track> = Vec::new();
+                            let mut lines: Vec<String> = Vec::new();
+                            for (path, reason) in &tracks {
+                                if let Some(track) =
+                                    self.tracks.iter().find(|t| t.path == *path)
+                                {
+                                    queue.push(track.clone());
+                                    let mut line = format!("· {}", track.title);
+                                    if !reason.is_empty() {
+                                        line.push_str(&format!(" — {reason}"));
+                                    }
+                                    lines.push(line);
+                                }
+                            }
+                            self.player_tab.queue = queue;
+                            self.ai_tab.messages.push(ChatMessage::assistant(format!(
+                                "재생 큐를 만들었습니다 ({}곡).\n{}",
+                                lines.len(),
+                                lines.join("\n")
+                            )));
+                            self.ai_tab.status = format!("{}곡 큐 완성", lines.len());
+                        }
+                        Err(e) => {
+                            let message = format!("큐를 만들지 못했습니다: {e}");
+                            self.ai_tab.status = message.clone();
+                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                            self.show_toast(&message, true);
+                        }
+                    }
+                }
+                WorkerMessage::NextTrack(path) => {
+                    let Some(path) = path else {
+                        return;
+                    };
+                    let Some(track) = self.tracks.iter().find(|t| t.path == path) else {
+                        return;
+                    };
+                    let track = track.clone();
+                    if let Err(e) = self.player.play_file(&track.path) {
+                        self.player_tab.status = format!("재생할 수 없습니다: {e}");
+                    } else {
+                        self.player_tab.status = format!("AI가 다음 곡을 골랐습니다: {}", track.title);
+                    }
+                }
                 WorkerMessage::AiChatDone(result) => {
                     self.ai_tab.busy = false;
                     match result {
@@ -712,6 +801,191 @@ impl YtMp3App {
         }
     }
 
+    /// Start the request the user asked for (download / tidy / queue).
+    fn start_ai_request(&mut self, prompt: &str) {
+        match self.ai_tab.request_kind {
+            RequestKind::Download => self.start_ai_chat(prompt),
+            RequestKind::Tidy => self.start_library_plan(prompt),
+            RequestKind::Queue => self.start_queue_plan(prompt),
+        }
+    }
+
+    /// Ask the assistant to clean up the music library.
+    fn start_library_plan(&mut self, prompt: &str) {
+        if self.ai_tab.busy {
+            return;
+        }
+        let Some(account) = self.active_ai_account() else {
+            self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            self.show_toast("지원하지 않는 계정입니다.", true);
+            return;
+        };
+
+        self.ai_tab.messages.push(ChatMessage::user(prompt));
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "라이브러리를 정리하는 중...".into();
+
+        let mut account = account;
+        if account.kind == "gemini" {
+            account.model = providers::gemini::DEFAULT_MODEL.to_string();
+        } else if !self.ai_tab.selected_model.is_empty() {
+            account.model = self.ai_tab.selected_model.clone();
+        }
+
+        // (path, file name) of every track.
+        let files: Vec<(String, String)> = self
+            .tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.file_name.clone()))
+            .collect();
+
+        let prompt = prompt.to_string();
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = providers::plan_library(kind, &account, &prompt, &files);
+            let _ = tx.send(WorkerMessage::LibraryPlan(result));
+        });
+    }
+
+    /// Apply the clean-up plan (tags, names, folders, duplicates).
+    fn apply_library_plan(&mut self) {
+        let plans = std::mem::take(&mut self.ai_tab.pending_tidy);
+        if plans.is_empty() {
+            return;
+        }
+        let Some(ffmpeg) = converter::ffmpeg_path(&self.settings.ffmpeg_path) else {
+            self.show_toast("ffmpeg 이 없어 태그를 쓸 수 없습니다.", true);
+            return;
+        };
+
+        let root = PathBuf::from(self.settings.audio_root());
+        let results = library_ops::apply_plan(&ffmpeg, &root, &plans);
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut changed = 0;
+        for result in results {
+            let name = result
+                .target
+                .as_ref()
+                .and_then(|target| target.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&result.label)
+                .to_string();
+            if let Some(error) = result.error {
+                lines.push(format!("· {} — {error}", result.label));
+                continue;
+            }
+            changed += 1;
+            if result.duplicate {
+                lines.push(format!("· {} — 중복이라 '_중복' 폴더로 옮김", result.label));
+            } else {
+                lines.push(format!("· {} → {name}", result.label));
+            }
+        }
+
+        self.ai_tab.messages.push(ChatMessage::assistant(format!(
+            "{}개 파일을 정리했습니다.\n{}",
+            changed,
+            lines.join("\n")
+        )));
+        self.ai_tab.status = format!("{changed}개 파일 정리 완료");
+        self.reload_library();
+        self.show_toast(&format!("{changed}개 파일 정리 완료"), false);
+    }
+
+    /// Ask the assistant to build a play queue out of the library.
+    fn start_queue_plan(&mut self, prompt: &str) {
+        if self.ai_tab.busy {
+            return;
+        }
+        let Some(account) = self.active_ai_account() else {
+            self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            self.show_toast("지원하지 않는 계정입니다.", true);
+            return;
+        };
+
+        self.ai_tab.messages.push(ChatMessage::user(prompt));
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "큐를 만드는 중...".into();
+
+        let mut account = account;
+        if account.kind == "gemini" {
+            account.model = providers::gemini::DEFAULT_MODEL.to_string();
+        } else if !self.ai_tab.selected_model.is_empty() {
+            account.model = self.ai_tab.selected_model.clone();
+        }
+
+        let candidates: Vec<(String, String)> = self
+            .tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.title.clone()))
+            .collect();
+
+        let prompt = prompt.to_string();
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = providers::plan_queue(kind, &account, &prompt, &candidates);
+            let _ = tx.send(WorkerMessage::QueuePlan(result));
+        });
+    }
+
+    /// Let the assistant pick the next song (auto DJ).
+    fn start_auto_dj(&mut self) {
+        if self.ai_tab.busy {
+            return;
+        }
+        let Some(account) = self.active_ai_account() else {
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            return;
+        };
+
+        let mut account = account;
+        if account.kind == "gemini" {
+            account.model = providers::gemini::DEFAULT_MODEL.to_string();
+        }
+
+        let recent: Vec<String> = self
+            .player_tab
+            .queue
+            .iter()
+            .rev()
+            .take(3)
+            .map(|track| track.title.clone())
+            .collect();
+        let last = self.player.current_path().to_string();
+        let candidates: Vec<(String, String)> = self
+            .tracks
+            .iter()
+            .map(|track| (track.path.clone(), track.title.clone()))
+            .collect();
+
+        let request = format!(
+            "지금 마지막으로 들은 곡은 \"{last}\" 입니다. \
+             방금 들은 곡: {}. 이 흐름에 이어서 듣기 좋은 곡을 1곡만 골라주세요.",
+            if recent.is_empty() {
+                "없음".to_string()
+            } else {
+                recent.join(", ")
+            }
+        );
+
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = providers::plan_queue(kind, &account, &request, &candidates);
+            let next = result
+                .ok()
+                .and_then(|(tracks, _, _)| tracks.first().map(|(path, _)| path.clone()));
+            let _ = tx.send(WorkerMessage::NextTrack(next));
+        });
+    }
     /// Turn a free-form request into a list of songs and download them.
     /// Turn a free-form request into a list of items and download them.
     fn start_ai_chat(&mut self, prompt: &str) {
@@ -1170,6 +1444,161 @@ mod tests {
         }
     }
 
+    /// The assistant cleans up a real (small) library.
+    ///
+    /// Run with: `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires network access, ffmpeg and a signed-in provider"]
+    fn ai_tidies_the_library() {
+        let settings = crate::settings::Settings::load();
+        let Some(mut account) = settings
+            .default_account()
+            .filter(|a| a.is_logged_in())
+            .cloned()
+            .or_else(|| settings.accounts.iter().find(|a| a.is_logged_in()).cloned())
+        else {
+            panic!("no signed-in account found");
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
+        if account.kind == "gemini" {
+            account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
+        }
+
+        let ffmpeg = crate::converter::ffmpeg_path("").expect("ffmpeg not found");
+
+        // A small library with two copies of the same song.
+        let dir = std::env::temp_dir().join("y2mp3-tidy-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, freq) in [
+            ("IU - 밤편지 (밤편지).mp3", 440.0),
+            ("iu 밤편지 copy.mp3", 880.0),
+            ("Meet Her At The Love Parade.mp3", 660.0),
+        ] {
+            let out = dir.join(name);
+            let status = crate::converter::hidden_command(&ffmpeg)
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={freq}:duration=1"),
+                ])
+                .arg(&out)
+                .status()
+                .expect("ffmpeg failed");
+            assert!(status.success(), "could not create {name}");
+        }
+
+        let files: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                (
+                    path.to_string_lossy().to_string(),
+                    path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                )
+            })
+            .collect();
+        println!("library ({} files):", files.len());
+        for (_, name) in &files {
+            println!("  - {name}");
+        }
+
+        // The assistant plans the clean-up.
+        let (plans, _usage, _model) = crate::providers::plan_library(
+            kind,
+            &account,
+            "파일명을 '가수 - 제목' 으로 정리하고 태그(가수/앨범/장르/무드/언어)를 채워줘. 같은 곡이 있으면 중복 표시해줘.",
+            &files,
+        )
+        .expect("the assistant did not plan anything");
+        println!("plan ({}):", plans.len());
+        for plan in &plans {
+            println!(
+                "  - {} -> {} [{}] dup={}",
+                plan.path,
+                plan.file_name(),
+                plan.folder,
+                plan.duplicate_of
+            );
+        }
+        assert!(!plans.is_empty());
+
+        // The app applies the plan (same code path as the UI).
+        let results = crate::library_ops::apply_plan(&ffmpeg, &dir, &plans);
+        for result in &results {
+            println!(
+                "  applied: {} -> {:?} dup={} err={:?}",
+                result.label, result.target, result.duplicate, result.error
+            );
+        }
+
+        // The result: renamed files, tags written, duplicates moved aside.
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+
+        let mut all = Vec::new();
+        walk(&dir, &mut all);
+        let ffprobe = crate::deps::find("ffprobe.exe", "");
+        let mut tagged = 0;
+        let mut duplicates = 0;
+        for path in &all {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            println!("  file: {name}");
+            if name.contains("_중복") || path.to_string_lossy().contains("_중복") {
+                duplicates += 1;
+            }
+            if let Some(ffprobe) = &ffprobe {
+                let output = crate::converter::hidden_command(ffprobe)
+                    .args([
+                        "-v",
+                        "quiet",
+                        "-print_format",
+                        "json",
+                        "-show_format",
+                        path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout).to_string();
+                if text.contains("\"title\"") || text.contains("\"artist\"") {
+                    tagged += 1;
+                    println!("    tags: {}", text.replace('\n', " "));
+                }
+            }
+        }
+        println!(
+            "files={} tagged={} duplicates={}",
+            all.len(),
+            tagged,
+            duplicates
+        );
+        assert!(all.len() >= 3, "the library lost files");
+        assert!(tagged >= 1, "no tags were written");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn codex_usage_payload_is_parsed() {
         // Real payload shape returned by chatgpt.com/backend-api/codex/usage
@@ -1240,6 +1669,11 @@ impl eframe::App for YtMp3App {
         self.poll_login();
         self.refresh_expiring_tokens();
 
+        // Auto DJ: when the track ends the assistant picks the next one.
+        if self.player_tab.auto_dj && self.player.take_finished() {
+            self.start_auto_dj();
+        }
+
         // Background work is polled from a timer so the UI stays responsive.
         ctx.request_repaint_after(Duration::from_millis(200));
 
@@ -1268,7 +1702,11 @@ impl eframe::App for YtMp3App {
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Player => {
-                let queue = self.tracks.clone();
+                let queue = if self.player_tab.queue.is_empty() {
+                    self.tracks.clone()
+                } else {
+                    self.player_tab.queue.clone()
+                };
                 let mut view = PlayerTabView {
                     tracks: &self.tracks,
                     tree: &self.tree,
@@ -1344,7 +1782,8 @@ impl eframe::App for YtMp3App {
                 };
                 for action in view.show(ui) {
                     match action {
-                        AiAction::Send(prompt) => self.start_ai_chat(&prompt),
+                        AiAction::Send(prompt) => self.start_ai_request(&prompt),
+                        AiAction::ApplyTidy => self.apply_library_plan(),
                         AiAction::RefreshUsage => {
                             // Refresh the usage of the account that is
                             // currently selected in the combo.

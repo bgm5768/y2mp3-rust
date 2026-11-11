@@ -16,6 +16,10 @@ pub struct PlayerTabState {
     pub selected: Option<usize>,
     /// Last playback problem (e.g. a file that could not be decoded).
     pub status: String,
+    /// The play queue (built by the AI or by the user).
+    pub queue: Vec<Track>,
+    /// Let the assistant pick the next song when the queue runs out.
+    pub auto_dj: bool,
 }
 
 impl Default for PlayerTabState {
@@ -26,6 +30,8 @@ impl Default for PlayerTabState {
             expanded: Vec::new(),
             selected: None,
             status: String::new(),
+            queue: Vec::new(),
+            auto_dj: false,
         }
     }
 }
@@ -87,6 +93,25 @@ impl PlayerTabView<'_> {
                 .wrap(),
             );
         }
+
+        // Queue + auto DJ.
+        ui.horizontal_wrapped(|ui| {
+            let queue_len = self.state.queue.len();
+            if queue_len > 0 {
+                ui.label(RichText::new(format!("큐 {queue_len}곡")).small());
+                if ui.button("큐 비우기").clicked() {
+                    self.state.queue.clear();
+                }
+            }
+            ui.checkbox(&mut self.state.auto_dj, "AI 자동 DJ");
+            if self.state.auto_dj {
+                ui.label(
+                    RichText::new("곡이 끝나면 AI가 다음 곡을 고릅니다")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            }
+        });
 
         ui.separator();
 
@@ -314,18 +339,19 @@ impl PlayerTabView<'_> {
     }
 
     fn play_next(&mut self) {
-        if self.queue.is_empty() {
+        let queue = if self.state.queue.is_empty() {
+            &self.queue
+        } else {
+            &self.state.queue
+        };
+        if queue.is_empty() {
             return;
         }
-        let index = match self
-            .queue
-            .iter()
-            .position(|t| t.path == self.player.current_path())
-        {
-            Some(i) => (i + 1) % self.queue.len(),
+        let index = match queue.iter().position(|t| t.path == self.player.current_path()) {
+            Some(i) => (i + 1) % queue.len(),
             None => 0,
         };
-        let path = self.queue[index].path.clone();
+        let path = queue[index].path.clone();
         if let Err(e) = self.player.play_file(&path) {
             self.state.status = format!("재생할 수 없습니다: {e}");
         } else {
@@ -334,19 +360,20 @@ impl PlayerTabView<'_> {
     }
 
     fn play_previous(&mut self) {
-        if self.queue.is_empty() {
+        let queue = if self.state.queue.is_empty() {
+            &self.queue
+        } else {
+            &self.state.queue
+        };
+        if queue.is_empty() {
             return;
         }
-        let index = match self
-            .queue
-            .iter()
-            .position(|t| t.path == self.player.current_path())
-        {
+        let index = match queue.iter().position(|t| t.path == self.player.current_path()) {
             Some(i) if i > 0 => i - 1,
-            Some(_) => self.queue.len() - 1,
+            Some(_) => queue.len() - 1,
             None => 0,
         };
-        let path = self.queue[index].path.clone();
+        let path = queue[index].path.clone();
         if let Err(e) = self.player.play_file(&path) {
             self.state.status = format!("재생할 수 없습니다: {e}");
         } else {

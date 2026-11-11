@@ -83,7 +83,7 @@ pub struct QueueEvent {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A command that never opens a console window.
-fn hidden_command(program: &Path) -> Command {
+pub fn hidden_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
     {

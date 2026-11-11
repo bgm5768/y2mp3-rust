@@ -19,6 +19,8 @@ pub struct Player {
     last_pos: Duration,
     /// When the position last moved (used to detect a dead audio device).
     last_progress: std::time::Instant,
+    /// Set when the current track ended.
+    finished: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,7 @@ impl Player {
             repeat_mode: RepeatMode::StopCurrent,
             last_pos: Duration::ZERO,
             last_progress: std::time::Instant::now(),
+            finished: false,
         })
     }
 
@@ -66,6 +69,7 @@ impl Player {
         self.current_path = path.to_string();
         self.position = Duration::ZERO;
         self.playing = true;
+        self.finished = false;
         self.last_pos = Duration::ZERO;
         self.last_progress = std::time::Instant::now();
         Ok(())
@@ -153,6 +157,15 @@ impl Player {
         self.repeat_mode = mode;
     }
 
+    /// Returns true once when the current track has finished.
+    pub fn take_finished(&mut self) -> bool {
+        if self.finished {
+            self.finished = false;
+            return true;
+        }
+        false
+    }
+
     /// Called every frame to keep the position in sync.
     pub fn tick(&mut self) {
         if !self.playing {
@@ -162,6 +175,7 @@ impl Player {
         self.position = elapsed;
         if self.sink.empty() && self.duration > Duration::ZERO {
             self.position = self.duration;
+            self.finished = true;
             return;
         }
 
