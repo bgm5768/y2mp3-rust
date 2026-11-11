@@ -1,6 +1,6 @@
 //! Convert tab: URL input, download queue and progress.
 
-use egui::{Align, Layout, RichText};
+use egui::RichText;
 
 use crate::converter::{self, Job, JobMode, JobOptions, JobStatus};
 
@@ -46,11 +46,14 @@ impl ConvertTabView<'_> {
         let mut actions = Vec::new();
 
         ui.heading("변환");
-        ui.label(
-            RichText::new(
-                "YouTube, Instagram, TikTok, Douyin, Xiaohongshu 주소를 넣으면 자동으로 다운로드·변환합니다.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "YouTube, Instagram, TikTok, Douyin, Xiaohongshu 주소를 넣으면 자동으로 다운로드·변환합니다.",
+                )
+                .color(egui::Color32::GRAY),
             )
-            .color(egui::Color32::GRAY),
+            .wrap(),
         );
         ui.separator();
 
@@ -68,7 +71,63 @@ impl ConvertTabView<'_> {
         egui::TextEdit::multiline(&mut self.state.input)
             .hint_text("https://www.youtube.com/watch?v=...\n여러 개는 줄바꿈으로 구분")
             .desired_rows(4)
+            .desired_width(ui.available_width())
             .show(ui);
+
+        ui.horizontal_wrapped(|ui| {
+            if self.state.mode == JobMode::Audio {
+                egui::ComboBox::from_label("음질")
+                    .selected_text(format!("{} kbps", self.state.quality))
+                    .show_ui(ui, |ui| {
+                        for q in ["320", "256", "192", "128", "96"] {
+                            ui.selectable_value(
+                                &mut self.state.quality,
+                                q.to_string(),
+                                format!("{q} kbps"),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_label("출력 형식")
+                    .selected_text(self.state.format.clone())
+                    .show_ui(ui, |ui| {
+                        for f in ["mp3", "m4a", "wav", "flac"] {
+                            ui.selectable_value(
+                                &mut self.state.format,
+                                f.to_string(),
+                                f.to_uppercase(),
+                            );
+                        }
+                    });
+            } else {
+                egui::ComboBox::from_label("영상 화질")
+                    .selected_text(self.state.video_quality.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.state.video_quality,
+                            "best".to_string(),
+                            "가장 높은 품질",
+                        );
+                        for q in ["1080", "720", "480"] {
+                            ui.selectable_value(
+                                &mut self.state.video_quality,
+                                q.to_string(),
+                                format!("{q}p 이하"),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_label("영상 형식")
+                    .selected_text(self.state.video_format.clone())
+                    .show_ui(ui, |ui| {
+                        for f in ["mp4", "mkv", "webm"] {
+                            ui.selectable_value(
+                                &mut self.state.video_format,
+                                f.to_string(),
+                                f.to_uppercase(),
+                            );
+                        }
+                    });
+            }
+        });
 
         ui.horizontal(|ui| {
             let (valid, invalid, duplicates) = converter::analyze_input(&self.state.input);
@@ -79,33 +138,33 @@ impl ConvertTabView<'_> {
             if !invalid.is_empty() {
                 summary.push_str(&format!(" · 잘못된 URL {}개", invalid.len()));
             }
-            ui.label(summary.clone());
-            self.state.last_analysis = summary;
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = !valid.is_empty() && self.deps_ready;
-                let label = if !self.deps_ready {
-                    "필수 도구 설치 필요"
-                } else if valid.is_empty() {
-                    "URL을 입력해주세요"
-                } else {
-                    self.state.mode.label()
-                };
-                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                    actions.push(ConvertAction::Convert(valid, self.state.mode));
-                }
-            });
+            // Button first so it can never be pushed out of the window.
+            let enabled = !valid.is_empty() && self.deps_ready;
+            let label = if !self.deps_ready {
+                "필수 도구 설치 필요"
+            } else if valid.is_empty() {
+                "URL을 입력해주세요"
+            } else {
+                self.state.mode.label()
+            };
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                actions.push(ConvertAction::Convert(valid, self.state.mode));
+            }
+
+            ui.add(egui::Label::new(summary.clone()));
+            self.state.last_analysis = summary;
         });
 
         ui.separator();
         ui.horizontal(|ui| {
             ui.heading("작업 큐");
-            ui.label(RichText::new(self.summary()).color(egui::Color32::GRAY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("전체 지우기").clicked() {
-                    actions.push(ConvertAction::Clear);
-                }
-            });
+            ui.add(egui::Label::new(
+                RichText::new(self.summary()).color(egui::Color32::GRAY),
+            ));
+            if ui.button("전체 지우기").clicked() {
+                actions.push(ConvertAction::Clear);
+            }
         });
 
         if self.jobs.is_empty() {
@@ -118,7 +177,7 @@ impl ConvertTabView<'_> {
 
         egui::ScrollArea::vertical()
             .id_salt("job-list")
-            .max_height(360.0)
+            .max_height(320.0)
             .show(ui, |ui| {
                 for job in self.jobs {
                     ui.horizontal(|ui| {
@@ -135,12 +194,13 @@ impl ConvertTabView<'_> {
                         } else {
                             job.title.clone()
                         };
-                        ui.add_sized([320.0, 18.0], egui::Label::new(display_title).truncate());
+                        let title_w = (ui.available_width() - 270.0).max(100.0);
+                        crate::ui::common::fixed_label(ui, title_w, 18.0, display_title);
                         ui.label(job.status.label());
                         if job.status == JobStatus::Running {
                             ui.add(
                                 egui::ProgressBar::new(job.percent / 100.0)
-                                    .desired_width(120.0)
+                                    .desired_width(110.0)
                                     .show_percentage(),
                             );
                             if !job.eta.is_empty() {
@@ -150,8 +210,7 @@ impl ConvertTabView<'_> {
                         }
                         if ui.button("취소").clicked() {
                             actions.push(ConvertAction::Cancel(job.id));
-                        }
-                    });
+                        }                    });
                     ui.separator();
                 }
             });
@@ -173,10 +232,14 @@ impl ConvertTabView<'_> {
     /// Human readable summary of the currently selected output settings.
     pub fn summary(&self) -> String {
         match self.state.mode {
-            JobMode::Audio => format!("{} · {} kbps", self.state.format.to_uppercase(), self.state.quality),
-            JobMode::Video => {
-                format!("{} · {}", self.state.video_format.to_uppercase(), self.state.video_quality)
+            JobMode::Audio => {
+                format!("{} · {} kbps", self.state.format.to_uppercase(), self.state.quality)
             }
+            JobMode::Video => format!(
+                "{} · {}",
+                self.state.video_format.to_uppercase(),
+                self.state.video_quality
+            ),
         }
     }
 }

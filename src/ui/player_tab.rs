@@ -1,8 +1,8 @@
-//! Player tab: shows the music directory tree and playback controls.
+//! Player tab: depth based directory listing and playback controls.
 
-use egui::{Align, Layout, RichText};
+use egui::RichText;
 
-use crate::library::{self, FolderNode, Track};
+use crate::library::{self, FolderNode, Track, TreeRow};
 use crate::player::{format_time, OrderMode, Player, RepeatMode};
 
 fn text_color(ui: &egui::Ui) -> egui::Color32 {
@@ -38,25 +38,31 @@ pub struct PlayerTabView<'a> {
 
 impl PlayerTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        // ---- toolbar -------------------------------------------------
         ui.horizontal(|ui| {
             ui.heading("MP3 플레이어");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("📂 폴더 열기").clicked() {
-                    if let Ok(path) = std::path::Path::new(self.on_open_folder).canonicalize() {
-                        let _ = open::that(path);
-                    }
+            ui.label(
+                RichText::new(format!("{}곡", self.tracks.len()))
+                    .color(crate::ui::common::accent()),
+            );
+            if ui.button("📂 폴더 열기").clicked() {
+                if let Ok(path) = std::path::Path::new(self.on_open_folder).canonicalize() {
+                    let _ = open::that(path);
                 }
-                ui.label(
-                    RichText::new(format!("{}곡", self.tracks.len()))
-                        .color(crate::ui::common::accent()),
-                );
-            });
+            }
         });
-        ui.separator();
 
-        ui.horizontal(|ui| {
+        // ---- search + sort --------------------------------------------
+        let search_width = (ui.available_width() - 200.0).clamp(100.0, 420.0);
+        // Wrapped so the sort buttons move to the next line instead of being
+        // cut off in a narrow window.
+        ui.horizontal_wrapped(|ui| {
             ui.label("🔍");
-            ui.text_edit_singleline(&mut self.state.search);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.state.search)
+                    .hint_text("검색")
+                    .desired_width(search_width),
+            );
             if ui.selectable_label(self.state.sort_by_title, "제목순").clicked() {
                 self.state.sort_by_title = true;
             }
@@ -64,44 +70,117 @@ impl PlayerTabView<'_> {
                 self.state.sort_by_title = false;
             }
         });
+
         ui.separator();
 
+        // ---- playback controls (always visible, above the scroll area) --
+        self.show_controls(ui);
+
+        ui.separator();
+
+        // ---- tree (scrolls, the controls stay visible) -----------------
+        self.show_tree(ui);
+    }
+
+    fn show_tree(&mut self, ui: &mut egui::Ui) {
+        let expanded = self.state.expanded.clone();
+        let is_expanded = move |path: &str| expanded.iter().any(|p| p == path);
+        let rows = library::flatten_tree(self.tree, &is_expanded, self.state.search.trim());
+
+        if rows.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("표시할 항목이 없습니다. 다른 검색어를 시도해보세요.")
+                        .color(egui::Color32::GRAY),
+                )
+                .wrap(),
+            );
+            return;
+        }
+
+        // Compute the label width once, from the panel width, so long names are
+        // truncated instead of overflowing the window.
+        let name_width = (ui.available_width() - 240.0).max(80.0);
+
+        let mut to_toggle: Option<String> = None;
+
         egui::ScrollArea::vertical()
-            .id_salt("player-list")
-            .max_height(320.0)
+            .id_salt("player-tree")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.tracks.is_empty() {
-                    ui.label("선택한 폴더에 음악 파일이 없습니다.");
-                    return;
-                }
-                let mut items: Vec<(usize, &Track)> = self.tracks.iter().enumerate().collect();
-                if self.state.sort_by_title {
-                    items.sort_by(|a, b| a.1.title.cmp(&b.1.title));
-                }
-                for (index, track) in items {
-                    let is_current = self.player.current_path() == track.path;
-                    let label = RichText::new(&track.title).color(if is_current {
-                        crate::ui::common::accent()
-                    } else {
-                        text_color(ui)
-                    });
-                    if ui
-                        .selectable_label(is_current, label)
-                        .on_hover_text(&track.path)
-                        .clicked()
-                    {
-                        let _ = self.player.play_file(&track.path);
-                        self.state.selected = Some(index);
+                for row in rows {
+                    match row {
+                        TreeRow::Folder {
+                            depth,
+                            path,
+                            name,
+                            count,
+                            expanded: is_open,
+                        } => {
+                            let indent = 12.0 + depth as f32 * 16.0;
+                            let arrow = if is_open { "▾" } else { "▸" };
+                            let label = RichText::new(format!("{arrow} {name}"))
+                                .strong()
+                                .color(text_color(ui));
+                            ui.horizontal(|ui| {
+                                ui.add_space(indent);
+                                let response = crate::ui::common::fixed_label(
+                                    ui,
+                                    name_width,
+                                    20.0,
+                                    label,
+                                );
+                                if response.clicked() {
+                                    to_toggle = Some(path.clone());
+                                }
+                                response.on_hover_text(&path);
+                                ui.label(
+                                    RichText::new(format!("{count}곡"))
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            });
+                        }
+                        TreeRow::Track { depth, track } => {
+                            let indent = 12.0 + depth as f32 * 16.0;
+                            let is_current = self.player.current_path() == track.path;
+                            let color = if is_current {
+                                crate::ui::common::accent()
+                            } else {
+                                text_color(ui)
+                            };
+                            let title = RichText::new(&track.title).color(color);
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(indent);
+                                let response = crate::ui::common::fixed_label(
+                                    ui,
+                                    name_width,
+                                    20.0,
+                                    title,
+                                );
+                                if response.clicked() {
+                                    let _ = self.player.play_file(&track.path);
+                                }
+                                response.on_hover_text(&track.path);
+                                ui.label(
+                                    RichText::new(track.ext.to_uppercase())
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                );
+                            });
+                        }
                     }
-                    ui.separator();
                 }
             });
 
-        ui.add_space(4.0);
-        ui.separator();
-        self.show_controls(ui);
-        ui.add_space(4.0);
-        self.show_tree(ui);
+        if let Some(path) = to_toggle {
+            if self.state.expanded.iter().any(|p| *p == path) {
+                self.state.expanded.retain(|p| *p != path);
+            } else {
+                self.state.expanded.push(path);
+            }
+        }
     }
 
     fn show_controls(&mut self, ui: &mut egui::Ui) {
@@ -114,25 +193,25 @@ impl PlayerTabView<'_> {
         };
         let mut seek_requested: Option<std::time::Duration> = None;
 
+        // Transport row: buttons first (left aligned) so they never get
+        // pushed out of the window when the text is long.
         ui.horizontal(|ui| {
+            if ui.button("▶▶").clicked() {
+                self.play_next();
+            }
             if ui.button("◀◀").clicked() {
                 self.play_previous();
             }
             if ui.button(if self.player.is_playing() { "❙❙" } else { "▶" }).clicked() {
                 self.player.toggle();
             }
-            if ui.button("▶▶").clicked() {
-                self.play_next();
-            }
             if ui.button("■").clicked() {
                 self.player.stop();
             }
+
             ui.label(format_time(position));
             if ui
-                .add_sized(
-                    [220.0, 20.0],
-                    egui::Slider::new(&mut seek, 0.0..=1.0).show_value(false),
-                )
+                .add(egui::Slider::new(&mut seek, 0.0..=1.0).show_value(false))
                 .drag_stopped()
             {
                 seek_requested = Some(std::time::Duration::from_secs_f32(
@@ -140,25 +219,19 @@ impl PlayerTabView<'_> {
                 ));
             }
             ui.label(format_time(duration));
-            ui.separator();
+        });
+
+        // Volume + modes row.
+        ui.horizontal_wrapped(|ui| {
             ui.label("🔈");
             let mut volume = self.player.volume();
             if ui
-                .add_sized(
-                    [110.0, 20.0],
-                    egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
-                )
+                .add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false))
                 .changed()
             {
                 self.player.set_volume(volume);
             }
-        });
 
-        if let Some(target) = seek_requested {
-            self.player.seek(target);
-        }
-
-        ui.horizontal(|ui| {
             egui::ComboBox::from_label("재생 순서")
                 .selected_text(match self.player.order_mode() {
                     OrderMode::Normal => "순서대로",
@@ -166,38 +239,32 @@ impl PlayerTabView<'_> {
                 })
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(
-                            self.player.order_mode() == OrderMode::Normal,
-                            "순서대로",
-                        )
+                        .selectable_label(self.player.order_mode() == OrderMode::Normal, "순서대로")
                         .clicked()
                     {
                         self.player.set_order_mode(OrderMode::Normal);
                     }
                     if ui
-                        .selectable_label(
-                            self.player.order_mode() == OrderMode::Shuffle,
-                            "셔플",
-                        )
+                        .selectable_label(self.player.order_mode() == OrderMode::Shuffle, "셔플")
                         .clicked()
                     {
                         self.player.set_order_mode(OrderMode::Shuffle);
                     }
                 });
 
-            egui::ComboBox::from_label("반복/종료 동작")
+            egui::ComboBox::from_label("반복 동작")
                 .selected_text(match self.player.repeat_mode() {
-                    RepeatMode::StopCurrent => "현재 곡만 재생 중지",
+                    RepeatMode::StopCurrent => "현재 곡만",
                     RepeatMode::RepeatOne => "현재 곡 반복",
-                    RepeatMode::PlayThrough => "목록 끝까지 연속 재생",
-                    RepeatMode::RepeatQueue => "다음 곡 무한 반복",
+                    RepeatMode::PlayThrough => "목록까지",
+                    RepeatMode::RepeatQueue => "무한 반복",
                 })
                 .show_ui(ui, |ui| {
                     let modes = [
-                        (RepeatMode::StopCurrent, "현재 곡만 재생 중지"),
+                        (RepeatMode::StopCurrent, "현재 곡만"),
                         (RepeatMode::RepeatOne, "현재 곡 반복"),
-                        (RepeatMode::PlayThrough, "목록 끝까지 연속 재생"),
-                        (RepeatMode::RepeatQueue, "다음 곡 무한 반복"),
+                        (RepeatMode::PlayThrough, "목록까지"),
+                        (RepeatMode::RepeatQueue, "무한 반복"),
                     ];
                     for (mode, label) in modes {
                         if ui
@@ -209,23 +276,21 @@ impl PlayerTabView<'_> {
                     }
                 });
         });
-    }
 
-    fn show_tree(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("폴더 구조").strong());
-        egui::ScrollArea::vertical()
-            .id_salt("folder-tree")
-            .max_height(260.0)
-            .show(ui, |ui| {
-                render_node(ui, self.tree, self, 0);
-            });
+        if let Some(target) = seek_requested {
+            self.player.seek(target);
+        }
     }
 
     fn play_next(&mut self) {
         if self.queue.is_empty() {
             return;
         }
-        let index = match self.queue.iter().position(|t| t.path == self.player.current_path()) {
+        let index = match self
+            .queue
+            .iter()
+            .position(|t| t.path == self.player.current_path())
+        {
             Some(i) => (i + 1) % self.queue.len(),
             None => 0,
         };
@@ -237,7 +302,11 @@ impl PlayerTabView<'_> {
         if self.queue.is_empty() {
             return;
         }
-        let index = match self.queue.iter().position(|t| t.path == self.player.current_path()) {
+        let index = match self
+            .queue
+            .iter()
+            .position(|t| t.path == self.player.current_path())
+        {
             Some(i) if i > 0 => i - 1,
             Some(_) => self.queue.len() - 1,
             None => 0,
@@ -247,53 +316,8 @@ impl PlayerTabView<'_> {
     }
 }
 
-fn render_node(ui: &mut egui::Ui, node: &FolderNode, view: &mut PlayerTabView, depth: usize) {
-    let expanded = view.state.expanded.iter().any(|p| p == &node.path);
-    let arrow = if expanded { "▾" } else { "▸" };
-
-    ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * 14.0);
-        if ui
-            .selectable_label(false, RichText::new(format!("{arrow} {}", node.name)).strong())
-            .clicked()
-        {
-            if expanded {
-                view.state.expanded.retain(|p| p != &node.path);
-            } else {
-                view.state.expanded.push(node.path.clone());
-            }
-        }
-        ui.label(
-            RichText::new(format!("{}곡", node.count())).color(egui::Color32::GRAY),
-        );
-    });
-
-    if !expanded {
-        return;
-    }
-
-    for track in &node.tracks {
-        let is_current = view.player.current_path() == track.path;
-        let label = RichText::new(&track.title).color(if is_current {
-            crate::ui::common::accent()
-        } else {
-            text_color(ui)
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(depth as f32 * 14.0 + 18.0);
-            if ui.selectable_label(is_current, label).clicked() {
-                let _ = view.player.play_file(&track.path);
-            }
-        });
-    }
-
-    for child in &node.children {
-        render_node(ui, child, view, depth + 1);
-    }
-}
-
-/// Helper used by the app to rebuild the tree.
+/// Seek bar width that adapts to the window size.
 #[allow(dead_code)]
-pub fn rebuild(root: &str, tracks: &[Track]) -> FolderNode {
-    library::build_tree(root, tracks)
+fn seek_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() * 0.4).clamp(80.0, 320.0)
 }

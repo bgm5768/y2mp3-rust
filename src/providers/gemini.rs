@@ -32,10 +32,21 @@ fn client_secret() -> String {
         .unwrap_or_else(|_| DEFAULT_CLIENT_SECRET.to_string())
 }
 
+/// Scopes to request: the built-in client only allows the restricted set,
+/// a user supplied client may allow the retriever scope as well.
+fn scopes() -> String {
+    if std::env::var("GEMINI_OAUTH_CLIENT_ID").is_ok() {
+        RETRIEVER_SCOPES.to_string()
+    } else {
+        SCOPES.to_string()
+    }
+}
+
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+const API_BASE_V1: &str = "https://generativelanguage.googleapis.com/v1";
 
 /// Code Assist endpoint — this is what the official Gemini CLI talks to with
 /// the very same OAuth credentials. Used as a fallback when the public
@@ -44,9 +55,16 @@ const CODE_ASSIST_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com/v1intern
 
 /// Scopes required for Gemini access.
 ///
-/// `generative-language.retriever` is the scope the Generative Language API
-/// checks; without it the API answers 403 "insufficient authentication scopes".
+/// The Gemini CLI OAuth client only allows these scopes. Asking for
+/// `generative-language.retriever` fails with
+/// `403 restricted_client - Unregistered scope(s)`.
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
+https://www.googleapis.com/auth/userinfo.email \
+https://www.googleapis.com/auth/userinfo.profile";
+
+/// Fallback scopes that the "Google AI Studio" OAuth client allows.
+/// They are only used when the user configures their own client id.
+const RETRIEVER_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
 https://www.googleapis.com/auth/generative-language.retriever \
 https://www.googleapis.com/auth/userinfo.email \
 https://www.googleapis.com/auth/userinfo.profile";
@@ -145,7 +163,7 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         ("client_id", &client_id()),
         ("redirect_uri", &redirect_uri),
         ("response_type", "code"),
-        ("scope", SCOPES),
+        ("scope", &scopes()),
         ("code_challenge", &pkce.challenge),
         ("code_challenge_method", "S256"),
         ("state", &state),
@@ -251,42 +269,52 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
     let Ok(http) = client() else {
         return Vec::new();
     };
-    let Ok(response) = http
-        .get(format!("{API_BASE}/models"))
-        .bearer_auth(&account.access_token)
-        .send()
-    else {
-        return Vec::new();
-    };
-    if !response.status().is_success() {
-        return Vec::new();
+
+    // The Generative Language API exposes the catalogue under two versions.
+    // Depending on the OAuth scopes the token carries, one of them answers and
+    // the other one reports "insufficient authentication scopes".
+    for base in [API_BASE, API_BASE_V1] {
+        let Ok(response) = http
+            .get(format!("{base}/models"))
+            .bearer_auth(&account.access_token)
+            .send()
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(list) = response.json::<ModelListResponse>() else {
+            continue;
+        };
+
+        let mut models: Vec<ModelInfo> = list
+            .models
+            .iter()
+            .filter(|m| {
+                m.supported_generation_methods.is_empty()
+                    || m.supported_generation_methods
+                        .iter()
+                        .any(|method| method == "generateContent")
+            })
+            .map(|m| {
+                let id = m.name.trim_start_matches("models/").to_string();
+                let label = if m.display_name.is_empty() {
+                    id.clone()
+                } else {
+                    m.display_name.clone()
+                };
+                ModelInfo::new(id, label)
+            })
+            .collect();
+
+        if !models.is_empty() {
+            models.sort_by(|a, b| a.id.cmp(&b.id));
+            return models;
+        }
     }
-    let Ok(list) = response.json::<ModelListResponse>() else {
-        return Vec::new();
-    };
 
-    let mut models: Vec<ModelInfo> = list
-        .models
-        .iter()
-        .filter(|m| {
-            m.supported_generation_methods.is_empty()
-                || m.supported_generation_methods
-                    .iter()
-                    .any(|method| method == "generateContent")
-        })
-        .map(|m| {
-            let id = m.name.trim_start_matches("models/").to_string();
-            let label = if m.display_name.is_empty() {
-                id.clone()
-            } else {
-                m.display_name.clone()
-            };
-            ModelInfo::new(id, label)
-        })
-        .collect();
-
-    models.sort_by(|a, b| a.id.cmp(&b.id));
-    models
+    Vec::new()
 }
 
 /// Cached Code Assist project id (resolved once per session).
@@ -461,66 +489,62 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
         "generationConfig": { "temperature": 0.2 }
     });
 
-    let response = http
-        .post(format!("{API_BASE}/models/{model}:generateContent"))
-        .bearer_auth(&account.access_token)
-        .json(&body)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let mut last_error = String::new();
 
-    let status = response.status();
-    if !status.is_success() {
-        let body_text = response.text().unwrap_or_default();
+    for base in [API_BASE, API_BASE_V1] {
+        let response = http
+            .post(format!("{base}/models/{model}:generateContent"))
+            .bearer_auth(&account.access_token)
+            .json(&body)
+            .send()
+            .map_err(|e| e.to_string())?;
 
-        // The public API sometimes refuses OAuth tokens (project not set up,
-        // API not enabled, ...). Retry through Code Assist, which is what the
-        // official Gemini CLI uses with the same credentials.
-        if status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::NOT_FOUND
-            || status == reqwest::StatusCode::UNAUTHORIZED
-        {
-            match chat_via_code_assist(&http, account, model, &request.prompt) {
-                Ok(result) => return Ok(result),
-                Err(fallback_error) => {
-                    return Err(format!(
-                        "요청 실패 ({}): {}\n(Code Assist 폴백도 실패: {})",
-                        status, body_text, fallback_error
-                    ));
-                }
-            }
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().unwrap_or_default();
+            last_error = format!("요청 실패 ({}): {}", status, body_text);
+            continue;
         }
 
-        return Err(format!("요청 실패 ({}): {}", status, body_text));
+        let parsed: GenerateResponse = response.json().map_err(|e| e.to_string())?;
+        let text = parsed
+            .candidates
+            .first()
+            .and_then(|c| c.content.as_ref())
+            .map(|content| content.parts.iter().map(|p| p.text.clone()).collect::<String>())
+            .unwrap_or_default();
+
+        let usage = parsed.usage_metadata.unwrap_or(UsageMetadata {
+            prompt_token_count: 0,
+            candidates_token_count: 0,
+        });
+
+        return Ok(ChatResponse {
+            text,
+            usage: UsageInfo {
+                plan: "Google AI Studio".into(),
+                used_percent: None,
+                resets_at: None,
+                detail: format!(
+                    "입력 {} 토큰 · 출력 {} 토큰",
+                    usage.prompt_token_count, usage.candidates_token_count
+                ),
+            },
+            input_tokens: usage.prompt_token_count,
+            output_tokens: usage.candidates_token_count,
+            model: model.to_string(),
+        });
     }
 
-    let parsed: GenerateResponse = response.json().map_err(|e| e.to_string())?;
-    let text = parsed
-        .candidates
-        .first()
-        .and_then(|c| c.content.as_ref())
-        .map(|content| content.parts.iter().map(|p| p.text.clone()).collect::<String>())
-        .unwrap_or_default();
-
-    let usage = parsed.usage_metadata.unwrap_or(UsageMetadata {
-        prompt_token_count: 0,
-        candidates_token_count: 0,
-    });
-
-    Ok(ChatResponse {
-        text,
-        usage: UsageInfo {
-            plan: "Google AI Studio".into(),
-            used_percent: None,
-            resets_at: None,
-            detail: format!(
-                "입력 {} 토큰 · 출력 {} 토큰",
-                usage.prompt_token_count, usage.candidates_token_count
-            ),
-        },
-        input_tokens: usage.prompt_token_count,
-        output_tokens: usage.candidates_token_count,
-        model: model.to_string(),
-    })
+    // The public API refused the token. Code Assist (what the Gemini CLI uses)
+    // is the last resort.
+    match chat_via_code_assist(&http, account, model, &request.prompt) {
+        Ok(result) => Ok(result),
+        Err(fallback_error) => Err(format!(
+            "{}\n(Code Assist 폴백도 실패: {})",
+            last_error, fallback_error
+        )),
+    }
 }
 
 pub fn now_secs() -> u64 {

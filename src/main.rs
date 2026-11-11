@@ -1,5 +1,8 @@
 //! YT MP3 (Rust) - light and fast desktop player / downloader.
 
+// Hide the console window on Windows release builds (no CMD popping up).
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 // Some helper APIs are kept for upcoming features (metadata parsing, extra
 // provider endpoints, ...).
 #![allow(dead_code)]
@@ -305,19 +308,18 @@ impl YtMp3App {
                     self.settings_tab.login_message = message.clone();
                     if ok {
                         if let Some(mut account) = account {
-                            let existing = self
-                                .settings
-                                .accounts
-                                .iter()
-                                .any(|a| a.id == account.id);
-                            if !existing {
-                                account.id = format!(
-                                    "{}:{}",
-                                    kind.slug(),
-                                    providers::oauth::base64_url_encode(account.account.as_bytes())
-                                );
-                            }
+                            // Stable id so re-logging replaces the previous entry.
+                            account.id = format!(
+                                "{}:{}",
+                                kind.slug(),
+                                providers::oauth::base64_url_encode(account.account.as_bytes())
+                            );
+                            self.settings.accounts.retain(|a| a.id != account.id);
                             self.settings.accounts.push(account);
+                            if self.settings.default_account_id.is_empty() {
+                                self.settings.default_account_id =
+                                    self.settings.accounts[0].id.clone();
+                            }
                             let _ = self.settings.save();
                             self.refresh_models();
                             self.show_toast("로그인 완료", false);
@@ -639,17 +641,20 @@ impl eframe::App for YtMp3App {
             ui.horizontal(|ui| {
                 ui.heading("YT MP3");
                 ui.separator();
-                let tabs = [
-                    (Tab::Player, "♪ 플레이어"),
-                    (Tab::Convert, "↓ 변환"),
-                    (Tab::Ai, "AI 다운로더"),
-                    (Tab::Settings, "⚙ 설정"),
-                ];
-                for (tab, label) in tabs {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.tab = tab;
+                // Tabs wrap when the window is narrow instead of overflowing.
+                ui.horizontal_wrapped(|ui| {
+                    let tabs = [
+                        (Tab::Player, "♪ 플레이어"),
+                        (Tab::Convert, "↓ 변환"),
+                        (Tab::Ai, "AI 다운로더"),
+                        (Tab::Settings, "⚙ 설정"),
+                    ];
+                    for (tab, label) in tabs {
+                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                            self.tab = tab;
+                        }
                     }
-                }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("v{}", self.update_state.current_version));
                 });

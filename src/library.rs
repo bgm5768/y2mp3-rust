@@ -44,6 +44,24 @@ impl FolderNode {
     }
 }
 
+/// A single row of the depth based directory listing.
+#[derive(Debug, Clone)]
+pub enum TreeRow {
+    /// A folder row.
+    Folder {
+        depth: usize,
+        path: String,
+        name: String,
+        count: usize,
+        expanded: bool,
+    },
+    /// A file row.
+    Track {
+        depth: usize,
+        track: Track,
+    },
+}
+
 pub fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -208,7 +226,6 @@ pub fn build_tree(root: &str, tracks: &[Track]) -> FolderNode {
 fn normalize(path: &str) -> String {
     path.trim_end_matches('\\').to_string()
 }
-
 fn relative_dir(full_path: &str, root: &str) -> String {
     let lower = full_path.to_lowercase();
     let root_lower = root.to_lowercase();
@@ -222,4 +239,90 @@ fn relative_dir(full_path: &str, root: &str) -> String {
         return dir.to_string();
     }
     String::new()
+}
+
+/// Flatten the tree into a depth annotated row list.
+///
+/// `is_expanded` decides whether the children of a folder are included and
+/// `query` (when not empty) hides folders that do not contain a match.
+pub fn flatten_tree(
+    root: &FolderNode,
+    is_expanded: &dyn Fn(&str) -> bool,
+    query: &str,
+) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    flatten_node(root, 0, is_expanded, query, &mut rows);
+    rows
+}
+
+fn flatten_node(
+    node: &FolderNode,
+    depth: usize,
+    is_expanded: &dyn Fn(&str) -> bool,
+    query: &str,
+    rows: &mut Vec<TreeRow>,
+) {
+    // The root folder is always expanded (its files are the top level).
+    let expanded = depth == 0 || is_expanded(&node.path);
+
+    let children_match: Vec<bool> = node
+        .children
+        .iter()
+        .map(|child| subtree_matches(child, query))
+        .collect();
+
+    // Root folder row is only rendered when it has content to show.
+    if depth > 0 || !node.tracks.is_empty() || children_match.iter().any(|m| *m) {
+        rows.push(TreeRow::Folder {
+            depth,
+            path: node.path.clone(),
+            name: node.name.clone(),
+            count: node.count(),
+            expanded,
+        });
+    }
+
+    if !expanded {
+        return;
+    }
+
+    let child_depth = depth + 1;
+    node.tracks
+        .iter()
+        .filter(|track| query.is_empty() || matches_query(track, node, query))
+        .for_each(|track| {
+            rows.push(TreeRow::Track {
+                depth: child_depth,
+                track: track.clone(),
+            });
+        });
+
+    for (child, matched) in node.children.iter().zip(children_match.iter()) {
+        if !query.is_empty() && !*matched {
+            continue;
+        }
+        flatten_node(child, child_depth, is_expanded, query, rows);
+    }
+}
+
+/// Does the given track match the search query?
+fn matches_query(track: &Track, node: &FolderNode, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let query = query.to_lowercase();
+    [track.title.as_str(), track.file_name.as_str(), node.name.as_str()]
+        .iter()
+        .any(|value| value.to_lowercase().contains(&query))
+}
+
+/// Does any track below this node match the query?
+fn subtree_matches(node: &FolderNode, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if node.tracks.iter().any(|t| matches_query(t, node, query)) {
+        return true;
+    }
+    node.children.iter().any(|child| subtree_matches(child, query))
 }
