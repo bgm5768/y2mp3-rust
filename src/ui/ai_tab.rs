@@ -38,6 +38,8 @@ pub struct AiTabView<'a> {
     pub accounts: Vec<(String, String, bool)>,
     pub models: Vec<crate::providers::ModelInfo>,
     pub usage_by_account: &'a [(String, String)],
+    /// Provider that is used automatically (the signed-in account).
+    pub active_provider: String,
 }
 
 impl AiTabView<'_> {
@@ -135,6 +137,18 @@ impl AiTabView<'_> {
                     actions.push(AiAction::RefreshUsage);
                 }
             });
+
+            // Show which provider answers automatically.
+            if !self.active_provider.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "AI가 자동으로 {}를 사용합니다 (로그인한 계정 기준)",
+                        self.active_provider
+                    ))
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            }
         }
 
         ui.separator();

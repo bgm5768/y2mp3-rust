@@ -71,10 +71,24 @@ cargo run --release
 
 | 도구 | 용도 | 미설치 시 |
 | --- | --- | --- |
-| `yt-dlp` | YouTube 등 다운로드 | 변환/AI 탭 버튼 비활성화 |
-| `ffmpeg` | 오디오 추출 · 병합 | 변환/AI 탭 버튼 비활성화 |
+| `yt-dlp` | YouTube 등 다운로드 | 변환 탭의 `yt-dlp 설치` 버튼으로 바로 설치 |
+| `ffmpeg` | MP3 변환 · 영상 병합 | 원본 오디오/영상으로 저장 (변환 탭에서 설치 가능) |
 
-둘 다 `PATH` 에 있거나 `resources/bin`, `bin` 폴더에 두면 자동으로 찾습니다.
+### 자동 설치 (설치 권한 불필요)
+
+변환 탭 상단의 **다운로드 도구** 영역에 상태가 표시됩니다.
+
+- `yt-dlp 없음` → `yt-dlp 설치` 버튼 클릭
+  - GitHub 배포판 `yt-dlp.exe` 를 앱 폴더의 `bin` 에 내려받습니다
+  - 버전이 오래되면(`HTTP 403` 원인) `yt-dlp 업데이트` 로 최신판 교체
+- `ffmpeg 없음` → `ffmpeg 설치` 버튼 클릭
+  - 정적 빌드(gyan.dev)를 내려받아 `ffmpeg.exe` / `ffprobe.exe` 를 `bin` 에 배치
+
+설치 위치는 `exe` 옆 `bin` → `resources/bin` → `%LOCALAPPDATA%\y2mp3-rust\bin`
+순서로 탐색하며, `PATH` 에 설치된 것보다 **앱 폴더의 사본을 우선**합니다
+(오래된 `yt-dlp` 가 YouTube 403 을 일으키는 것을 막기 위함).
+
+다운로드 실패 시에는 큐에 `yt-dlp` 가 출력한 **원인 메시지**가 그대로 표시됩니다.
 
 ## AI 연결 방법
 
@@ -82,6 +96,13 @@ cargo run --release
 2. 브라우저가 자동으로 열립니다. 평소 쓰는 계정으로 로그인
 3. 완료되면 표에 `로그인됨` 으로 표시되고 사용량·모델 선택이 활성화됩니다
 4. 토큰은 `%APPDATA%\y2mp3-rust\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다
+
+**로그인한 제공자가 곧 자동으로 사용됩니다.** 방금 로그인한 계정이 기본 계정으로
+지정되고 AI 다운로더가 그 계정을 그대로 사용합니다.
+
+- Codex(ChatGPT) 로그인 → Codex 응답 API 로 자동 접근
+- Gemini 로그인 → Antigravity / Code Assist 로 자동 접근
+- Claude 로그인 → Claude 응답 API 로 자동 접근
 
 ### Gemini 연결 (브라우저 로그인, API 키 불필요)
 
@@ -181,6 +202,7 @@ y2mp3-rust/
     ├── library.rs           # 음악 폴더 스캔 + 디렉터리 트리
     ├── player.rs            # rodio 재생 엔진
     ├── converter.rs         # yt-dlp / ffmpeg 다운로드·변환, URL 분석, 검색
+    ├── deps.rs              # yt-dlp / ffmpeg 탐색 · 자동 설치
     ├── updater.rs           # GitHub Release 자동 업데이트
     ├── providers/
     │   ├── mod.rs           # 제공자 공통 타입 (chat / pick_song / usage)

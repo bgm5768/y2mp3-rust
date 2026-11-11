@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 mod converter;
+mod deps;
 mod fonts;
 mod library;
 mod player;
@@ -49,6 +50,8 @@ enum WorkerMessage {
     ProbedModels(String, Vec<providers::ModelInfo>),
     GeminiKey(Result<crate::settings::ProviderAccount, String>),
     AiPicked(String, Result<(String, providers::UsageInfo, String), String>),
+    /// Installing `yt-dlp` / `ffmpeg` finished.
+    ToolInstalled(String, Result<String, String>),
 }
 
 struct YtMp3App {
@@ -70,6 +73,8 @@ struct YtMp3App {
     login_handle: Option<providers::LoginHandle>,
     models_by_account: Vec<(String, Vec<providers::ModelInfo>)>,
     usage_by_account: Vec<(String, String)>,
+    tool_status: deps::ToolStatus,
+    installing_tool: Option<String>,
     toast: Option<(String, bool, Instant)>,
 }
 
@@ -87,6 +92,9 @@ impl YtMp3App {
             Ok("settings") => Tab::Settings,
             _ => Tab::Player,
         };
+
+        // Check the download tools before the settings are moved into the app.
+        let tool_status = deps::status(&settings.ytdlp_path, &settings.ffmpeg_path);
 
         let mut app = Self {
             tab,
@@ -110,6 +118,8 @@ impl YtMp3App {
             login_handle: None,
             models_by_account: Vec::new(),
             usage_by_account: Vec::new(),
+            tool_status,
+            installing_tool: None,
             toast: None,
         };
 
@@ -133,8 +143,43 @@ impl YtMp3App {
     }
 
     fn deps_ready(&self) -> bool {
-        converter::ytdlp_path(&self.settings.ytdlp_path).is_some()
-            && converter::ffmpeg_path(&self.settings.ffmpeg_path).is_some()
+        // yt-dlp is mandatory; an outdated one fails with HTTP 403.
+        self.tool_status.ytdlp_version.is_some() && !self.tool_status.ytdlp_outdated
+    }
+
+    /// Download `yt-dlp` / `ffmpeg` in the background.
+    fn install_tool(&mut self, what: &'static str) {
+        if self.installing_tool.is_some() {
+            return;
+        }
+        self.installing_tool = Some(what.to_string());
+        self.show_toast(&format!("{what} 을(를) 설치합니다..."), false);
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let result = match what {
+                "ffmpeg" => deps::install_ffmpeg(),
+                _ => deps::install_ytdlp(),
+            };
+            let _ = tx.send(WorkerMessage::ToolInstalled(what.to_string(), result));
+        });
+    }
+
+    /// The provider the AI downloader uses automatically.
+    ///
+    /// Whichever account is signed in (default account first) is used, so a
+    /// Codex login talks to Codex and a Gemini login talks to Gemini.
+    fn active_ai_account(&self) -> Option<crate::settings::ProviderAccount> {
+        self.settings
+            .default_account()
+            .filter(|account| account.is_logged_in())
+            .cloned()
+            .or_else(|| {
+                self.settings
+                    .accounts
+                    .iter()
+                    .find(|a| a.is_logged_in())
+                    .cloned()
+            })
     }
 
     fn start_jobs(&mut self, urls: &[String], mode: JobMode) {
@@ -279,6 +324,20 @@ impl YtMp3App {
                         self.show_toast(&e, true);
                     }
                 },
+                WorkerMessage::ToolInstalled(what, result) => {
+                    self.installing_tool = None;
+                    // Re-read the tool versions after the install.
+                    self.tool_status =
+                        deps::status(&self.settings.ytdlp_path, &self.settings.ffmpeg_path);
+                    match result {
+                        Ok(path) => {
+                            self.show_toast(&format!("{what} 설치 완료: {path}"), false);
+                        }
+                        Err(e) => {
+                            self.show_toast(&format!("{what} 설치 실패: {e}"), true);
+                        }
+                    }
+                }
                 WorkerMessage::AiPicked(keyword, result) => {
                     self.ai_tab.busy = false;
                     match result {
@@ -355,10 +414,13 @@ impl YtMp3App {
                             let account_id = account.id.clone();
                             self.settings.accounts.retain(|a| a.id != account.id);
                             self.settings.accounts.push(account);
-                            if self.settings.default_account_id.is_empty() {
-                                self.settings.default_account_id =
-                                    self.settings.accounts[0].id.clone();
-                            }
+                            // The account that was just signed in becomes the
+                            // active one, so the AI downloader talks to it
+                            // right away (Codex login -> Codex, Gemini login
+                            // -> Gemini/Antigravity).
+                            self.settings.default_account_id = account_id.clone();
+                            self.ai_tab.selected_account = account_id.clone();
+                            self.ai_tab.selected_model.clear();
                             let _ = self.settings.save();
                             self.refresh_models();
                             // Show the quota/quota info right away.
@@ -465,7 +527,7 @@ impl YtMp3App {
 
     /// Store usage information reported by a chat request.
     fn apply_usage_info(&mut self, usage: &providers::UsageInfo) {
-        let Some(account) = self.settings.default_account() else {
+        let Some(account) = self.active_ai_account() else {
             return;
         };
         let id = account.id.clone();
@@ -504,8 +566,9 @@ impl YtMp3App {
     }
 
     fn start_ai_search(&mut self, keyword: &str, limit: u32) {
-        let Some(account) = self.settings.default_account().cloned() else {
-            self.show_toast("연결된 AI 계정이 없습니다.", true);
+        // Use whatever provider is signed in (default account first).
+        let Some(account) = self.active_ai_account() else {
+            self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
             return;
         };
         let Some(kind) = ProviderKind::from_slug(&account.kind) else {
@@ -610,8 +673,6 @@ impl YtMp3App {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn codex_usage_payload_is_parsed() {
         // Real payload shape returned by chatgpt.com/backend-api/codex/usage
@@ -728,6 +789,8 @@ impl eframe::App for YtMp3App {
                     state: &mut self.convert_tab,
                     jobs: &self.jobs,
                     deps_ready,
+                    tool_status: &self.tool_status,
+                    installing: self.installing_tool.as_deref(),
                 };
                 for action in view.show(ui) {
                     match action {
@@ -743,6 +806,7 @@ impl eframe::App for YtMp3App {
                             self.jobs.clear();
                             self.cancel_flags.clear();
                         }
+                        ConvertAction::InstallTool(what) => self.install_tool(what),
                     }
                 }
             }
@@ -780,6 +844,17 @@ impl eframe::App for YtMp3App {
                     .find(|(id, _)| *id == self.ai_tab.selected_account)
                     .map(|(_, list)| list.clone())
                     .unwrap_or_default();
+                // Name the provider that is used automatically.
+                let active_provider = self
+                    .settings
+                    .account(&self.ai_tab.selected_account)
+                    .map(|account| match account.kind.as_str() {
+                        "gemini" => "Gemini (Antigravity)".to_string(),
+                        "codex" => "Codex (ChatGPT)".to_string(),
+                        "claude" => "Claude".to_string(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
                 // Keep the combo on a model that actually exists for this
                 // account (e.g. after switching from Gemini to Codex).
                 if self.ai_tab.selected_model.is_empty()
@@ -795,6 +870,7 @@ impl eframe::App for YtMp3App {
                     accounts,
                     models,
                     usage_by_account: &self.usage_by_account,
+                    active_provider,
                 };
                 for action in view.show(ui) {
                     match action {

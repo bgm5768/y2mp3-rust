@@ -2,3 +2,5 @@
 **/*.rs.bk
 *.pdb
 *.ilk
+
+/bin

@@ -33,12 +33,16 @@ pub enum ConvertAction {
     Convert(Vec<String>, JobMode),
     Cancel(usize),
     Clear,
+    /// Install / update `yt-dlp` or `ffmpeg`.
+    InstallTool(&'static str),
 }
 
 pub struct ConvertTabView<'a> {
     pub state: &'a mut ConvertTabState,
     pub jobs: &'a [Job],
     pub deps_ready: bool,
+    pub tool_status: &'a crate::deps::ToolStatus,
+    pub installing: Option<&'a str>,
 }
 
 impl ConvertTabView<'_> {
@@ -155,6 +159,82 @@ impl ConvertTabView<'_> {
             ui.add(egui::Label::new(summary.clone()));
             self.state.last_analysis = summary;
         });
+
+        ui.separator();
+
+        // Download tools: yt-dlp / ffmpeg with a one-click install.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("다운로드 도구").strong());
+            let ytdlp = match &self.tool_status.ytdlp_version {
+                Some(version) if self.tool_status.ytdlp_outdated => {
+                    RichText::new(format!("yt-dlp {version} (오래됨)")).color(crate::ui::common::warn_color())
+                }
+                Some(version) => RichText::new(format!("yt-dlp {version}")),
+                None => RichText::new("yt-dlp 없음").color(crate::ui::common::err_color()),
+            };
+            ui.label(ytdlp);
+
+            let ffmpeg = match &self.tool_status.ffmpeg_version {
+                Some(version) => RichText::new(format!("ffmpeg {version}")),
+                None => RichText::new("ffmpeg 없음").color(crate::ui::common::warn_color()),
+            };
+            ui.label(ffmpeg);
+
+            let busy = self.installing.is_some();
+            let ytdlp_label = match (&self.tool_status.ytdlp_version, self.tool_status.ytdlp_outdated) {
+                (Some(_), true) => "yt-dlp 업데이트",
+                (Some(_), false) => "yt-dlp 업데이트",
+                (None, _) => "yt-dlp 설치",
+            };
+            if ui
+                .add_enabled(!busy, egui::Button::new(ytdlp_label))
+                .clicked()
+            {
+                actions.push(ConvertAction::InstallTool("yt-dlp"));
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("ffmpeg 설치"))
+                .clicked()
+            {
+                actions.push(ConvertAction::InstallTool("ffmpeg"));
+            }
+            if let Some(what) = self.installing {
+                ui.label(RichText::new(format!("{what} 설치 중...")).small());
+            }
+        });
+
+        if self.tool_status.ytdlp_version.is_none() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("yt-dlp 가 없으면 다운로드를 할 수 없습니다. 위의 버튼으로 설치해주세요.")
+                        .small()
+                        .color(crate::ui::common::warn_color()),
+                )
+                .wrap(),
+            );
+        } else if self.tool_status.ytdlp_outdated {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "yt-dlp 버전이 오래되어 다운로드가 실패할 수 있습니다. 업데이트를 권장합니다.",
+                    )
+                    .small()
+                    .color(crate::ui::common::warn_color()),
+                )
+                .wrap(),
+            );
+        } else if self.tool_status.ffmpeg_version.is_none() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "ffmpeg 이 없어 MP3 변환·영상 합치기를 건너뛰고 원본으로 저장합니다.",
+                    )
+                    .small()
+                    .color(egui::Color32::GRAY),
+                )
+                .wrap(),
+            );
+        }
 
         ui.separator();
         ui.horizontal(|ui| {
