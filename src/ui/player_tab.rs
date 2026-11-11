@@ -14,6 +14,8 @@ pub struct PlayerTabState {
     pub sort_by_title: bool,
     pub expanded: Vec<String>,
     pub selected: Option<usize>,
+    /// Last playback problem (e.g. a file that could not be decoded).
+    pub status: String,
 }
 
 impl Default for PlayerTabState {
@@ -23,6 +25,7 @@ impl Default for PlayerTabState {
             sort_by_title: false,
             expanded: Vec::new(),
             selected: None,
+            status: String::new(),
         }
     }
 }
@@ -75,6 +78,15 @@ impl PlayerTabView<'_> {
 
         // ---- playback controls (always visible, above the scroll area) --
         self.show_controls(ui);
+
+        if !self.state.status.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.state.status).color(crate::ui::common::err_color()),
+                )
+                .wrap(),
+            );
+        }
 
         ui.separator();
 
@@ -175,7 +187,11 @@ impl PlayerTabView<'_> {
                                     title,
                                 );
                                 if response.clicked() {
-                                    let _ = self.player.play_file(&track.path);
+                                    if let Err(e) = self.player.play_file(&track.path) {
+                                        self.state.status = format!("재생할 수 없습니다: {e}");
+                                    } else {
+                                        self.state.status.clear();
+                                    }
                                 }
                                 response.on_hover_text(&track.path);
                                 ui.label(
@@ -310,7 +326,11 @@ impl PlayerTabView<'_> {
             None => 0,
         };
         let path = self.queue[index].path.clone();
-        let _ = self.player.play_file(&path);
+        if let Err(e) = self.player.play_file(&path) {
+            self.state.status = format!("재생할 수 없습니다: {e}");
+        } else {
+            self.state.status.clear();
+        }
     }
 
     fn play_previous(&mut self) {
@@ -327,7 +347,11 @@ impl PlayerTabView<'_> {
             None => 0,
         };
         let path = self.queue[index].path.clone();
-        let _ = self.player.play_file(&path);
+        if let Err(e) = self.player.play_file(&path) {
+            self.state.status = format!("재생할 수 없습니다: {e}");
+        } else {
+            self.state.status.clear();
+        }
     }
 }
 

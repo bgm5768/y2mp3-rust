@@ -39,8 +39,6 @@ impl ChatMessage {
 pub struct AiTabState {
     /// The request the user is typing.
     pub prompt_input: String,
-    /// Maximum number of songs to fetch.
-    pub limit: u32,
     pub selected_account: String,
     pub selected_model: String,
     pub status: String,
@@ -56,7 +54,6 @@ impl Default for AiTabState {
     fn default() -> Self {
         Self {
             prompt_input: String::new(),
-            limit: 5,
             selected_account: String::new(),
             selected_model: String::new(),
             status: "무엇을 찾아볼까요? 원하는 곡을 문장으로 적어주세요.".into(),
@@ -84,40 +81,37 @@ pub struct AiTabView<'a> {
 }
 
 /// Example requests shown when the conversation is still empty.
-const EXAMPLES: [&str; 3] = [
+const EXAMPLES: [&str; 2] = [
     "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.",
-    "아이유 밤편지 비슷한 느낌의 감성곡 5곡",
-    "2020년 이후 밤길 드라이브에 어울리는 K-POP 곡",
+    "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘",
 ];
 
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
         let mut actions = Vec::new();
 
-        ui.heading("AI 다운로더");
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "원하는 곡을 문장으로 적으면 AI가 곡을 찾고, 중복 없이 자동으로 받아옵니다.",
-                )
-                .color(egui::Color32::GRAY),
-            )
-            .wrap(),
-        );
-        ui.separator();
+        // Compact header: title + the provider that answers.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("AI 다운로더").strong());
+            if !self.active_provider.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "· 자동으로 {} 사용",
+                        self.active_provider
+                    ))
+                    .small()
+                    .color(egui::Color32::GRAY),
+                );
+            }
+        });
 
         // Conversation.
         egui::ScrollArea::vertical()
             .id_salt("ai-chat")
             .auto_shrink([false, false])
-            .max_height(150.0)
+            .max_height(76.0)
             .show(ui, |ui| {
                 if self.state.messages.is_empty() {
-                    ui.label(
-                        RichText::new("예시 요청")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
                     for example in EXAMPLES {
                         let response = ui.add(
                             egui::Label::new(RichText::new(format!("· {example}")).small())
@@ -158,9 +152,7 @@ impl AiTabView<'_> {
         ui.add_space(4.0);
         let mut send = false;
         let input = egui::TextEdit::multiline(&mut self.state.prompt_input)
-            .hint_text(
-                "예) J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.\nCtrl+Enter 로 전송",
-            )
+            .hint_text("예) J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘. (Ctrl+Enter)")
             .desired_rows(2)
             .desired_width(ui.available_width());
         let output = input.show(ui);
@@ -185,9 +177,10 @@ impl AiTabView<'_> {
                 send = true;
             }
             ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
-            ui.add_sized(
-                [140.0, 18.0],
-                egui::Slider::new(&mut self.state.limit, 1..=20).text("곡"),
+            ui.label(
+                RichText::new("개수는 요청에 적으면 그대로, 없으면 AI가 정합니다.")
+                    .small()
+                    .color(egui::Color32::GRAY),
             );
         });
 
@@ -204,7 +197,7 @@ impl AiTabView<'_> {
             ui.horizontal_wrapped(|ui| {
                 ui.label("계정");
                 egui::ComboBox::from_id_salt("ai-account")
-                    .width(200.0)
+                    .width(165.0)
                     .selected_text(
                         self.accounts
                             .iter()
@@ -225,7 +218,7 @@ impl AiTabView<'_> {
 
                 ui.label("모델");
                 egui::ComboBox::from_id_salt("ai-model")
-                    .width(200.0)
+                    .width(165.0)
                     .selected_text(
                         self.models
                             .iter()
@@ -247,43 +240,28 @@ impl AiTabView<'_> {
                     actions.push(AiAction::RefreshUsage);
                 }
             });
-
-            // Show which provider answers automatically.
-            if !self.active_provider.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "AI가 자동으로 {}를 사용합니다 (로그인한 계정 기준)",
-                        self.active_provider
-                    ))
-                    .small()
-                    .color(egui::Color32::GRAY),
-                );
-            }
         }
 
-        ui.separator();
-        ui.add(egui::Label::new(RichText::new(self.state.status.clone())).wrap());
-
-        if let Some((_, text)) = self
+        // Status + usage in one line.
+        let usage = self
             .usage_by_account
             .iter()
             .find(|(id, _)| *id == self.state.selected_account)
-        {
-            ui.add(egui::Label::new(RichText::new(format!("사용량 · {text}"))).wrap());
-        }
-
-        if !self.state.last_picked.is_empty() {
-            ui.label("최근 선택:");
-            let url_w = ui.available_width();
-            crate::ui::common::fixed_label(
-                ui,
-                url_w,
-                20.0,
-                RichText::new(&self.state.last_picked)
-                    .monospace()
-                    .color(egui::Color32::LIGHT_BLUE),
-            );
-        }
+            .map(|(_, text)| {
+                let mut short = text.replace("요청별 토큰만 집계됩니다", "");
+                short = short.replace(" · ", " ");
+                short.trim().to_string()
+            });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.state.status.clone()).small());
+            if let Some(usage) = usage {
+                ui.label(
+                    RichText::new(format!("사용량 · {usage}"))
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            }
+        });
 
         actions
     }

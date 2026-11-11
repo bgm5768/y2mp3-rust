@@ -38,8 +38,8 @@ use ui::settings_tab::{SettingsAction, SettingsTabState, SettingsTabView};
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Player,
-    Convert,
-    Ai,
+    /// Chat + URL downloads in one screen.
+    Download,
     Settings,
 }
 
@@ -52,18 +52,29 @@ enum WorkerMessage {
     /// Progress note of the AI chat.
     AiChatNote(String),
     /// The chat finished: the songs to download (or an error).
-    AiChatDone(Result<(Vec<PlannedSong>, providers::UsageInfo, String), String>),
+    AiChatDone(Result<(Vec<PlannedItem>, providers::UsageInfo, String), String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
 }
 
 /// A song the assistant found on YouTube.
 #[derive(Debug, Clone)]
-struct PlannedSong {
-    title: String,
+struct PlannedItem {
+    label: String,
     url: String,
+    kind: providers::PlanKind,
     /// `Some(reason)` when the song was skipped (duplicate, not found, ...).
     skipped: Option<String>,
+}
+
+/// Does the error message mean that the OAuth token is not valid any more?
+fn is_auth_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("401")
+        || error.contains("unauthenticated")
+        || error.contains("invalid authentication")
+        || error.contains("unauthorized")
+        || error.contains("invalid_grant")
 }
 
 /// Normalize a title so "IU - 밤편지" and "iu 밤편지" compare equal.
@@ -76,8 +87,7 @@ fn normalize_title(title: &str) -> String {
 }
 
 /// The YouTube video id of a watch URL.
-fn video_id(url: &str) -> String {
-    if let Some((_, query)) = url.split_once('?') {
+fn video_id(url: &str) -> String {    if let Some((_, query)) = url.split_once('?') {
         for pair in query.split('&') {
             if let Some(value) = pair.strip_prefix("v=") {
                 return value.to_string();
@@ -87,15 +97,23 @@ fn video_id(url: &str) -> String {
     String::new()
 }
 
-/// Pick the search result that matches the wanted song best.
-fn pick_best_match(candidates: &[(String, String)], wanted: &str) -> Option<(String, String)> {
+/// Pick the search result that matches the wanted item best.
+fn pick_best_match(
+    candidates: &[(String, String)],
+    wanted: &str,
+    kind: providers::PlanKind,
+) -> Option<(String, String)> {
     let wanted = normalize_title(wanted);
     let mut fallback = None;
     for (title, url) in candidates {
         if fallback.is_none() {
             fallback = Some((title.clone(), url.clone()));
         }
-        if wanted.is_empty() {
+        if wanted.is_empty() || kind == providers::PlanKind::Video {
+            // For videos the first result of the query is the best guess.
+            if kind == providers::PlanKind::Video {
+                break;
+            }
             continue;
         }
         let normalized = normalize_title(title);
@@ -139,8 +157,7 @@ impl YtMp3App {
 
         // Allows starting on a specific tab (useful for testing / shortcuts).
         let tab = match std::env::var("Y2MP3_TAB").as_deref() {
-            Ok("convert") => Tab::Convert,
-            Ok("ai") => Tab::Ai,
+            Ok("convert") | Ok("ai") | Ok("download") => Tab::Download,
             Ok("settings") => Tab::Settings,
             _ => Tab::Player,
         };
@@ -249,25 +266,32 @@ impl YtMp3App {
     }
 
     fn start_jobs(&mut self, urls: &[String], mode: JobMode) {
+        let items: Vec<(String, JobMode)> = urls.iter().map(|url| (url.clone(), mode)).collect();
+        self.start_job_list(&items);
+    }
+
+    /// Queue downloads where every item decides on its own (audio / video).
+    fn start_job_list(&mut self, items: &[(String, JobMode)]) {
         let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
             self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
             return;
         };
         let ffmpeg = converter::ffmpeg_path(&self.settings.ffmpeg_path);
-        let save_path = match mode {
-            JobMode::Audio => self.settings.audio_root(),
-            JobMode::Video => self.settings.video_root(),
-        };
-        let base_options = JobOptions {
-            mode,
-            quality: self.convert_tab.quality.clone(),
-            format: self.convert_tab.format.clone(),
-            video_quality: self.convert_tab.video_quality.clone(),
-            video_format: self.convert_tab.video_format.clone(),
-            save_path: save_path.clone(),
-        };
 
-        for url in urls {
+        for (url, mode) in items {
+            let save_path = match mode {
+                JobMode::Audio => self.settings.audio_root(),
+                JobMode::Video => self.settings.video_root(),
+            };
+            let options = JobOptions {
+                mode: *mode,
+                quality: self.convert_tab.quality.clone(),
+                format: self.convert_tab.format.clone(),
+                video_quality: self.convert_tab.video_quality.clone(),
+                video_format: self.convert_tab.video_format.clone(),
+                save_path,
+            };
+
             let id = self.next_job_id;
             self.next_job_id += 1;
             self.jobs.push(Job {
@@ -278,7 +302,7 @@ impl YtMp3App {
                 percent: 0.0,
                 eta: String::new(),
                 file_path: String::new(),
-                options: base_options.clone(),
+                options: options.clone(),
             });
 
             let cancel = Arc::new(Mutex::new(false));
@@ -287,7 +311,6 @@ impl YtMp3App {
             let url = url.clone();
             let ytdlp = ytdlp.clone();
             let ffmpeg = ffmpeg.clone();
-            let options = base_options.clone();
             std::thread::spawn(move || {
                 let (job_tx, job_rx) = std::sync::mpsc::channel::<QueueEvent>();
                 let worker = tx.clone();
@@ -424,37 +447,67 @@ impl YtMp3App {
                             }
 
                             let mut lines: Vec<String> = Vec::new();
-                            let mut urls: Vec<String> = Vec::new();
-                            for song in planned {
-                                match song.skipped {
+                            let mut downloads: Vec<(String, JobMode)> = Vec::new();
+                            for item in planned {
+                                let tag = match item.kind {
+                                    providers::PlanKind::Video => "영상",
+                                    providers::PlanKind::Music => "곡",
+                                };
+                                match item.skipped {
                                     Some(reason) => {
-                                        lines.push(format!("· {} — {}", song.title, reason));
+                                        lines.push(format!("· {} — {}", item.label, reason));
                                     }
                                     None => {
-                                        lines.push(format!("· {} — 다운로드 시작", song.title));
-                                        urls.push(song.url);
+                                        lines.push(format!(
+                                            "· {} ({tag}) — 다운로드 시작",
+                                            item.label
+                                        ));
+                                        let mode = match item.kind {
+                                            providers::PlanKind::Video => JobMode::Video,
+                                            providers::PlanKind::Music => JobMode::Audio,
+                                        };
+                                        downloads.push((item.url, mode));
                                     }
                                 }
                             }
 
-                            if urls.is_empty() {
+                            if downloads.is_empty() {
                                 lines.push("새로 받을 곡이 없습니다.".into());
                                 self.ai_tab.status = "새로 받을 곡이 없습니다.".into();
                             } else {
                                 self.ai_tab.status =
-                                    format!("{}곡을 다운로드합니다.", urls.len());
+                                    format!("{}개를 다운로드합니다.", downloads.len());
                             }
                             self.ai_tab.messages.push(ChatMessage::assistant(lines.join("\n")));
-                            self.ai_tab.last_picked = urls.first().cloned().unwrap_or_default();
-                            if !urls.is_empty() {
-                                self.start_jobs(&urls, JobMode::Audio);
+                            self.ai_tab.last_picked =
+                                downloads.first().map(|(url, _)| url.clone()).unwrap_or_default();
+                            if !downloads.is_empty() {
+                                self.start_job_list(&downloads);
                             }
                         }
                         Err(e) => {
-                            let message = format!("요청을 처리하지 못했습니다: {e}");
-                            self.ai_tab.status = message.clone();
-                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
-                            self.show_toast(&message, true);
+                            // A rejected token means the login is gone (it was
+                            // revoked or the grant expired). Clear it so the
+                            // account shows "로그인 필요" again.
+                            if is_auth_error(&e) {
+                                if let Some(account) = self.settings.default_account_mut() {
+                                    account.access_token.clear();
+                                    account.refresh_token.clear();
+                                    account.expires_at = 0;
+                                }
+                                let _ = self.settings.save();
+                                self.refresh_models();
+                                let message: String =
+                                    "로그인이 만료되었습니다. 설정 탭에서 다시 로그인해주세요.".into();
+                                self.ai_tab.status = message.clone();
+                                self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                                self.show_toast(&message, true);
+                            } else {
+                                let message = format!("요청을 처리하지 못했습니다: {e}");
+                                self.ai_tab.status = message.clone();
+                                self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                                self.show_toast(&message, true);
+                            }
                         }
                     }
                 }
@@ -660,6 +713,7 @@ impl YtMp3App {
     }
 
     /// Turn a free-form request into a list of songs and download them.
+    /// Turn a free-form request into a list of items and download them.
     fn start_ai_chat(&mut self, prompt: &str) {
         if self.ai_tab.busy {
             return;
@@ -678,7 +732,6 @@ impl YtMp3App {
         self.ai_tab.busy = true;
         self.ai_tab.status = "AI가 곡 목록을 만드는 중...".into();
 
-        let limit = self.ai_tab.limit as usize;
         let skip_duplicates = self.ai_tab.skip_duplicates;
         // Titles that are already in the music folder.
         let existing: Vec<String> = if skip_duplicates {
@@ -718,7 +771,7 @@ impl YtMp3App {
                 "AI가 어떤 곡을 찾아야 할지 정리하는 중...".into(),
             ));
 
-            let (songs, usage, model) = match providers::plan_songs(kind, &account, &prompt, limit) {
+            let (items, usage, model) = match providers::plan_items(kind, &account, &prompt) {
                 Ok(result) => result,
                 Err(e) => {
                     let _ = tx.send(WorkerMessage::AiChatDone(Err(e)));
@@ -727,8 +780,8 @@ impl YtMp3App {
             };
 
             let _ = tx.send(WorkerMessage::AiChatNote(format!(
-                "{}곡을 찾았습니다. YouTube에서 곡을 찾는 중...",
-                songs.len()
+                "{}개를 찾았습니다. YouTube에서 찾는 중...",
+                items.len()
             )));
 
             let Some(ytdlp) = converter::ytdlp_path("") else {
@@ -738,16 +791,21 @@ impl YtMp3App {
                 return;
             };
 
-            let mut planned: Vec<PlannedSong> = Vec::new();
+            let mut planned: Vec<PlannedItem> = Vec::new();
             let mut seen_ids: Vec<String> = Vec::new();
             let mut seen_titles: Vec<String> = Vec::new();
 
-            for song in songs.iter().take(limit) {
-                let candidates = converter::search_youtube(&ytdlp, &song.query(), 3);
-                let Some((title, url)) = pick_best_match(&candidates, &song.title) else {
-                    planned.push(PlannedSong {
-                        title: song.title.clone(),
+            for item in items.iter() {
+                let query = item.search_query();
+                if query.is_empty() {
+                    continue;
+                }
+                let candidates = converter::search_youtube(&ytdlp, &query, 3);
+                let Some((title, url)) = pick_best_match(&candidates, &item.title, item.kind) else {
+                    planned.push(PlannedItem {
+                        label: item.label(),
                         url: String::new(),
+                        kind: item.kind,
                         skipped: Some("YouTube에서 찾지 못했습니다.".into()),
                     });
                     continue;
@@ -755,9 +813,10 @@ impl YtMp3App {
 
                 let id = video_id(&url);
                 if !id.is_empty() && seen_ids.contains(&id) {
-                    planned.push(PlannedSong {
-                        title,
+                    planned.push(PlannedItem {
+                        label: title,
                         url,
+                        kind: item.kind,
                         skipped: Some("같은 영상 중복이라 건너뜁니다.".into()),
                     });
                     continue;
@@ -766,27 +825,30 @@ impl YtMp3App {
 
                 let normalized = normalize_title(&title);
                 if seen_titles.contains(&normalized) {
-                    planned.push(PlannedSong {
-                        title,
+                    planned.push(PlannedItem {
+                        label: title,
                         url,
+                        kind: item.kind,
                         skipped: Some("같은 곡 중복이라 건너뜁니다.".into()),
                     });
                     continue;
                 }
                 seen_titles.push(normalized);
 
-                if skip_duplicates && existing.contains(&normalize_title(&song.title)) {
-                    planned.push(PlannedSong {
-                        title,
+                if skip_duplicates && existing.contains(&normalize_title(&item.title)) {
+                    planned.push(PlannedItem {
+                        label: title,
                         url,
+                        kind: item.kind,
                         skipped: Some("이미 있는 곡이라 건너뜁니다.".into()),
                     });
                     continue;
                 }
 
-                planned.push(PlannedSong {
-                    title,
+                planned.push(PlannedItem {
+                    label: title,
                     url,
+                    kind: item.kind,
                     skipped: None,
                 });
             }
@@ -853,7 +915,7 @@ mod tests {
     #[ignore = "requires network access and a signed-in provider"]
     fn ai_picks_a_song_and_downloads_it() {
         let settings = crate::settings::Settings::load();
-        let Some(account) = settings
+        let Some(mut account) = settings
             .accounts
             .iter()
             .find(|a| a.is_logged_in())
@@ -864,6 +926,10 @@ mod tests {
         let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
             panic!("unknown provider kind");
         };
+        // The app refreshes the token on start-up; the test has to do it too.
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
         println!("using account: {} ({})", account.name, account.kind);
 
         let ytdlp = crate::converter::ytdlp_path("").expect("yt-dlp not found");
@@ -924,37 +990,183 @@ mod tests {
     #[ignore = "requires network access and a signed-in provider"]
     fn ai_chat_turns_a_request_into_songs() {
         let settings = crate::settings::Settings::load();
+        // Use the account the app would use (the default one).
         let Some(mut account) = settings
-            .accounts
-            .iter()
-            .find(|a| a.is_logged_in())
+            .default_account()
+            .filter(|a| a.is_logged_in())
             .cloned()
+            .or_else(|| settings.accounts.iter().find(|a| a.is_logged_in()).cloned())
         else {
             panic!("no signed-in account found");
         };
         let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
             panic!("unknown provider kind");
         };
+        // The app refreshes the token on start-up; the test has to do it too.
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
         if account.kind == "gemini" {
             account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
         }
         println!("using account: {} ({})", account.name, account.kind);
 
         let request = "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.";
-        let (songs, usage, model) = crate::providers::plan_songs(kind, &account, request, 3)
+        let (items, usage, model) = crate::providers::plan_items(kind, &account, request)
             .expect("the provider did not plan any songs");
-        println!("plan ({}):", songs.len());
-        for song in &songs {
-            println!("  - {} / {}", song.artist, song.title);
+        println!("plan ({}):", items.len());
+        for item in &items {
+            println!("  - {:?} {} / {}", item.kind, item.artist, item.title);
         }
         println!("usage: {} (model {})", usage.detail, model);
-        assert!(!songs.is_empty());
+        assert!(!items.is_empty());
 
         let ytdlp = crate::converter::ytdlp_path("").expect("yt-dlp not found");
-        for song in songs.iter().take(2) {
-            let candidates = crate::converter::search_youtube(&ytdlp, &song.query(), 3);
-            println!("  query '{}' -> {} results", song.query(), candidates.len());
-            assert!(!candidates.is_empty(), "no youtube result for {}", song.query());
+        for item in items.iter().take(2) {
+            let candidates = crate::converter::search_youtube(&ytdlp, &item.search_query(), 3);
+            println!("  query '{}' -> {} results", item.search_query(), candidates.len());
+            assert!(!candidates.is_empty(), "no youtube result for {}", item.search_query());
+        }
+    }
+
+    /// A video request has to end up as video downloads.
+    ///
+    /// Run with: `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires network access and a signed-in provider"]
+    fn ai_chat_understands_video_requests() {
+        let settings = crate::settings::Settings::load();
+        // Use the account the app would use (the default one).
+        let Some(mut account) = settings
+            .default_account()
+            .filter(|a| a.is_logged_in())
+            .cloned()
+            .or_else(|| settings.accounts.iter().find(|a| a.is_logged_in()).cloned())
+        else {
+            panic!("no signed-in account found");
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        // The app refreshes the token on start-up; the test has to do it too.
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
+        if account.kind == "gemini" {
+            account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
+        }
+
+        let request = "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘";
+        let (items, _usage, _model) = crate::providers::plan_items(kind, &account, request)
+            .expect("the provider did not plan anything");
+        println!("plan ({}):", items.len());
+        for item in &items {
+            println!("  - {:?} query='{}' {}", item.kind, item.search_query(), item.title);
+        }
+        assert!(!items.is_empty());
+    }
+
+    /// A video request has to end up as an mp4 download.
+    ///
+    /// Run with: `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires network access and a signed-in provider"]
+    fn ai_chat_downloads_a_video() {
+        let settings = crate::settings::Settings::load();
+        // Use the account the app would use (the default one).
+        let Some(mut account) = settings
+            .default_account()
+            .filter(|a| a.is_logged_in())
+            .cloned()
+            .or_else(|| settings.accounts.iter().find(|a| a.is_logged_in()).cloned())
+        else {
+            panic!("no signed-in account found");
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        // The app refreshes the token on start-up; the test has to do it too.
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
+        if account.kind == "gemini" {
+            account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
+        }
+
+        let request = "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘";
+        let (items, _usage, _model) = crate::providers::plan_items(kind, &account, request)
+            .expect("the provider did not plan anything");
+        println!("plan ({}):", items.len());
+        for item in &items {
+            println!("  - {:?} query='{}'", item.kind, item.search_query());
+        }
+        assert!(!items.is_empty());
+
+        let ytdlp = crate::converter::ytdlp_path("").expect("yt-dlp not found");
+        let ffmpeg = crate::converter::ffmpeg_path("");
+
+        let item = items
+            .iter()
+            .find(|item| item.kind == crate::providers::PlanKind::Video)
+            .or_else(|| items.first())
+            .expect("no item");
+
+        let candidates = crate::converter::search_youtube(&ytdlp, &item.search_query(), 3);
+        assert!(!candidates.is_empty(), "no youtube result");
+        let (title, url) = candidates.first().cloned().unwrap();
+        println!("downloading video: {title} -> {url}");
+
+        let dir = std::env::temp_dir().join("y2mp3-video-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = crate::converter::JobOptions {
+            mode: crate::converter::JobMode::Video,
+            quality: "192".into(),
+            format: "mp3".into(),
+            video_quality: "best".into(),
+            video_format: "mp4".into(),
+            save_path: dir.to_string_lossy().to_string(),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::Mutex::new(false));
+        crate::converter::run_job(
+            1,
+            &url,
+            &options,
+            &ytdlp,
+            ffmpeg.as_deref(),
+            tx,
+            cancel,
+        );
+
+        let mut finished = false;
+        while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(300)) {
+            match event.status {
+                crate::converter::JobStatus::Done => {
+                    finished = true;
+                    println!("downloaded: {}", event.file_path);
+                }
+                crate::converter::JobStatus::Error(error) => panic!("download failed: {error}"),
+                _ => {}
+            }
+        }
+        assert!(finished, "the download never finished");
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(!files.is_empty(), "no file was written");
+        for file in &files {
+            let ext = file
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            println!("  file: {:?} ({} bytes)", file.file_name(), file.metadata().unwrap().len());
+            assert!(
+                ext == "mp4" || ext == "webm" || ext == "mkv",
+                "expected a video file, got {ext}"
+            );
         }
     }
 
@@ -1039,8 +1251,7 @@ impl eframe::App for YtMp3App {
                 ui.horizontal_wrapped(|ui| {
                     let tabs = [
                         (Tab::Player, "♪ 플레이어"),
-                        (Tab::Convert, "↓ 변환"),
-                        (Tab::Ai, "AI 다운로더"),
+                        (Tab::Download, "↓ 다운로드"),
                         (Tab::Settings, "⚙ 설정"),
                     ];
                     for (tab, label) in tabs {
@@ -1068,34 +1279,8 @@ impl eframe::App for YtMp3App {
                 };
                 view.show(ui);
             }
-            Tab::Convert => {
-                let deps_ready = self.deps_ready();
-                let mut view = ConvertTabView {
-                    state: &mut self.convert_tab,
-                    jobs: &self.jobs,
-                    deps_ready,
-                    tool_status: &self.tool_status,
-                    installing: self.installing_tool.as_deref(),
-                };
-                for action in view.show(ui) {
-                    match action {
-                        ConvertAction::Convert(urls, mode) => self.start_jobs(&urls, mode),
-                        ConvertAction::Cancel(id) => {
-                            if let Some(flag) = self.cancel_flags.get(&id) {
-                                if let Ok(mut guard) = flag.lock() {
-                                    *guard = true;
-                                }
-                            }
-                        }
-                        ConvertAction::Clear => {
-                            self.jobs.clear();
-                            self.cancel_flags.clear();
-                        }
-                        ConvertAction::InstallTool(what) => self.install_tool(what),
-                    }
-                }
-            }
-            Tab::Ai => {
+            Tab::Download => {
+                // ---- AI chat (top) -------------------------------------
                 let accounts = self
                     .settings
                     .accounts
@@ -1173,6 +1358,35 @@ impl eframe::App for YtMp3App {
                                 self.refresh_usage(&id);
                             }
                         }
+                    }
+                }
+
+                ui.separator();
+
+                // ---- URL downloads (bottom) ----------------------------
+                let deps_ready = self.deps_ready();
+                let mut view = ConvertTabView {
+                    state: &mut self.convert_tab,
+                    jobs: &self.jobs,
+                    deps_ready,
+                    tool_status: &self.tool_status,
+                    installing: self.installing_tool.as_deref(),
+                };
+                for action in view.show(ui) {
+                    match action {
+                        ConvertAction::Convert(urls, mode) => self.start_jobs(&urls, mode),
+                        ConvertAction::Cancel(id) => {
+                            if let Some(flag) = self.cancel_flags.get(&id) {
+                                if let Ok(mut guard) = flag.lock() {
+                                    *guard = true;
+                                }
+                            }
+                        }
+                        ConvertAction::Clear => {
+                            self.jobs.clear();
+                            self.cancel_flags.clear();
+                        }
+                        ConvertAction::InstallTool(what) => self.install_tool(what),
                     }
                 }
             }

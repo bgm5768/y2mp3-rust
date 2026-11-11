@@ -26,19 +26,22 @@
 - egui의 `add_sized` 는 내부적으로 텍스트를 가운데 정렬하기 때문에
   `ui/common.rs` 의 `fixed_label()` 헬퍼(왼쪽 정렬 + 잘림)를 사용합니다
 
-### ⬇️ 변환
-- YouTube / Instagram / TikTok / Douyin / Xiaohongshu URL 배치 입력
-- 유효 URL 개수 · 중복 · 잘못된 URL 실시간 분석
-- MP3 변환 (96/128/192/256/320 kbps · mp3/m4a/wav/flac)
-- 동영상 다운로드 (best/1080/720/480 · mp4/mkv/webm)
+### ⬇️ 다운로드 (변환 + AI 한 화면)
+- **AI 채팅**과 **URL 직접 다운로드**가 하나의 탭에 있습니다
+- AI 채팅 (비서 방식)
+  - **프롬프트 한 줄**로 원하는 곡/영상을 요청하면 AI가 직접 찾아서 받습니다
+    - 예: `J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.` / `2곡 찾아줘` / `현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘`
+  - 흐름: 요청 → AI가 목록(JSON) 작성 → 항목마다 YouTube 검색 → 중복 제거 → 자동 다운로드
+  - **개수 슬라이더가 없습니다.** AI가 요청에 적힌 개수(예: "2곡")를 그대로 지키고, 없으면 알아서 정합니다
+  - **노래/영상 구분 없이** 동작합니다. 요청이 영상이면 mp4, 노래면 MP3 로 받습니다
+  - 대화형 UI (요청 / AI 답변), `중복 건너뛰기` 옵션, 예시 요청 클릭으로 입력
+- URL 직접 다운로드
+  - YouTube / Instagram / TikTok / Douyin / Xiaohongshu URL 배치 입력
+  - 유효 URL 개수 · 중복 · 잘못된 URL 실시간 분석
+  - MP3 변환 (96/128/192/256/320 kbps · mp3/m4a/wav/flac)
+  - 동영상 다운로드 (best/1080/720/480 · mp4/mkv/webm)
 - 진행률 · ETA · 취소 · 작업 큐
-- yt-dlp / ffmpeg 자동 탐색
-
-### 🤖 AI 다운로더 (비서 방식)
-- **프롬프트 한 줄**로 원하는 곡을 요청하면 AI가 직접 찾아서 받습니다
-  - 예: `J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.`
-- 흐름: 요청 → AI가 곡 목록(JSON) 작성 → 곡마다 YouTube 검색 → 중복 제거 → 자동 다운로드
-- 대화형 UI (요청 / AI 답변), `중복 건너뛰기` 옵션, 예시 요청 클릭으로 입력
+- yt-dlp / ffmpeg 자동 탐색 · 원클릭 설치
 - 제공자: **Gemini / Codex / Claude**
 - Codex·Claude·Gemini 모두 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. Gemini는 API 키 없이 동작합니다.
 - **로그인한 제공자가 자동으로 사용됩니다** (Codex 로그인 → Codex, Gemini 로그인 → Antigravity/Code Assist)

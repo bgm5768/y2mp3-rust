@@ -1,4 +1,4 @@
-//! Convert tab: URL input, download queue and progress.
+//! Convert/download part of the download tab: URL input, tools and queue.
 
 use egui::RichText;
 
@@ -49,21 +49,10 @@ impl ConvertTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<ConvertAction> {
         let mut actions = Vec::new();
 
-        ui.heading("변환");
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "YouTube, Instagram, TikTok, Douyin, Xiaohongshu 주소를 넣으면 자동으로 다운로드·변환합니다.",
-                )
-                .color(egui::Color32::GRAY),
-            )
-            .wrap(),
-        );
-        ui.separator();
-
+        // Mode + URL input on one line.
         ui.horizontal(|ui| {
             let audio = ui.selectable_label(self.state.mode == JobMode::Audio, "MP3 변환");
-            let video = ui.selectable_label(self.state.mode == JobMode::Video, "동영상 다운로드");
+            let video = ui.selectable_label(self.state.mode == JobMode::Video, "동영상");
             if audio.clicked() {
                 self.state.mode = JobMode::Audio;
             }
@@ -73,8 +62,8 @@ impl ConvertTabView<'_> {
         });
 
         egui::TextEdit::multiline(&mut self.state.input)
-            .hint_text("https://www.youtube.com/watch?v=...\n여러 개는 줄바꿈으로 구분")
-            .desired_rows(4)
+            .hint_text("https://www.youtube.com/watch?v=... (여러 개는 줄바꿈으로 구분)")
+            .desired_rows(2)
             .desired_width(ui.available_width())
             .show(ui);
 
@@ -160,14 +149,13 @@ impl ConvertTabView<'_> {
             self.state.last_analysis = summary;
         });
 
-        ui.separator();
-
         // Download tools: yt-dlp / ffmpeg with a one-click install.
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("다운로드 도구").strong());
             let ytdlp = match &self.tool_status.ytdlp_version {
                 Some(version) if self.tool_status.ytdlp_outdated => {
-                    RichText::new(format!("yt-dlp {version} (오래됨)")).color(crate::ui::common::warn_color())
+                    RichText::new(format!("yt-dlp {version} (오래됨)"))
+                        .color(crate::ui::common::warn_color())
                 }
                 Some(version) => RichText::new(format!("yt-dlp {version}")),
                 None => RichText::new("yt-dlp 없음").color(crate::ui::common::err_color()),
@@ -181,10 +169,9 @@ impl ConvertTabView<'_> {
             ui.label(ffmpeg);
 
             let busy = self.installing.is_some();
-            let ytdlp_label = match (&self.tool_status.ytdlp_version, self.tool_status.ytdlp_outdated) {
-                (Some(_), true) => "yt-dlp 업데이트",
-                (Some(_), false) => "yt-dlp 업데이트",
-                (None, _) => "yt-dlp 설치",
+            let ytdlp_label = match &self.tool_status.ytdlp_version {
+                Some(_) => "yt-dlp 업데이트",
+                None => "yt-dlp 설치",
             };
             if ui
                 .add_enabled(!busy, egui::Button::new(ytdlp_label))
@@ -203,45 +190,12 @@ impl ConvertTabView<'_> {
             }
         });
 
-        if self.tool_status.ytdlp_version.is_none() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("yt-dlp 가 없으면 다운로드를 할 수 없습니다. 위의 버튼으로 설치해주세요.")
-                        .small()
-                        .color(crate::ui::common::warn_color()),
-                )
-                .wrap(),
-            );
-        } else if self.tool_status.ytdlp_outdated {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "yt-dlp 버전이 오래되어 다운로드가 실패할 수 있습니다. 업데이트를 권장합니다.",
-                    )
-                    .small()
-                    .color(crate::ui::common::warn_color()),
-                )
-                .wrap(),
-            );
-        } else if self.tool_status.ffmpeg_version.is_none() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(
-                        "ffmpeg 이 없어 MP3 변환·영상 합치기를 건너뛰고 원본으로 저장합니다.",
-                    )
-                    .small()
-                    .color(egui::Color32::GRAY),
-                )
-                .wrap(),
-            );
-        }
-
         ui.separator();
         ui.horizontal(|ui| {
-            ui.heading("작업 큐");
-            ui.add(egui::Label::new(
-                RichText::new(self.summary()).color(egui::Color32::GRAY),
-            ));
+            ui.label(RichText::new("작업 큐").strong());
+            ui.label(
+                RichText::new(self.summary()).small().color(egui::Color32::GRAY),
+            );
             if ui.button("전체 지우기").clicked() {
                 actions.push(ConvertAction::Clear);
             }
@@ -249,7 +203,7 @@ impl ConvertTabView<'_> {
 
         if self.jobs.is_empty() {
             ui.label(
-                RichText::new("URL을 입력하면 이곳에 진행 상황이 표시됩니다.")
+                RichText::new("URL을 입력하거나 AI에게 요청하면 이곳에 진행 상황이 표시됩니다.")
                     .color(egui::Color32::GRAY),
             );
             return actions;
@@ -257,7 +211,7 @@ impl ConvertTabView<'_> {
 
         egui::ScrollArea::vertical()
             .id_salt("job-list")
-            .max_height(320.0)
+            .max_height(100.0)
             .show(ui, |ui| {
                 for job in self.jobs {
                     ui.horizontal(|ui| {
@@ -290,7 +244,8 @@ impl ConvertTabView<'_> {
                         }
                         if ui.button("취소").clicked() {
                             actions.push(ConvertAction::Cancel(job.id));
-                        }                    });
+                        }
+                    });
                     ui.separator();
                 }
             });

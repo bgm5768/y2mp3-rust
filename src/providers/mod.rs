@@ -302,16 +302,38 @@ pub fn pick_song(
     Err("모델이 곡을 선택하지 못했습니다.".into())
 }
 
-/// A song the provider wants us to look for.
-#[derive(Debug, Clone, Default)]
-pub struct SongRequest {
-    pub title: String,
-    pub artist: String,
+/// What kind of media the assistant asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    /// A song (downloaded as MP3).
+    Music,
+    /// A video / MV / vlog (downloaded as mp4).
+    Video,
 }
 
-impl SongRequest {
-    /// Search query for YouTube.
-    pub fn query(&self) -> String {
+/// One item the assistant wants us to fetch.
+#[derive(Debug, Clone, Default)]
+pub struct PlanItem {
+    /// Search query for YouTube (optional, the app builds one when missing).
+    pub query: String,
+    pub title: String,
+    pub artist: String,
+    pub kind: PlanKind,
+}
+
+impl Default for PlanKind {
+    fn default() -> Self {
+        PlanKind::Music
+    }
+}
+
+impl PlanItem {
+    /// The query that is used to search YouTube.
+    pub fn search_query(&self) -> String {
+        let query = self.query.trim();
+        if !query.is_empty() {
+            return query.to_string();
+        }
         let title = self.title.trim();
         let artist = self.artist.trim();
         if artist.is_empty() {
@@ -322,18 +344,31 @@ impl SongRequest {
             format!("{artist} {title}")
         }
     }
+
+    /// Label shown in the chat.
+    pub fn label(&self) -> String {
+        let title = self.title.trim();
+        let artist = self.artist.trim();
+        if title.is_empty() {
+            artist.to_string()
+        } else if artist.is_empty() || title.contains(artist) {
+            title.to_string()
+        } else {
+            format!("{artist} - {title}")
+        }
+    }
 }
 
-/// Ask the provider to turn a free-form request into a list of songs.
+/// Ask the provider to turn a free-form request into a list of items.
 ///
 /// The provider answers with JSON so the app can search YouTube for every
-/// song on its own.
-pub fn plan_songs(
+/// item on its own. The number of items is up to the provider: it follows
+/// the request ("2곡 찾아줘" -> two songs).
+pub fn plan_items(
     kind: ProviderKind,
     account: &crate::settings::ProviderAccount,
     request: &str,
-    limit: usize,
-) -> Result<(Vec<SongRequest>, UsageInfo, String), String> {
+) -> Result<(Vec<PlanItem>, UsageInfo, String), String> {
     let request = request.trim();
     if request.is_empty() {
         return Err("요청 내용을 입력해주세요.".into());
@@ -341,12 +376,15 @@ pub fn plan_songs(
 
     let prompt = format!(
         "다음은 사용자의 요청입니다.\n\"{request}\"\n\n\
-         이 요청을 YouTube에서 검색할 수 있는 곡 목록으로 바꾸세요.\n\
-         - 요청에 맞는 서로 다른 곡만 고르세요. 같은 곡을 두 번 넣지 마세요.\n\
-         - 플레이리스트나 모음집 제목이 아니라 실제로 존재하는 곡 제목과 가수를 쓰세요.\n\
-         - 최대 {limit}곡.\n\
+         이 요청을 YouTube에서 검색할 수 있는 목록으로 바꾸세요.\n\
+         - 사용자가 개수를 명시했다면(예: \"2곡\", \"3개\", \"5곡만\") 정확히 그 개수만 고르세요. \
+         명시하지 않았다면 3~10개를 고르세요.\n\
+         - 노래/곡 요청이면 type을 \"music\", 영상(MV, 브이log, 동영상, 영상) 요청이면 \"video\"로 정하세요.\n\
+         - 같은 곡이나 같은 영상을 두 번 넣지 마세요.\n\
+         - 실제로 존재하는 제목과 가수(영상은 채널명)를 쓰세요.\n\
+         - 검색에 쓸 검색어(query)를 함께 적어주세요.\n\
          - 반드시 소수점 없이 JSON만 출력하세요:\n\
-         {{\"songs\":[{{\"title\":\"곡 제목\",\"artist\":\"가수\"}}]}}"
+         {{\"items\":[{{\"query\":\"검색어\",\"title\":\"제목\",\"artist\":\"가수 또는 채널\",\"type\":\"music\"}}]}}"
     );
 
     let response = chat(
@@ -358,67 +396,87 @@ pub fn plan_songs(
         },
     )?;
 
-    let songs = parse_song_plan(&response.text);
-    if songs.is_empty() {
+    let mut items = parse_plan(&response.text);
+    if items.is_empty() {
         return Err("AI가 곡 목록을 만들지 못했습니다. 요청을 좀 더 자세히 적어주세요.".into());
     }
-    Ok((songs, response.usage, response.model))
+    // When the provider did not say what kind of media it is, guess it from
+    // the request itself.
+    if !response.text.contains("\"type\"") {
+        let wants_video = ["영상", "video", "mv", "브이로그", "브이log", "youtube shorts"]
+            .iter()
+            .any(|word| request.to_lowercase().contains(word));
+        if wants_video {
+            for item in items.iter_mut() {
+                item.kind = PlanKind::Video;
+            }
+        }
+    }
+    Ok((items, response.usage, response.model))
 }
 
-/// Parse the JSON answer of the provider into a song list.
-pub fn parse_song_plan(text: &str) -> Vec<SongRequest> {
+/// Parse the JSON answer of the provider into a list of items.
+pub fn parse_plan(text: &str) -> Vec<PlanItem> {
     let cleaned = strip_code_fence(text);
 
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-        if let Some(items) = value.get("songs").and_then(|v| v.as_array()) {
-            let songs: Vec<SongRequest> = items
+        for key in ["items", "songs", "videos", "results"] {
+            let Some(entries) = value.get(key).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let items: Vec<PlanItem> = entries
                 .iter()
-                .filter_map(|item| {
-                    let title = item
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    let artist = item
-                        .get("artist")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if title.is_empty() && artist.is_empty() {
-                        None
-                    } else {
-                        Some(SongRequest { title, artist })
-                    }
-                })
+                .filter_map(|entry| parse_plan_entry(entry))
                 .collect();
-            if !songs.is_empty() {
-                return songs;
+            if !items.is_empty() {
+                return items;
             }
         }
-        // A single song object is accepted as well.
-        if value.get("title").is_some() {
-            let title = value
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let artist = value
-                .get("artist")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if !title.is_empty() {
-                return vec![SongRequest { title, artist }];
-            }
+        // A single item is accepted as well.
+        if let Some(item) = parse_plan_entry(&value) {
+            return vec![item];
         }
     }
 
-    // Fallback: pull the "title"/"artist" pairs out of the raw text.
-    parse_song_pairs(&cleaned)
+    // Fallback: pull the fields out of the raw text.
+    parse_plan_pairs(&cleaned)
+}
+
+/// Read one item out of a JSON object.
+fn parse_plan_entry(value: &serde_json::Value) -> Option<PlanItem> {
+    let text_of = |key: &str| -> String {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+
+    let query = text_of("query");
+    let title = text_of("title");
+    let artist = text_of("artist");
+    if query.is_empty() && title.is_empty() && artist.is_empty() {
+        return None;
+    }
+
+    let kind = match value
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "video" | "mv" | "vlog" | "영상" => PlanKind::Video,
+        _ => PlanKind::Music,
+    };
+
+    Some(PlanItem {
+        query,
+        title,
+        artist,
+        kind,
+    })
 }
 
 /// Remove a markdown code fence around the answer.
@@ -440,7 +498,7 @@ fn strip_code_fence(text: &str) -> String {
 }
 
 /// Very small scanner for `"title": "...", "artist": "..."` pairs.
-fn parse_song_pairs(text: &str) -> Vec<SongRequest> {
+fn parse_plan_pairs(text: &str) -> Vec<PlanItem> {
     fn value_after(text: &str, key: &str) -> Option<String> {
         let needle = format!("\"{key}\"");
         let start = text.find(&needle)? + needle.len();
@@ -453,19 +511,24 @@ fn parse_song_pairs(text: &str) -> Vec<SongRequest> {
         Some(rest[..end].trim().to_string())
     }
 
-    let mut songs = Vec::new();
+    let mut items = Vec::new();
     let mut rest = text;
     while let Some(title) = value_after(rest, "title") {
         let artist = value_after(rest, "artist").unwrap_or_default();
-        // Continue after the title we just used.
+        let query = value_after(rest, "query").unwrap_or_default();
         let consumed = rest.find("\"title\"").map(|i| i + 6).unwrap_or(rest.len());
         rest = &rest[consumed.min(rest.len())..];
-        if title.is_empty() {
+        if title.is_empty() && artist.is_empty() {
             continue;
         }
-        songs.push(SongRequest { title, artist });
+        items.push(PlanItem {
+            query,
+            title,
+            artist,
+            kind: PlanKind::Music,
+        });
     }
-    songs
+    items
 }
 
 fn extract_index(text: &str) -> Option<usize> {
@@ -491,28 +554,38 @@ mod tests {
     #[test]
     fn parses_a_song_plan() {
         let answer = r#"{"songs":[{"title":"밤편지","artist":"아이유"},{"title":"Love wins all","artist":"아이유"}]}"#;
-        let songs = parse_song_plan(answer);
-        assert_eq!(songs.len(), 2);
-        assert_eq!(songs[0].title, "밤편지");
-        assert_eq!(songs[0].artist, "아이유");
-        assert_eq!(songs[0].query(), "아이유 밤편지");
+        let items = parse_plan(answer);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "밤편지");
+        assert_eq!(items[0].artist, "아이유");
+        assert_eq!(items[0].search_query(), "아이유 밤편지");
+        assert_eq!(items[0].kind, PlanKind::Music);
     }
 
     #[test]
-    fn parses_a_song_plan_in_a_code_fence() {
+    fn parses_a_video_plan() {
+        let answer = r#"{"items":[{"query":"korea trending video","title":"인기 영상","artist":"채널","type":"video"}]}"#;
+        let items = parse_plan(answer);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, PlanKind::Video);
+        assert_eq!(items[0].search_query(), "korea trending video");
+    }
+
+    #[test]
+    fn parses_a_plan_in_a_code_fence() {
         let answer = "```json\n{\"songs\":[{\"title\":\"밤편지\",\"artist\":\"아이유\"}]}\n```";
-        let songs = parse_song_plan(answer);
-        assert_eq!(songs.len(), 1);
-        assert_eq!(songs[0].title, "밤편지");
+        let items = parse_plan(answer);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "밤편지");
     }
 
     #[test]
-    fn parses_a_song_plan_without_valid_json() {
+    fn parses_a_plan_without_valid_json() {
         let answer = "songs: {\"title\": \"밤편지\", \"artist\": \"아이유\"}";
-        let songs = parse_song_plan(answer);
-        assert_eq!(songs.len(), 1);
-        assert_eq!(songs[0].title, "밤편지");
-        assert_eq!(songs[0].artist, "아이유");
+        let items = parse_plan(answer);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "밤편지");
+        assert_eq!(items[0].artist, "아이유");
     }
 }
 

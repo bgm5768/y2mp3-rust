@@ -15,6 +15,10 @@ pub struct Player {
     volume: f32,
     order_mode: OrderMode,
     repeat_mode: RepeatMode,
+    /// Last position the audio device reported.
+    last_pos: Duration,
+    /// When the position last moved (used to detect a dead audio device).
+    last_progress: std::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,8 @@ impl Player {
             volume: 0.9,
             order_mode: OrderMode::Normal,
             repeat_mode: RepeatMode::StopCurrent,
+            last_pos: Duration::ZERO,
+            last_progress: std::time::Instant::now(),
         })
     }
 
@@ -60,6 +66,8 @@ impl Player {
         self.current_path = path.to_string();
         self.position = Duration::ZERO;
         self.playing = true;
+        self.last_pos = Duration::ZERO;
+        self.last_progress = std::time::Instant::now();
         Ok(())
     }
 
@@ -95,8 +103,12 @@ impl Player {
         }
         self.position = position;
         if self.position < self.duration {
-            let remaining = self.duration - self.position;
-            let _ = self.sink.try_seek(remaining);
+            // `try_seek` takes the position from the beginning of the track.
+            // Seeking by the *remaining* time jumped to the end, which made
+            // the song stop right away (no sound at all).
+            if let Err(e) = self.sink.try_seek(position) {
+                eprintln!("seek failed: {e}");
+            }
         }
     }
 
@@ -150,6 +162,36 @@ impl Player {
         self.position = elapsed;
         if self.sink.empty() && self.duration > Duration::ZERO {
             self.position = self.duration;
+            return;
+        }
+
+        // The audio device can die (headset unplugged, output switched) and
+        // then the position never moves again. Recover by opening a new
+        // output and starting the track again.
+        if elapsed > self.last_pos {
+            self.last_pos = elapsed;
+            self.last_progress = std::time::Instant::now();
+        } else if self.last_progress.elapsed() > Duration::from_secs(3) {
+            self.last_progress = std::time::Instant::now();
+            self.last_pos = Duration::ZERO;
+            self.recover_audio();
+        }
+    }
+
+    /// Re-open the audio output and play the current track again.
+    fn recover_audio(&mut self) {
+        let Ok((stream, handle)) = rodio::OutputStream::try_default() else {
+            return;
+        };
+        let Ok(sink) = Sink::try_new(&handle) else {
+            return;
+        };
+        self._stream = stream;
+        self.sink = sink;
+        self.sink.set_volume(self.volume);
+        if !self.current_path.is_empty() {
+            let path = self.current_path.clone();
+            let _ = self.play_file(&path);
         }
     }
 }
