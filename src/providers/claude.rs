@@ -158,6 +158,8 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         refresh_token: token.refresh_token,
         expires_at: super::gemini::now_secs() + token.expires_in.max(0) as u64,
         model: DEFAULT_MODEL.into(),
+        api_key: String::new(),
+        client: String::new(),
         usage: Default::default(),
     })
 }

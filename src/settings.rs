@@ -45,12 +45,21 @@ pub struct ProviderAccount {
     pub refresh_token: String,
     pub expires_at: u64,
     pub model: String,
+    /// API-key based sign-in (currently only Gemini). Empty for OAuth accounts.
+    #[serde(default)]
+    pub api_key: String,
+    /// OAuth client that issued the tokens (e.g. `antigravity`). Empty for
+    /// accounts created before client tracking was added.
+    #[serde(default)]
+    pub client: String,
     pub usage: ProviderUsage,
 }
 
 impl ProviderAccount {
     pub fn is_logged_in(&self) -> bool {
-        !self.access_token.is_empty() || !self.refresh_token.is_empty()
+        !self.api_key.is_empty()
+            || !self.access_token.is_empty()
+            || !self.refresh_token.is_empty()
     }
 }
 
@@ -126,7 +135,36 @@ impl Settings {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        settings.migrate();
+        settings
+    }
+
+    /// Bring older settings files up to date.
+    ///
+    /// Gemini 2.0 models were shut down by Google in June 2026. Gemini is
+    /// pinned to `gemini-3.1-flash-lite`, the model verified against the
+    /// Code Assist project, so any other saved model is replaced.
+    fn migrate(&mut self) {
+        for account in self.accounts.iter_mut() {
+            if account.kind == "gemini" {
+                account.model = "gemini-3.1-flash-lite".into();
+                // Tokens issued to the old Gemini CLI client are rejected by
+                // Code Assist. Clear them so the card asks for a fresh
+                // Antigravity login instead of failing silently.
+                if account.api_key.is_empty()
+                    && account.client != "antigravity"
+                    && (!account.access_token.is_empty() || !account.refresh_token.is_empty())
+                {
+                    account.access_token.clear();
+                    account.refresh_token.clear();
+                    account.expires_at = 0;
+                }
+                if account.api_key.is_empty() {
+                    account.client = "antigravity".into();
+                }
+            }
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {

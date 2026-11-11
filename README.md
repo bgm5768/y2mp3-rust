@@ -37,7 +37,7 @@
 ### 🤖 AI 다운로더
 - 키워드 입력 → YouTube 검색 → **AI가 직접 한 곡을 선택** → URL 자동 다운로드
 - 제공자: **Gemini / Codex / Claude**
-- 브라우저 로그인(OAuth 2.0 + PKCE) 방식이라 API Key 복붙이 필요 없습니다
+- Codex·Claude·Gemini 모두 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. Gemini는 API 키 없이 동작합니다.
 - 계정별 **사용량 조회**, **모델 선택**, **기본 계정 지정**, **로그아웃**
 
 ### ⚙️ 설정
@@ -76,36 +76,52 @@ cargo run --release
 
 둘 다 `PATH` 에 있거나 `resources/bin`, `bin` 폴더에 두면 자동으로 찾습니다.
 
-## AI 로그인 방법
+## AI 연결 방법
 
 1. 설정 탭 → `Gemini 로그인` / `Codex 로그인` / `Claude 로그인`
 2. 브라우저가 자동으로 열립니다. 평소 쓰는 계정으로 로그인
 3. 완료되면 표에 `로그인됨` 으로 표시되고 사용량·모델 선택이 활성화됩니다
 4. 토큰은 `%APPDATA%\y2mp3-rust\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다
 
-### Gemini 로그인 참고
+### Gemini 연결 (브라우저 로그인, API 키 불필요)
 
-- Google OAuth은 **confidential client** 라서 토큰 교환 시 `client_secret` 이 필요합니다.
-  공식 Gemini CLI가 사용하는 OAuth client(client id + secret)를 그대로 사용합니다.
+Gemini는 **Google 계정 브라우저 로그인만으로** 연결됩니다. API 키를 발급받을 필요가 없습니다.
+
+1. 설정 탭 → `Gemini 로그인`
+2. 브라우저에서 평소 쓰는 Google 계정으로 로그인
+3. 완료되면 표에 `로그인됨` 으로 표시됩니다
+4. 모델은 **`gemini-3.1-flash-lite`** 로 고정됩니다 (2026-05 GA, 저지연·저비용)
+
+동작 방식:
+
+- OAuth 2.0 + PKCE (Antigravity 공개 Desktop 클라이언트, loopback 콜백)
+  - `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 로 직접 만든 Desktop 클라이언트를 사용할 수 있습니다
+- 토큰은 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` 의
+  `v1internal:generateContent` 로 전송됩니다
+- 요청에 Code Assist 공유 프로젝트 `rising-fact-p41fc` 를 포함해
+  `SUBSCRIPTION_REQUIRED` (#3501) 를 피합니다
+- API 키는 **고급 설정의 선택 사항**으로만 남아 있습니다
+
+`gemini-2.0-flash` 는 2026년 6월 서비스 종료되었습니다. Gemini 계정의 모델은
+설정을 불러올 때 항상 `gemini-3.1-flash-lite` 로 맞춰집니다.
+
+### Codex / Claude 로그인 참고
+
 - 리다이렉트는 `http://127.0.0.1:<random>/oauth2callback` (loopback) 를 사용합니다.
-- 기본적으로는 Generative Language API(`generativelanguage.googleapis.com`)로 호출하고,
-  토큰이 거부되면 **Code Assist API**(`cloudcode-pa.googleapis.com`, Gemini CLI와 동일 경로)로
-  자동으로 폴백합니다.
-- 자체 OAuth client를 쓰려면 환경변수로 덮어쓸 수 있습니다:
-  ```bash
-  set GEMINI_OAUTH_CLIENT_ID=xxxx.apps.googleusercontent.com
-  set GEMINI_OAUTH_CLIENT_SECRET=REMOVED_CLIENT_SECRET
-  ```
+- 토큰 교환·갱신은 백그라운드 스레드에서 처리되고, 만료 2분 전에 자동 갱신됩니다.
 
 ### 모델 목록 (하드코딩 아님)
 
-모델 목록은 **항상 제공자 API에서 직접 조회**합니다.
+모델 목록은 **가능한 경우 제공자 API에서 직접 조회**합니다.
 
 | 제공자 | 모델 목록 API |
 | --- | --- |
 | Codex | `GET https://chatgpt.com/backend-api/models` |
-| Gemini | `GET https://generativelanguage.googleapis.com/v1beta/models` |
+| Gemini | 고정 모델 `gemini-3.1-flash-lite` (Code Assist 프로젝트) |
 | Claude | `GET https://api.anthropic.com/v1/models` |
+
+Gemini OAuth 토큰은 모델 목록 API 대신 Code Assist의 고정 모델
+(`gemini-3.1-flash-lite`)을 사용합니다.
 
 설정 탭의 계정 행에서:
 
@@ -122,7 +138,7 @@ API 목록 순서대로 자동 폴백합니다.
 | --- | --- |
 | Codex (ChatGPT) | 구독 **사용률 %** (5시간 창 / 주간 창) · 초기화까지 남은 시간 · 요청당 토큰 |
 | Claude | 분당 토큰/요청 한도 **사용률 %** (1분마다 초기화) · 요청당 토큰 |
-| Gemini | 요청당 입력·출력 토큰 (Google AI Studio 는 구독 사용률 API 미제공) |
+| Gemini | 요청당 입력·출력 토큰 (Code Assist 프로젝트) |
 
 Codex 는 플랜에 따라 `gpt-5-codex` 를 쓸 수 없는 경우가 있어서, 요청이 거부되면
 `gpt-5` → `gpt-5-mini` → `codex-mini-latest` 순으로 자동 폴백하고,
@@ -169,7 +185,7 @@ y2mp3-rust/
     ├── providers/
     │   ├── mod.rs           # 제공자 공통 타입 (chat / pick_song / usage)
     │   ├── oauth.rs         # OAuth 2.0 + PKCE, loopback 콜백 서버
-    │   ├── gemini.rs        # Google OAuth + Generative Language API
+    │   ├── gemini.rs        # Google OAuth + Code Assist (API 키 폴백)
     │   ├── codex.rs         # ChatGPT/Codex OAuth + Responses API
     │   └── claude.rs        # Anthropic OAuth + Messages API
     └── ui/

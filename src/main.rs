@@ -47,6 +47,7 @@ enum WorkerMessage {
     Queue(QueueEvent),
     Usage(String, String),
     ProbedModels(String, Vec<providers::ModelInfo>),
+    GeminiKey(Result<crate::settings::ProviderAccount, String>),
     AiPicked(String, Result<(String, providers::UsageInfo, String), String>),
 }
 
@@ -241,6 +242,38 @@ impl YtMp3App {
                         usable > 0,
                     );
                 }
+                WorkerMessage::GeminiKey(result) => match result {
+                    Ok(account) => {
+                        // Replace only a previous API-key Gemini account;
+                        // OAuth accounts are kept alongside it.
+                        let previous_was_default = self
+                            .settings
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == self.settings.default_account_id)
+                            .map(|a| a.kind == "gemini" && !a.api_key.is_empty())
+                            .unwrap_or(true);
+                        self.settings
+                            .accounts
+                            .retain(|a| !(a.kind == "gemini" && !a.api_key.is_empty()));
+                        self.settings.accounts.push(account.clone());
+                        if previous_was_default {
+                            self.settings.default_account_id = account.id.clone();
+                        }
+                        self.models_by_account
+                            .retain(|(id, _)| id != &account.id);
+                        let _ = self.settings.save();
+                        self.settings_tab.gemini_key_input.clear();
+                        self.settings_tab.login_message =
+                            "Gemini API 키 연결 완료".into();
+                        self.refresh_models();
+                        self.show_toast("Gemini API 키로 연결했습니다.", false);
+                    }
+                    Err(e) => {
+                        self.settings_tab.login_message = e.clone();
+                        self.show_toast(&e, true);
+                    }
+                },
                 WorkerMessage::AiPicked(keyword, result) => {
                     self.ai_tab.busy = false;
                     match result {
@@ -442,6 +475,10 @@ impl YtMp3App {
             if !account.is_logged_in() {
                 continue;
             }
+            // API keys never expire.
+            if !account.api_key.is_empty() {
+                continue;
+            }
             if account.expires_at > now + 120 {
                 continue;
             }
@@ -478,7 +515,10 @@ impl YtMp3App {
         let keyword = keyword.to_string();
         let limit = limit as usize;
         let tx = self.worker_tx.clone();
-        let account_model = if !self.ai_tab.selected_model.is_empty() {
+        let account_model = if account.kind == "gemini" {
+            // Gemini is pinned to the model verified against Code Assist.
+            providers::gemini::DEFAULT_MODEL.to_string()
+        } else if !self.ai_tab.selected_model.is_empty() {
             self.ai_tab.selected_model.clone()
         } else if !account.model.is_empty() {
             account.model.clone()
@@ -705,12 +745,43 @@ impl eframe::App for YtMp3App {
                     .iter()
                     .map(|a| (a.id.clone(), a.name.clone(), a.is_logged_in()))
                     .collect::<Vec<_>>();
+                // Auto-select the default account (or the first signed-in one)
+                // so the account/model combos are never empty on start-up.
+                let selected_missing = self.ai_tab.selected_account.is_empty()
+                    || !accounts
+                        .iter()
+                        .any(|(id, _, _)| id == &self.ai_tab.selected_account);
+                if selected_missing {
+                    let default_id = self.settings.default_account_id.clone();
+                    let fallback = if accounts.iter().any(|(id, _, _)| id == &default_id) {
+                        default_id
+                    } else {
+                        accounts
+                            .iter()
+                            .find(|(_, _, logged)| *logged)
+                            .map(|(id, _, _)| id.clone())
+                            .or_else(|| accounts.first().map(|(id, _, _)| id.clone()))
+                            .unwrap_or_default()
+                    };
+                    self.ai_tab.selected_account = fallback;
+                    self.ai_tab.selected_model.clear();
+                }
                 let models = self
                     .models_by_account
                     .iter()
                     .find(|(id, _)| *id == self.ai_tab.selected_account)
                     .map(|(_, list)| list.clone())
                     .unwrap_or_default();
+                // Keep the combo on a model that actually exists for this
+                // account (e.g. after switching from Gemini to Codex).
+                if self.ai_tab.selected_model.is_empty()
+                    || !models
+                        .iter()
+                        .any(|m| m.id == self.ai_tab.selected_model)
+                {
+                    self.ai_tab.selected_model =
+                        models.first().map(|m| m.id.clone()).unwrap_or_default();
+                }
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
@@ -721,7 +792,14 @@ impl eframe::App for YtMp3App {
                     match action {
                         AiAction::Search(keyword, limit) => self.start_ai_search(&keyword, limit),
                         AiAction::RefreshUsage => {
-                            let id = self.settings.default_account().map(|a| a.id.clone());
+                            // Refresh the usage of the account that is
+                            // currently selected in the combo.
+                            let selected = self.ai_tab.selected_account.clone();
+                            let id = if self.settings.account(&selected).is_some() {
+                                Some(selected)
+                            } else {
+                                self.settings.default_account().map(|a| a.id.clone())
+                            };
                             if let Some(id) = id {
                                 self.refresh_usage(&id);
                             }
@@ -747,16 +825,30 @@ impl eframe::App for YtMp3App {
                             self.settings_tab.pending_login = Some(kind);
                             self.login_handle = Some(providers::start_login(kind));
                         }
+                        SettingsAction::ConnectGeminiKey(key) => {
+                            self.settings_tab.login_message =
+                                "Gemini API 키를 확인하는 중...".into();
+                            let tx = self.worker_tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(WorkerMessage::GeminiKey(
+                                    providers::gemini::login_with_key(&key),
+                                ));
+                            });
+                        }
                         SettingsAction::Logout(id) => {
                             if let Some(account) = self.settings.account_mut(&id) {
                                 account.access_token.clear();
                                 account.refresh_token.clear();
                                 account.expires_at = 0;
+                                if account.kind == "gemini" {
+                                    providers::gemini::reset_cache();
+                                }
                             }
                             self.save();
                         }
                         SettingsAction::Delete(id) => {
                             self.settings.accounts.retain(|a| a.id != id);
+                            providers::gemini::reset_cache();
                             if self.settings.default_account_id == id {
                                 self.settings.default_account_id = self
                                     .settings

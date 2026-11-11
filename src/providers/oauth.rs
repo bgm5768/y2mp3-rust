@@ -111,10 +111,15 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
 
     std::thread::spawn(move || {
         let _ = listener.set_nonblocking(false);
-        // Only the first request (the OAuth redirect) matters.
-        for stream in listener.incoming().take(1) {
-            let Ok(mut stream) = stream else { continue };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        // Browsers sometimes request /favicon.ico before the OAuth redirect.
+        // Keep listening until a request that actually carries a code/error
+        // arrives instead of consuming the first connection.
+        while std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
 
             let mut buf = [0u8; 8192];
             let n = stream.read(&mut buf).unwrap_or(0);
@@ -127,7 +132,23 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
                 .unwrap_or("/")
                 .to_string();
 
-            let query = target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+            let query = target
+                .split_once('?')
+                .map(|(_, q)| q.to_string())
+                .unwrap_or_default();
+
+            if !query.contains("code=") && !query.contains("error=") {
+                let body = "<!doctype html><meta charset=utf-8><title>Not found</title>Not found";
+                let response = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+
             let mut code = String::new();
             let mut state = String::new();
             let mut error = String::new();
@@ -163,6 +184,7 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
             let _ = stream.flush();
 
             let _ = tx.send(OAuthCallback { code, state, error });
+            break;
         }
     });
 

@@ -1,4 +1,4 @@
-//! Google Gemini (Google OAuth + Generative Language API).
+//! Google Gemini (Google OAuth + Code Assist, API-key fallback).
 
 use std::sync::mpsc::Sender;
 
@@ -10,17 +10,15 @@ use crate::settings::ProviderAccount;
 
 /// OAuth client used for Gemini login.
 ///
-/// This is the same public "installed application" client that the official
-/// Gemini CLI ships with. Google treats it as a confidential client, so the
-/// secret has to be sent during the token exchange.
-///
-/// Reference: https://github.com/google-gemini/gemini-cli
-/// (packages/core/src/code_assist/oauth2.ts)
+/// This is the public "installed application" client that Google Antigravity
+/// ships with. Unlike the Gemini CLI client, its tokens are accepted by the
+/// Code Assist backend with the shared free-tier project, so Gemini works
+/// without an API key or a Google Cloud project.
 ///
 /// You can override them with the `GEMINI_OAUTH_CLIENT_ID` /
 /// `GEMINI_OAUTH_CLIENT_SECRET` environment variables if you prefer to use
 /// your own Desktop app OAuth client.
-const DEFAULT_CLIENT_ID: &str = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+const DEFAULT_CLIENT_ID: &str = "REMOVED_CLIENT_ID";
 const DEFAULT_CLIENT_SECRET: &str = "REMOVED_CLIENT_SECRET";
 
 fn client_id() -> String {
@@ -32,14 +30,10 @@ fn client_secret() -> String {
         .unwrap_or_else(|_| DEFAULT_CLIENT_SECRET.to_string())
 }
 
-/// Scopes to request: the built-in client only allows the restricted set,
-/// a user supplied client may allow the retriever scope as well.
+/// Scopes to request. The Antigravity client and a user-supplied Desktop
+/// client both accept this set.
 fn scopes() -> String {
-    if std::env::var("GEMINI_OAUTH_CLIENT_ID").is_ok() {
-        RETRIEVER_SCOPES.to_string()
-    } else {
-        SCOPES.to_string()
-    }
+    SCOPES.to_string()
 }
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -48,28 +42,44 @@ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const API_BASE_V1: &str = "https://generativelanguage.googleapis.com/v1";
 
-/// Code Assist endpoint — this is what the official Gemini CLI talks to with
-/// the very same OAuth credentials. Used as a fallback when the public
-/// Generative Language API rejects the token.
-const CODE_ASSIST_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+/// Code Assist endpoints — this is what the official Gemini CLI and
+/// Antigravity talk to with the very same OAuth credentials.
+const CODE_ASSIST_ENDPOINTS: [&str; 2] = [
+    "https://daily-cloudcode-pa.googleapis.com/v1internal",
+    "https://cloudcode-pa.googleapis.com/v1internal",
+];
 
-/// Scopes required for Gemini access.
+/// Shared Code Assist project used by the Gemini CLI free tier.
 ///
-/// The Gemini CLI OAuth client only allows these scopes. Asking for
-/// `generative-language.retriever` fails with
-/// `403 restricted_client - Unregistered scope(s)`.
+/// The Antigravity/Code Assist backend rejects requests without a project
+/// (`SUBSCRIPTION_REQUIRED`, #3501). Supplying this project makes the same
+/// OAuth token work without an API key or a Google Cloud project of your own.
+const DEFAULT_PROJECT_ID: &str = "rising-fact-p41fc";
+
+/// Scopes requested for Gemini access. These are the Antigravity scopes;
+/// `cloud-platform` is required by the Code Assist backend and `aicode`
+/// identifies the Antigravity client.
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
+https://www.googleapis.com/auth/aicode \
+https://www.googleapis.com/auth/cclog \
+https://www.googleapis.com/auth/experimentsandconfigs \
 https://www.googleapis.com/auth/userinfo.email \
 https://www.googleapis.com/auth/userinfo.profile";
 
-/// Fallback scopes that the "Google AI Studio" OAuth client allows.
-/// They are only used when the user configures their own client id.
-const RETRIEVER_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
-https://www.googleapis.com/auth/generative-language.retriever \
-https://www.googleapis.com/auth/userinfo.email \
-https://www.googleapis.com/auth/userinfo.profile";
+pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
 
-pub const DEFAULT_MODEL: &str = "gemini-2.0-flash";
+/// Attach credentials to a request: API key when the account uses one,
+/// OAuth bearer token otherwise.
+fn apply_auth(
+    request: reqwest::blocking::RequestBuilder,
+    account: &ProviderAccount,
+) -> reqwest::blocking::RequestBuilder {
+    if account.api_key.is_empty() {
+        request.bearer_auth(&account.access_token)
+    } else {
+        request.header("x-goog-api-key", &account.api_key)
+    }
+}
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -129,6 +139,10 @@ struct Content {
 struct Part {
     #[serde(default)]
     text: String,
+    /// Gemini 3 models may emit internal reasoning as separate parts. Those
+    /// must never be shown to the user or fed back into JSON parsing.
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Deserialize)]
@@ -155,8 +169,7 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     let pkce = Pkce::new();
     let state = oauth::base64_url_encode(&rand::random::<[u8; 16]>());
     let (port, rx) = oauth::start_loopback_server().map_err(|e| e.to_string())?;
-    // Use the exact same callback path as the official Gemini CLI so that the
-    // loopback redirect is accepted by the OAuth client.
+    // Use the loopback path accepted by the Antigravity desktop client.
     let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
 
     let query = oauth::build_query(&[
@@ -219,6 +232,7 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         }
     }
 
+    reset_cache();
     Ok(ProviderAccount {
         id: format!("gemini:{}", short_id(&account)),
         kind: "gemini".into(),
@@ -228,11 +242,17 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         refresh_token: token.refresh_token,
         expires_at: now_secs() + token.expires_in.max(0) as u64,
         model: DEFAULT_MODEL.into(),
+        api_key: String::new(),
+        client: "antigravity".into(),
         usage: Default::default(),
     })
 }
 
 pub fn refresh(account: &mut ProviderAccount) -> bool {
+    // API keys do not expire.
+    if !account.api_key.is_empty() {
+        return false;
+    }
     if account.refresh_token.is_empty() {
         return false;
     }
@@ -266,17 +286,22 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
 }
 
 pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
+    // OAuth tokens issued to the Antigravity client cannot enumerate the
+    // Generative Language catalogue. The Code Assist project pins the model,
+    // so return the known-good model without a failing round-trip.
+    if account.api_key.is_empty() {
+        return fallback_models();
+    }
+
     let Ok(http) = client() else {
-        return Vec::new();
+        return fallback_models();
     };
 
     // The Generative Language API exposes the catalogue under two versions.
     // Depending on the OAuth scopes the token carries, one of them answers and
     // the other one reports "insufficient authentication scopes".
     for base in [API_BASE, API_BASE_V1] {
-        let Ok(response) = http
-            .get(format!("{base}/models"))
-            .bearer_auth(&account.access_token)
+        let Ok(response) = apply_auth(http.get(format!("{base}/models")), account)
             .send()
         else {
             continue;
@@ -314,71 +339,193 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
         }
     }
 
-    Vec::new()
+    // The key could not list the catalogue. Keep the pinned model selectable
+    // so the AI downloader still has a target.
+    fallback_models()
 }
 
-/// Cached Code Assist project id (resolved once per session).
-static PROJECT_CACHE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Minimal list used when the provider refuses to enumerate models.
+fn fallback_models() -> Vec<ModelInfo> {
+    vec![ModelInfo::new(
+        DEFAULT_MODEL,
+        "Gemini 3.1 Flash-Lite (고정)",
+    )]
+}
+
+/// Connect with an AI Studio API key instead of OAuth.
+///
+/// This is an optional fallback. The primary Gemini path is the browser
+/// OAuth login above, which uses the Code Assist project and needs no key.
+pub fn login_with_key(key: &str) -> Result<ProviderAccount, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("API 키를 입력해주세요.".into());
+    }
+
+    let http = client()?;
+    let response = http
+        .get(format!("{API_BASE}/models"))
+        .header("x-goog-api-key", key)
+        .send()
+        .map_err(|e| format!("API 키 확인 실패: {e}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        let hint = match status.as_u16() {
+            400 | 401 | 403 => "API 키가 올바르지 않거나 사용할 수 없습니다. AI Studio에서 새 키를 발급해주세요.",
+            _ => "API 키 확인에 실패했습니다.",
+        };
+        return Err(format!("{hint} ({status}: {body})"));
+    }
+
+    reset_cache();
+    Ok(ProviderAccount {
+        id: "gemini:api-key".into(),
+        kind: "gemini".into(),
+        name: "Gemini (API 키)".into(),
+        account: "api-key".into(),
+        access_token: String::new(),
+        refresh_token: String::new(),
+        expires_at: 0,
+        model: DEFAULT_MODEL.into(),
+        api_key: key.to_string(),
+        client: String::new(),
+        usage: Default::default(),
+    })
+}
+
+/// Cached Code Assist project/tier info (resolved once per session).
+#[derive(Debug, Clone)]
+struct CodeAssistInfo {
+    project: String,
+    tier: String,
+}
+
+static PROJECT_CACHE: std::sync::Mutex<Option<CodeAssistInfo>> = std::sync::Mutex::new(None);
+
+/// Forget the cached project/tier, e.g. after switching accounts.
+pub fn reset_cache() {
+    if let Ok(mut cache) = PROJECT_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+/// Pull the project id out of a `loadCodeAssist` response. The API returns
+/// either a plain string or `{ "id": "..." }` depending on the account.
+fn project_from_value(value: &serde_json::Value) -> Option<String> {
+    for key in ["cloudaicompanionProject", "currentProject"] {
+        let Some(field) = value.get(key) else {
+            continue;
+        };
+        if let Some(project) = field.as_str() {
+            if !project.is_empty() {
+                return Some(project.to_string());
+            }
+        }
+        if let Some(project) = field.get("id").and_then(|v| v.as_str()) {
+            if !project.is_empty() {
+                return Some(project.to_string());
+            }
+        }
+    }
+    None
+}
 
 /// Ask Code Assist which project the signed-in user should use.
-fn load_code_assist_project(
+///
+/// A missing project makes `generateContent` answer `SUBSCRIPTION_REQUIRED`
+/// (#3501). When the account does not expose a project we fall back to the
+/// shared Gemini CLI project, which is what makes no-API-key Gemini work.
+fn load_code_assist_info(
     http: &reqwest::blocking::Client,
     access_token: &str,
-) -> Option<String> {
+) -> Option<CodeAssistInfo> {
     if let Ok(cache) = PROJECT_CACHE.lock() {
-        if let Some(project) = cache.as_ref() {
-            return Some(project.clone());
+        if let Some(info) = cache.as_ref() {
+            return Some(info.clone());
         }
     }
 
+    let metadata = serde_json::json!({
+        "ideType": "IDE_UNSPECIFIED",
+        "platform": "PLATFORM_UNSPECIFIED",
+        "pluginType": "GEMINI",
+        "duetProject": serde_json::Value::Null
+    });
     let body = serde_json::json!({
         "cloudaicompanionProject": serde_json::Value::Null,
-        "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-            "duetProject": serde_json::Value::Null
-        },
-        "mode": "HEALTH_CHECK"
+        "metadata": metadata
+    });
+    let metadata_header = metadata.to_string();
+
+    let mut resolved: Option<CodeAssistInfo> = None;
+    for base in CODE_ASSIST_ENDPOINTS {
+        let response = http
+            .post(format!("{base}:loadCodeAssist"))
+            .bearer_auth(access_token)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "google-cloud-sdk vscode_cloudshelleditor/0.1")
+            .header("X-Goog-Api-Client", "gl-node/22.17.0")
+            .header("Client-Metadata", &metadata_header)
+            .json(&body)
+            .send();
+        let Ok(response) = response else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(value) = response.json::<serde_json::Value>() else {
+            continue;
+        };
+
+        let project = project_from_value(&value).unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string());
+        let tier = value
+            .get("currentTier")
+            .and_then(|tier| tier.get("name"))
+            .and_then(|name| name.as_str())
+            .or_else(|| {
+                value
+                    .get("allowedTiers")
+                    .and_then(|tiers| tiers.as_array())
+                    .and_then(|tiers| tiers.first())
+                    .and_then(|tier| tier.get("name"))
+                    .and_then(|name| name.as_str())
+            })
+            .unwrap_or("Gemini Code Assist")
+            .to_string();
+
+        resolved = Some(CodeAssistInfo { project, tier });
+        break;
+    }
+
+    // The shared project still works when the metadata probe is unavailable.
+    let info = resolved.unwrap_or_else(|| CodeAssistInfo {
+        project: DEFAULT_PROJECT_ID.to_string(),
+        tier: "Gemini Code Assist".to_string(),
     });
 
-    let response = http
-        .post(format!("{CODE_ASSIST_ENDPOINT}:loadCodeAssist"))
-        .bearer_auth(access_token)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .ok()?;
-
-    if !response.status().is_success() {
-        return None;
-    }
-
-    let value: serde_json::Value = response.json().ok()?;
-    let project = value
-        .get("currentProject")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())?;
-
     if let Ok(mut cache) = PROJECT_CACHE.lock() {
-        *cache = Some(project.clone());
+        *cache = Some(info.clone());
     }
-    Some(project)
+    Some(info)
 }
 
-/// Send the request through the Code Assist API (Gemini CLI compatible).
+/// Send the request through the Code Assist API (Gemini CLI / Antigravity
+/// compatible). This is the no-API-key path.
 fn chat_via_code_assist(
     http: &reqwest::blocking::Client,
     account: &ProviderAccount,
     model: &str,
     prompt: &str,
 ) -> Result<ChatResponse, String> {
-    let project = load_code_assist_project(http, &account.access_token)
+    let info = load_code_assist_info(http, &account.access_token)
         .ok_or_else(|| "Code Assist 프로젝트 조회에 실패했습니다.".to_string())?;
 
     let body = serde_json::json!({
         "model": model,
-        "project": project,
+        "project": info.project,
         "request": {
             "contents": [{
                 "role": "user",
@@ -388,99 +535,128 @@ fn chat_via_code_assist(
         }
     });
 
-    let response = http
-        .post(format!("{CODE_ASSIST_ENDPOINT}:generateContent"))
-        .bearer_auth(&account.access_token)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let mut last_error = String::new();
+    for base in CODE_ASSIST_ENDPOINTS {
+        let response = http
+            .post(format!("{base}:generateContent"))
+            .bearer_auth(&account.access_token)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "antigravity/1.104.0 darwin/arm64")
+            .json(&body)
+            .send()
+            .map_err(|e| e.to_string())?;
 
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "요청 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().unwrap_or_default();
+            let hint = if status.as_u16() == 403
+                && (body_text.contains("SUBSCRIPTION_REQUIRED")
+                    || body_text.contains("PERMISSION_DENIED")
+                    || body_text.contains("caller does not have permission"))
+            {
+                "\nGemini Code Assist 권한이 없는 계정입니다. Antigravity에 로그인된 Google 계정으로 다시 시도하거나, 고급 설정에서 API 키로 연결해주세요."
+            } else {
+                ""
+            };
+            last_error = format!("요청 실패 ({}): {}{}", status, body_text, hint);
+            // 403/404/5xx can mean this Code Assist tier is unavailable for
+            // the account; try the next endpoint before giving up.
+            if status.as_u16() == 403 || status.as_u16() == 404 || status.as_u16() >= 500 {
+                continue;
+            }
+            break;
+        }
+
+        let value: serde_json::Value = response.json().map_err(|e| e.to_string())?;
+        let payload = value.get("response").unwrap_or(&value);
+        let text = payload
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .map(|candidates| {
+                candidates
+                    .iter()
+                    .filter_map(|c| c.get("content"))
+                    .filter_map(|c| c.get("parts"))
+                    .filter_map(|p| p.as_array())
+                    .flatten()
+                    .filter(|p| {
+                        !p.get("thought")
+                            .and_then(|t| t.as_bool())
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|p| p.get("text"))
+                    .filter_map(|t| t.as_str())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+
+        let usage = payload.get("usageMetadata");
+        let input_tokens = usage
+            .and_then(|u| u.get("promptTokenCount"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tokens = usage
+            .and_then(|u| u.get("candidatesTokenCount"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        return Ok(ChatResponse {
+            text,
+            usage: UsageInfo {
+                plan: info.tier.clone(),
+                used_percent: None,
+                resets_at: None,
+                detail: format!(
+                    "입력 {} 토큰 · 출력 {} 토큰 · 프로젝트 {}",
+                    input_tokens, output_tokens, info.project
+                ),
+            },
+            input_tokens,
+            output_tokens,
+            model: model.to_string(),
+        });
     }
 
-    let value: serde_json::Value = response.json().map_err(|e| e.to_string())?;
-    let text = value
-        .get("response")
-        .and_then(|r| r.get("candidates"))
-        .and_then(|c| c.as_array())
-        .map(|candidates| {
-            candidates
-                .iter()
-                .filter_map(|c| c.get("content"))
-                .filter_map(|c| c.get("parts"))
-                .filter_map(|p| p.as_array())
-                .flatten()
-                .filter_map(|p| p.get("text"))
-                .filter_map(|t| t.as_str())
-                .collect::<String>()
-        })
-        .unwrap_or_default();
-
-    let usage = value
-        .get("response")
-        .and_then(|r| r.get("usageMetadata"));
-    let input_tokens = usage
-        .and_then(|u| u.get("promptTokenCount"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let output_tokens = usage
-        .and_then(|u| u.get("candidatesTokenCount"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-
-    Ok(ChatResponse {
-        text,
-        usage: UsageInfo {
-            plan: "Google AI Studio".into(),
-            used_percent: None,
-            resets_at: None,
-            detail: format!(
-                "입력 {} 토큰 · 출력 {} 토큰",
-                input_tokens, output_tokens
-            ),
-        },
-        input_tokens,
-        output_tokens,
-        model: model.to_string(),
-    })
+    Err(last_error)
 }
 
 pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
-    let http = client()?;
-    let response = http
-        .get(format!("{API_BASE}/models"))
-        .bearer_auth(&account.access_token)
-        .send()
-        .map_err(|e| e.to_string())?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "사용량 조회 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
+    // API keys have no quota endpoint — token counts are recorded per request
+    // by the AI downloader, so there is nothing to fetch here.
+    if !account.api_key.is_empty() {
+        return Ok(UsageInfo {
+            plan: "Gemini API 키".into(),
+            used_percent: None,
+            resets_at: None,
+            detail: "API 키 모드 · 요청별 토큰만 집계됩니다".into(),
+        });
     }
+
+    let http = client()?;
+    let info = load_code_assist_info(&http, &account.access_token)
+        .ok_or_else(|| "Code Assist 사용량을 조회하지 못했습니다.".to_string())?;
     Ok(UsageInfo {
-        plan: "Google AI Studio".into(),
+        plan: info.tier,
         used_percent: None,
         resets_at: None,
-        detail: format!(
-            "사용 가능 모델 {} 개 · 요청별 토큰만 집계됩니다",
-            list_models(account).len()
-        ),
+        detail: format!("프로젝트 {} · 요청별 토큰만 집계됩니다", info.project),
     })
 }
 
 pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatResponse, String> {
-    let model = if request.model.is_empty() { DEFAULT_MODEL } else { &request.model };
+    let model = if request.model.is_empty() {
+        DEFAULT_MODEL
+    } else {
+        &request.model
+    };
     let http = client()?;
+
+    // OAuth accounts go straight to Code Assist. The public Generative
+    // Language API rejects these tokens with ACCESS_TOKEN_SCOPE_INSUFFICIENT.
+    if account.api_key.is_empty() {
+        return chat_via_code_assist(&http, account, model, &request.prompt);
+    }
+
     let body = serde_json::json!({
         "contents": [{
             "role": "user",
@@ -492,12 +668,13 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
     let mut last_error = String::new();
 
     for base in [API_BASE, API_BASE_V1] {
-        let response = http
-            .post(format!("{base}/models/{model}:generateContent"))
-            .bearer_auth(&account.access_token)
-            .json(&body)
-            .send()
-            .map_err(|e| e.to_string())?;
+        let response = apply_auth(
+            http.post(format!("{base}/models/{model}:generateContent")),
+            account,
+        )
+        .json(&body)
+        .send()
+        .map_err(|e| e.to_string())?;
 
         let status = response.status();
         if !status.is_success() {
@@ -511,7 +688,14 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
             .candidates
             .first()
             .and_then(|c| c.content.as_ref())
-            .map(|content| content.parts.iter().map(|p| p.text.clone()).collect::<String>())
+            .map(|content| {
+                content
+                    .parts
+                    .iter()
+                    .filter(|p| !p.thought)
+                    .map(|p| p.text.clone())
+                    .collect::<String>()
+            })
             .unwrap_or_default();
 
         let usage = parsed.usage_metadata.unwrap_or(UsageMetadata {
@@ -536,15 +720,8 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
         });
     }
 
-    // The public API refused the token. Code Assist (what the Gemini CLI uses)
-    // is the last resort.
-    match chat_via_code_assist(&http, account, model, &request.prompt) {
-        Ok(result) => Ok(result),
-        Err(fallback_error) => Err(format!(
-            "{}\n(Code Assist 폴백도 실패: {})",
-            last_error, fallback_error
-        )),
-    }
+    // Only API keys reach this point.
+    Err(last_error)
 }
 
 pub fn now_secs() -> u64 {

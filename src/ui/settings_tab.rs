@@ -20,6 +20,8 @@ Codex(ChatGPT) 는 구독 사용량을 %로, Gemini/Claude 는 요청별 토큰�
 pub struct SettingsTabState {
     pub pending_login: Option<ProviderKind>,
     pub login_message: String,
+    /// Text currently typed into the Gemini API key field.
+    pub gemini_key_input: String,
 }
 
 impl Default for SettingsTabState {
@@ -27,12 +29,14 @@ impl Default for SettingsTabState {
         Self {
             pending_login: None,
             login_message: String::new(),
+            gemini_key_input: String::new(),
         }
     }
 }
 
 pub enum SettingsAction {
     Login(ProviderKind),
+    ConnectGeminiKey(String),
     Logout(String),
     Delete(String),
     SetDefault(String),
@@ -116,6 +120,44 @@ impl SettingsTabView<'_> {
             }
         });
 
+        // Optional API-key fallback. The primary Gemini path is browser OAuth.
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new("고급: Gemini API 키로 연결")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("API 키 없이 위의 'Gemini 로그인' 버튼으로 연결할 수 있습니다.")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                // Full-width key field on its own row.
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.gemini_key_input)
+                        .password(true)
+                        .hint_text("AIza...")
+                        .desired_width(ui.available_width().max(120.0)),
+                );
+                // Buttons below the field, wrapped so they never leave the window.
+                let mut connect = false;
+                ui.horizontal_wrapped(|ui| {
+                    let ready = !self.state.gemini_key_input.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("API 키로 연결"))
+                        .clicked()
+                    {
+                        connect = true;
+                    }
+                    if ui.button("키 발급").clicked() {
+                        let _ = open::that("https://aistudio.google.com/apikey");
+                    }
+                });
+                if connect {
+                    actions.push(SettingsAction::ConnectGeminiKey(
+                        self.state.gemini_key_input.trim().to_string(),
+                    ));
+                }
+            });
+
         if !self.state.login_message.is_empty() {
             ui.add(egui::Label::new(RichText::new(&self.state.login_message)).wrap());
         }
@@ -169,11 +211,17 @@ impl SettingsTabView<'_> {
                         .unwrap_or_default();
 
                     if models.is_empty() {
-                        ui.label(
-                            RichText::new("불러오기 실패")
-                                .color(crate::ui::common::warn_color()),
-                        )
-                        .on_hover_text("로그아웃 후 다시 로그인해주세요.");
+                        let (text, color) = if logged {
+                            (
+                                "불러오기 실패",
+                                crate::ui::common::warn_color(),
+                            )
+                        } else {
+                            ("-", egui::Color32::GRAY)
+                        };
+                        ui.label(RichText::new(text).color(color)).on_hover_text(
+                            "모델 목록을 가져오지 못했습니다. 로그인 상태를 확인해주세요.",
+                        );
                     } else {
                         let mut selected_model = account.model.clone();
                         egui::ComboBox::from_id_salt(("model", account.id.clone()))
@@ -254,10 +302,9 @@ impl SettingsTabView<'_> {
                             actions.push(SettingsAction::Logout(account.id.clone()));
                         }
                     } else if ui.button("로그인").clicked() {
-                        actions.push(SettingsAction::Login(
-                            ProviderKind::from_slug(&account.kind)
-                                .unwrap_or(ProviderKind::Gemini),
-                        ));
+                        let kind = ProviderKind::from_slug(&account.kind)
+                            .unwrap_or(ProviderKind::Gemini);
+                        actions.push(SettingsAction::Login(kind));
                     }
                     if !is_default && logged && ui.button("기본으로").clicked() {
                         actions.push(SettingsAction::SetDefault(account.id.clone()));
