@@ -124,7 +124,9 @@ impl PlayerTabView<'_> {
                                 .color(text_color(ui));
                             ui.horizontal(|ui| {
                                 ui.add_space(indent);
-                                let response = crate::ui::common::fixed_label(
+                                // Clicking the folder (arrow, name or count)
+                                // opens and closes it.
+                                let response = crate::ui::common::fixed_clickable_label(
                                     ui,
                                     name_width,
                                     20.0,
@@ -134,11 +136,17 @@ impl PlayerTabView<'_> {
                                     to_toggle = Some(path.clone());
                                 }
                                 response.on_hover_text(&path);
-                                ui.label(
-                                    RichText::new(format!("{count}곡"))
-                                        .small()
-                                        .color(egui::Color32::GRAY),
+                                let count_response = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{count}곡"))
+                                            .small()
+                                            .color(egui::Color32::GRAY),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 );
+                                if count_response.clicked() {
+                                    to_toggle = Some(path.clone());
+                                }
                             });
                         }
                         TreeRow::Track { depth, track } => {
@@ -149,11 +157,18 @@ impl PlayerTabView<'_> {
                             } else {
                                 text_color(ui)
                             };
-                            let title = RichText::new(&track.title).color(color);
+                            let title = RichText::new(
+                                if track.title.is_empty() {
+                                    track.file_name.as_str()
+                                } else {
+                                    track.title.as_str()
+                                },
+                            )
+                            .color(color);
 
                             ui.horizontal(|ui| {
                                 ui.add_space(indent);
-                                let response = crate::ui::common::fixed_label(
+                                let response = crate::ui::common::fixed_clickable_label(
                                     ui,
                                     name_width,
                                     20.0,

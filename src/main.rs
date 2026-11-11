@@ -125,6 +125,8 @@ impl YtMp3App {
 
         // Restore the model list for already signed-in accounts.
         app.refresh_models();
+        // The library root starts expanded.
+        app.expand_root();
         // Fetch the quota of the default account in the background so the
         // settings tab shows it right away.
         if let Some(account) = app.settings.default_account().cloned() {
@@ -140,6 +142,18 @@ impl YtMp3App {
     fn reload_library(&mut self) {
         self.tracks = library::scan(&self.settings.audio_root());
         self.tree = library::build_tree(&self.settings.audio_root(), &self.tracks);
+        self.expand_root();
+    }
+
+    /// Make sure the library root is expanded (the user can still collapse it).
+    fn expand_root(&mut self) {
+        let root = self.tree.path.clone();
+        if root.is_empty() {
+            return;
+        }
+        let expanded = &mut self.player_tab.expanded;
+        expanded.retain(|path| path != &root);
+        expanded.insert(0, root);
     }
 
     fn deps_ready(&self) -> bool {

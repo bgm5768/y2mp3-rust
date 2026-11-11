@@ -232,15 +232,25 @@ pub fn open_browser(url: &str) {
 mod tests {
     use super::*;
 
+    /// Hit the loopback server directly (no browser needed).
+    fn hit(port: u16, path: &str) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect failed");
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("write failed");
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+    }
+
     #[test]
     fn loopback_server_captures_code() {
         let (port, rx) = start_loopback_server().unwrap();
 
         // Simulate the browser redirecting back to us.
-        let url = format!("http://127.0.0.1:{port}/oauth2callback?code=the-code&state=the-state");
-        std::thread::spawn(move || {
-            let _ = open::that(url);
-        });
+        hit(port, "/oauth2callback?code=the-code&state=the-state");
 
         let callback = rx
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -252,13 +262,28 @@ mod tests {
     }
 
     #[test]
+    fn loopback_server_ignores_other_requests() {
+        let (port, rx) = start_loopback_server().unwrap();
+
+        // A favicon request must not consume the callback.
+        hit(port, "/favicon.ico");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "the favicon request must be ignored"
+        );
+
+        hit(port, "/oauth2callback?code=the-code&state=the-state");
+        let callback = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("callback not received");
+        assert_eq!(callback.code, "the-code");
+    }
+
+    #[test]
     fn loopback_server_captures_error() {
         let (port, rx) = start_loopback_server().unwrap();
 
-        let url = format!("http://127.0.0.1:{port}/oauth2callback?error=access_denied");
-        std::thread::spawn(move || {
-            let _ = open::that(url);
-        });
+        hit(port, "/oauth2callback?error=access_denied");
 
         let callback = rx
             .recv_timeout(std::time::Duration::from_secs(10))

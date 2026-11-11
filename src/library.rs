@@ -198,13 +198,21 @@ pub fn build_tree(root: &str, tracks: &[Track]) -> FolderNode {
         index: &mut BTreeMap<String, FolderNode>,
         prefix: &str,
     ) {
+        // Direct children of `prefix`: what is left of the key after the
+        // prefix must not contain a separator any more. (The root has an
+        // empty prefix, so its children are the keys without a separator.)
         let keys: Vec<String> = index
             .keys()
-            .filter(|k| {
-                k.starts_with(prefix)
-                    && k.len() > prefix.len()
-                    && k[prefix.len()..].starts_with('\\')
-                    && !k[prefix.len() + 1..].contains('\\')
+            .filter(|key| {
+                let rest = if prefix.is_empty() {
+                    key.as_str()
+                } else if key.starts_with(prefix) {
+                    // The prefix already ends with the path separator.
+                    &key[prefix.len()..]
+                } else {
+                    return false;
+                };
+                !rest.is_empty() && !rest.contains('\\')
             })
             .cloned()
             .collect();
@@ -262,8 +270,7 @@ fn flatten_node(
     query: &str,
     rows: &mut Vec<TreeRow>,
 ) {
-    // The root folder is always expanded (its files are the top level).
-    let expanded = depth == 0 || is_expanded(&node.path);
+    let expanded = is_expanded(&node.path);
 
     let children_match: Vec<bool> = node
         .children
@@ -287,6 +294,15 @@ fn flatten_node(
     }
 
     let child_depth = depth + 1;
+
+    // Folders come first so the directory structure is visible right away.
+    for (child, matched) in node.children.iter().zip(children_match.iter()) {
+        if !query.is_empty() && !*matched {
+            continue;
+        }
+        flatten_node(child, child_depth, is_expanded, query, rows);
+    }
+
     node.tracks
         .iter()
         .filter(|track| query.is_empty() || matches_query(track, node, query))
@@ -296,13 +312,6 @@ fn flatten_node(
                 track: track.clone(),
             });
         });
-
-    for (child, matched) in node.children.iter().zip(children_match.iter()) {
-        if !query.is_empty() && !*matched {
-            continue;
-        }
-        flatten_node(child, child_depth, is_expanded, query, rows);
-    }
 }
 
 /// Does the given track match the search query?
@@ -326,3 +335,81 @@ fn subtree_matches(node: &FolderNode, query: &str) -> bool {
     }
     node.children.iter().any(|child| subtree_matches(child, query))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_track(path: &str) -> Track {
+        let file_name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Track {
+            id: track_id(Path::new(path)),
+            path: path.to_string(),
+            title: Path::new(path)
+                .file_stem()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            file_name,
+            artist: String::new(),
+            album: String::new(),
+            ext: "mp3".into(),
+            size: 1,
+            modified_at: 0,
+        }
+    }
+
+    #[test]
+    fn folders_are_attached_to_the_tree() {
+        let root = "C:\\music";
+        let tracks = vec![
+            fake_track("C:\\music\\root.mp3"),
+            fake_track("C:\\music\\JPOP\\song.mp3"),
+            fake_track("C:\\music\\JPOP\\EDM\\club.mp3"),
+        ];
+        let tree = build_tree(root, &tracks);
+
+        assert_eq!(tree.count(), 3, "every track must be reachable");
+        assert_eq!(tree.children.len(), 1, "the JPOP folder is missing");
+        assert_eq!(tree.children[0].name, "JPOP");
+        assert_eq!(tree.children[0].children.len(), 1);
+        assert_eq!(tree.children[0].children[0].name, "EDM");
+        assert_eq!(tree.children[0].children[0].tracks.len(), 1);
+    }
+
+    #[test]
+    fn folders_come_before_files_and_can_be_collapsed() {
+        let root = "C:\\music";
+        let tracks = vec![
+            fake_track("C:\\music\\root.mp3"),
+            fake_track("C:\\music\\JPOP\\song.mp3"),
+        ];
+        let tree = build_tree(root, &tracks);
+
+        // Expanded: the folder row comes first, then its file.
+        let rows = flatten_tree(
+            &tree,
+            &|path: &str| path.contains("JPOP") || path == root,
+            "",
+        );
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| match row {
+                TreeRow::Folder { name, .. } => format!("[F]{name}"),
+                TreeRow::Track { track, .. } => format!("[T]{}", track.title),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["[F]전체 음악", "[F]JPOP", "[T]song", "[T]root"]
+        );
+
+        // Collapsed: only the folder row is left.
+        let rows = flatten_tree(&tree, &|_| false, "");
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], TreeRow::Folder { name, .. } if name == "전체 음악"));
+    }
+}
+
