@@ -302,6 +302,172 @@ pub fn pick_song(
     Err("모델이 곡을 선택하지 못했습니다.".into())
 }
 
+/// A song the provider wants us to look for.
+#[derive(Debug, Clone, Default)]
+pub struct SongRequest {
+    pub title: String,
+    pub artist: String,
+}
+
+impl SongRequest {
+    /// Search query for YouTube.
+    pub fn query(&self) -> String {
+        let title = self.title.trim();
+        let artist = self.artist.trim();
+        if artist.is_empty() {
+            title.to_string()
+        } else if title.is_empty() {
+            artist.to_string()
+        } else {
+            format!("{artist} {title}")
+        }
+    }
+}
+
+/// Ask the provider to turn a free-form request into a list of songs.
+///
+/// The provider answers with JSON so the app can search YouTube for every
+/// song on its own.
+pub fn plan_songs(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+    limit: usize,
+) -> Result<(Vec<SongRequest>, UsageInfo, String), String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("요청 내용을 입력해주세요.".into());
+    }
+
+    let prompt = format!(
+        "다음은 사용자의 요청입니다.\n\"{request}\"\n\n\
+         이 요청을 YouTube에서 검색할 수 있는 곡 목록으로 바꾸세요.\n\
+         - 요청에 맞는 서로 다른 곡만 고르세요. 같은 곡을 두 번 넣지 마세요.\n\
+         - 플레이리스트나 모음집 제목이 아니라 실제로 존재하는 곡 제목과 가수를 쓰세요.\n\
+         - 최대 {limit}곡.\n\
+         - 반드시 소수점 없이 JSON만 출력하세요:\n\
+         {{\"songs\":[{{\"title\":\"곡 제목\",\"artist\":\"가수\"}}]}}"
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let songs = parse_song_plan(&response.text);
+    if songs.is_empty() {
+        return Err("AI가 곡 목록을 만들지 못했습니다. 요청을 좀 더 자세히 적어주세요.".into());
+    }
+    Ok((songs, response.usage, response.model))
+}
+
+/// Parse the JSON answer of the provider into a song list.
+pub fn parse_song_plan(text: &str) -> Vec<SongRequest> {
+    let cleaned = strip_code_fence(text);
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        if let Some(items) = value.get("songs").and_then(|v| v.as_array()) {
+            let songs: Vec<SongRequest> = items
+                .iter()
+                .filter_map(|item| {
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let artist = item
+                        .get("artist")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if title.is_empty() && artist.is_empty() {
+                        None
+                    } else {
+                        Some(SongRequest { title, artist })
+                    }
+                })
+                .collect();
+            if !songs.is_empty() {
+                return songs;
+            }
+        }
+        // A single song object is accepted as well.
+        if value.get("title").is_some() {
+            let title = value
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let artist = value
+                .get("artist")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !title.is_empty() {
+                return vec![SongRequest { title, artist }];
+            }
+        }
+    }
+
+    // Fallback: pull the "title"/"artist" pairs out of the raw text.
+    parse_song_pairs(&cleaned)
+}
+
+/// Remove a markdown code fence around the answer.
+fn strip_code_fence(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed.to_string();
+    }
+    let without_open = trimmed.trim_start_matches("```");
+    let without_lang = without_open
+        .split_once('\n')
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_open);
+    without_lang
+        .trim()
+        .trim_end_matches("```")
+        .trim()
+        .to_string()
+}
+
+/// Very small scanner for `"title": "...", "artist": "..."` pairs.
+fn parse_song_pairs(text: &str) -> Vec<SongRequest> {
+    fn value_after(text: &str, key: &str) -> Option<String> {
+        let needle = format!("\"{key}\"");
+        let start = text.find(&needle)? + needle.len();
+        let rest = &text[start..];
+        let colon = rest.find(':')? + 1;
+        let rest = &rest[colon..];
+        let quote = rest.find('"')? + 1;
+        let rest = &rest[quote..];
+        let end = rest.find('"')?;
+        Some(rest[..end].trim().to_string())
+    }
+
+    let mut songs = Vec::new();
+    let mut rest = text;
+    while let Some(title) = value_after(rest, "title") {
+        let artist = value_after(rest, "artist").unwrap_or_default();
+        // Continue after the title we just used.
+        let consumed = rest.find("\"title\"").map(|i| i + 6).unwrap_or(rest.len());
+        rest = &rest[consumed.min(rest.len())..];
+        if title.is_empty() {
+            continue;
+        }
+        songs.push(SongRequest { title, artist });
+    }
+    songs
+}
+
 fn extract_index(text: &str) -> Option<usize> {
     let cleaned = text.replace('{', " {").replace('}', " } ");
     for token in cleaned.split_whitespace() {
@@ -316,6 +482,38 @@ fn extract_index(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_song_plan() {
+        let answer = r#"{"songs":[{"title":"밤편지","artist":"아이유"},{"title":"Love wins all","artist":"아이유"}]}"#;
+        let songs = parse_song_plan(answer);
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].title, "밤편지");
+        assert_eq!(songs[0].artist, "아이유");
+        assert_eq!(songs[0].query(), "아이유 밤편지");
+    }
+
+    #[test]
+    fn parses_a_song_plan_in_a_code_fence() {
+        let answer = "```json\n{\"songs\":[{\"title\":\"밤편지\",\"artist\":\"아이유\"}]}\n```";
+        let songs = parse_song_plan(answer);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "밤편지");
+    }
+
+    #[test]
+    fn parses_a_song_plan_without_valid_json() {
+        let answer = "songs: {\"title\": \"밤편지\", \"artist\": \"아이유\"}";
+        let songs = parse_song_plan(answer);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "밤편지");
+        assert_eq!(songs[0].artist, "아이유");
+    }
 }
 
 fn extract_url(text: &str) -> Option<String> {

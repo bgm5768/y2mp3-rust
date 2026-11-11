@@ -75,6 +75,24 @@ pub struct QueueEvent {
     pub file_path: String,
 }
 
+/// Windows flag that starts a child process without a console window.
+///
+/// yt-dlp and ffmpeg are console programs; without this flag every download
+/// flashes a black CMD window on top of the app.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A command that never opens a console window.
+fn hidden_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Locate yt-dlp / ffmpeg binaries.
 ///
 /// The app's own `bin` folder wins over `PATH`, so a bundled (up-to-date)
@@ -150,7 +168,7 @@ pub fn analyze_input(text: &str) -> (Vec<String>, Vec<String>, usize) {
 
 /// Search YouTube using yt-dlp and return `(title, url)` pairs.
 pub fn search_youtube(ytdlp: &Path, query: &str, limit: usize) -> Vec<(String, String)> {
-    let output = Command::new(ytdlp)
+    let output = hidden_command(ytdlp)
         .args([
             &format!("ytsearch{limit}:{query}"),
             "--dump-json",
@@ -378,7 +396,7 @@ fn run_ytdlp(
     cancel: &Arc<Mutex<bool>>,
     id: usize,
 ) -> Result<(), DownloadFailure> {
-    let child = Command::new(ytdlp)
+    let child = hidden_command(ytdlp)
         .args(args)
         // Ask yt-dlp for UTF-8 so Korean titles survive the pipe.
         .env("PYTHONIOENCODING", "utf-8")

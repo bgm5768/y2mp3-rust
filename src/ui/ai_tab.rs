@@ -1,35 +1,76 @@
-//! AI downloader tab: keyword -> provider picks a song -> auto download.
+//! AI downloader tab: a small chat that turns a request into downloads.
+//!
+//! The user writes what they want in plain Korean ("J-POP 노래중 스파이에어 은혼
+//! 노래 중복안되게 받아줘"), the provider turns it into a list of songs and the
+//! app searches YouTube for every one of them.
 
 use egui::RichText;
 
-use crate::providers::ProviderKind;
+/// Who wrote a chat message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+/// One line of the conversation.
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+}
+
+impl ChatMessage {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            text: text.into(),
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            text: text.into(),
+        }
+    }
+}
 
 pub struct AiTabState {
-    pub keyword: String,
+    /// The request the user is typing.
+    pub prompt_input: String,
+    /// Maximum number of songs to fetch.
     pub limit: u32,
     pub selected_account: String,
     pub selected_model: String,
     pub status: String,
     pub busy: bool,
     pub last_picked: String,
+    /// The conversation with the assistant.
+    pub messages: Vec<ChatMessage>,
+    /// Skip songs that are already in the music folder.
+    pub skip_duplicates: bool,
 }
 
 impl Default for AiTabState {
     fn default() -> Self {
         Self {
-            keyword: String::new(),
+            prompt_input: String::new(),
             limit: 5,
             selected_account: String::new(),
             selected_model: String::new(),
-            status: "Gemini 이 직접 노래를 선택하고 URL을 알려주면 자동으로 다운로드합니다.".into(),
+            status: "무엇을 찾아볼까요? 원하는 곡을 문장으로 적어주세요.".into(),
             busy: false,
             last_picked: String::new(),
+            messages: Vec::new(),
+            skip_duplicates: true,
         }
     }
 }
 
 pub enum AiAction {
-    Search(String, u32),
+    /// The user sent a request.
+    Send(String),
     RefreshUsage,
 }
 
@@ -42,6 +83,13 @@ pub struct AiTabView<'a> {
     pub active_provider: String,
 }
 
+/// Example requests shown when the conversation is still empty.
+const EXAMPLES: [&str; 3] = [
+    "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.",
+    "아이유 밤편지 비슷한 느낌의 감성곡 5곡",
+    "2020년 이후 밤길 드라이브에 어울리는 K-POP 곡",
+];
+
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
         let mut actions = Vec::new();
@@ -50,7 +98,7 @@ impl AiTabView<'_> {
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "키워드를 입력하면 AI(Gemini / Codex / Claude)가 직접 노래를 골라 URL을 알려주고, 자동으로 다운로드합니다.",
+                    "원하는 곡을 문장으로 적으면 AI가 곡을 찾고, 중복 없이 자동으로 받아옵니다.",
                 )
                 .color(egui::Color32::GRAY),
             )
@@ -58,43 +106,105 @@ impl AiTabView<'_> {
         );
         ui.separator();
 
-        // Keyword row: the button comes first so it is never pushed out.
-        ui.horizontal(|ui| {
-            let has_account = !self.accounts.is_empty();
-            let enabled = has_account && !self.state.busy && !self.state.keyword.trim().is_empty();
-            let label = if self.state.busy {
-                "AI 검색 중..."
-            } else if !has_account {
-                "먼저 로그인해주세요"
-            } else {
-                "AI가 찾아서 자동 다운로드"
-            };
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                actions.push(AiAction::Search(
-                    self.state.keyword.trim().to_string(),
-                    self.state.limit,
-                ));
-            }
+        // Conversation.
+        egui::ScrollArea::vertical()
+            .id_salt("ai-chat")
+            .auto_shrink([false, false])
+            .max_height(150.0)
+            .show(ui, |ui| {
+                if self.state.messages.is_empty() {
+                    ui.label(
+                        RichText::new("예시 요청")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    for example in EXAMPLES {
+                        let response = ui.add(
+                            egui::Label::new(RichText::new(format!("· {example}")).small())
+                                .wrap(),
+                        );
+                        if response.clicked() {
+                            self.state.prompt_input = example.to_string();
+                        }
+                        response.on_hover_text("클릭하면 입력창에 복사됩니다");
+                    }
+                } else {
+                    for message in self.state.messages.clone() {
+                        match message.role {
+                            ChatRole::User => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("▶ {}", message.text)).strong(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ChatRole::Assistant => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("AI · {}", message.text))
+                                            .color(egui::Color32::GRAY),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+            });
 
-            ui.label("키워드");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.state.keyword)
-                    .hint_text("아이유 밤편지, NewJeans, Oasis 곡")
-                    .desired_width((ui.available_width() * 0.4).clamp(140.0, 420.0)),
-            );
-            ui.label("개수");
+        // Input.
+        ui.add_space(4.0);
+        let mut send = false;
+        let input = egui::TextEdit::multiline(&mut self.state.prompt_input)
+            .hint_text(
+                "예) J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.\nCtrl+Enter 로 전송",
+            )
+            .desired_rows(2)
+            .desired_width(ui.available_width());
+        let output = input.show(ui);
+        // Ctrl+Enter sends the request.
+        if output.response.ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
+            send = true;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.state.busy {
+                "작업 중..."
+            } else {
+                "보내기"
+            };
+            if ui
+                .add_enabled(
+                    !self.state.busy && !self.state.prompt_input.trim().is_empty(),
+                    egui::Button::new(label),
+                )
+                .clicked()
+            {
+                send = true;
+            }
+            ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
             ui.add_sized(
-                [120.0, 20.0],
+                [140.0, 18.0],
                 egui::Slider::new(&mut self.state.limit, 1..=20).text("곡"),
             );
         });
 
-        // Account + model row.
+        if send {
+            let prompt = self.state.prompt_input.trim().to_string();
+            if !prompt.is_empty() {
+                self.state.prompt_input.clear();
+                actions.push(AiAction::Send(prompt));
+            }
+        }
+
+        // Account + model.
         if !self.accounts.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("계정");
                 egui::ComboBox::from_id_salt("ai-account")
-                    .width(230.0)
+                    .width(200.0)
                     .selected_text(
                         self.accounts
                             .iter()
@@ -115,7 +225,7 @@ impl AiTabView<'_> {
 
                 ui.label("모델");
                 egui::ComboBox::from_id_salt("ai-model")
-                    .width(230.0)
+                    .width(200.0)
                     .selected_text(
                         self.models
                             .iter()
@@ -163,7 +273,7 @@ impl AiTabView<'_> {
         }
 
         if !self.state.last_picked.is_empty() {
-            ui.label("선택된 URL:");
+            ui.label("최근 선택:");
             let url_w = ui.available_width();
             crate::ui::common::fixed_label(
                 ui,
@@ -173,46 +283,6 @@ impl AiTabView<'_> {
                     .monospace()
                     .color(egui::Color32::LIGHT_BLUE),
             );
-        }
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label(RichText::new("연결된 AI 계정").strong());
-        if self.accounts.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("설정 탭에서 Gemini / Codex / Claude 로그인을 진행해주세요.")
-                        .color(egui::Color32::GRAY),
-                )
-                .wrap(),
-            );
-        } else {
-            egui::ScrollArea::vertical()
-                .id_salt("ai-accounts")
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("ai-accounts-grid")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.heading("이름");
-                            ui.heading("종류");
-                            ui.heading("상태");
-                            ui.end_row();
-
-                            for (_, name, logged) in &self.accounts {
-                                crate::ui::common::fixed_label(ui, 220.0, 18.0, RichText::new(name));
-                                ui.label(
-                                    ProviderKind::all()
-                                        .iter()
-                                        .find(|k| name.starts_with(k.label()))
-                                        .map(|k| k.label())
-                                        .unwrap_or("AI"),
-                                );
-                                ui.label(if *logged { "로그인됨" } else { "로그인 필요" });
-                                ui.end_row();
-                            }
-                        });
-                });
         }
 
         actions

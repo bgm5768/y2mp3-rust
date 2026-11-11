@@ -29,7 +29,7 @@ use providers::{LoginEvent, ProviderKind};
 use settings::Settings;
 use updater::UpdateState;
 
-use ui::ai_tab::{AiAction, AiTabState, AiTabView};
+use ui::ai_tab::{AiAction, AiTabState, AiTabView, ChatMessage};
 use ui::common;
 use ui::convert_tab::{ConvertAction, ConvertTabState, ConvertTabView};
 use ui::player_tab::{PlayerTabState, PlayerTabView};
@@ -49,9 +49,61 @@ enum WorkerMessage {
     Usage(String, String),
     ProbedModels(String, Vec<providers::ModelInfo>),
     GeminiKey(Result<crate::settings::ProviderAccount, String>),
-    AiPicked(String, Result<(String, providers::UsageInfo, String), String>),
+    /// Progress note of the AI chat.
+    AiChatNote(String),
+    /// The chat finished: the songs to download (or an error).
+    AiChatDone(Result<(Vec<PlannedSong>, providers::UsageInfo, String), String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
+}
+
+/// A song the assistant found on YouTube.
+#[derive(Debug, Clone)]
+struct PlannedSong {
+    title: String,
+    url: String,
+    /// `Some(reason)` when the song was skipped (duplicate, not found, ...).
+    skipped: Option<String>,
+}
+
+/// Normalize a title so "IU - 밤편지" and "iu 밤편지" compare equal.
+fn normalize_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// The YouTube video id of a watch URL.
+fn video_id(url: &str) -> String {
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(value) = pair.strip_prefix("v=") {
+                return value.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Pick the search result that matches the wanted song best.
+fn pick_best_match(candidates: &[(String, String)], wanted: &str) -> Option<(String, String)> {
+    let wanted = normalize_title(wanted);
+    let mut fallback = None;
+    for (title, url) in candidates {
+        if fallback.is_none() {
+            fallback = Some((title.clone(), url.clone()));
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        let normalized = normalize_title(title);
+        if normalized.contains(&wanted) || wanted.contains(&normalized) {
+            return Some((title.clone(), url.clone()));
+        }
+    }
+    fallback
 }
 
 struct YtMp3App {
@@ -352,12 +404,13 @@ impl YtMp3App {
                         }
                     }
                 }
-                WorkerMessage::AiPicked(keyword, result) => {
+                WorkerMessage::AiChatNote(note) => {
+                    self.ai_tab.status = note;
+                }
+                WorkerMessage::AiChatDone(result) => {
                     self.ai_tab.busy = false;
                     match result {
-                        Ok((url, usage, model)) => {
-                            self.ai_tab.last_picked = url.clone();
-                            self.ai_tab.status = format!("{} 곡 선택 완료 · 다운로드 시작", keyword);
+                        Ok((planned, usage, model)) => {
                             self.apply_usage_info(&usage);
                             // Remember the model that actually worked.
                             if !model.is_empty() {
@@ -369,11 +422,38 @@ impl YtMp3App {
                                     }
                                 }
                             }
-                            self.start_jobs(&[url], JobMode::Audio);
+
+                            let mut lines: Vec<String> = Vec::new();
+                            let mut urls: Vec<String> = Vec::new();
+                            for song in planned {
+                                match song.skipped {
+                                    Some(reason) => {
+                                        lines.push(format!("· {} — {}", song.title, reason));
+                                    }
+                                    None => {
+                                        lines.push(format!("· {} — 다운로드 시작", song.title));
+                                        urls.push(song.url);
+                                    }
+                                }
+                            }
+
+                            if urls.is_empty() {
+                                lines.push("새로 받을 곡이 없습니다.".into());
+                                self.ai_tab.status = "새로 받을 곡이 없습니다.".into();
+                            } else {
+                                self.ai_tab.status =
+                                    format!("{}곡을 다운로드합니다.", urls.len());
+                            }
+                            self.ai_tab.messages.push(ChatMessage::assistant(lines.join("\n")));
+                            self.ai_tab.last_picked = urls.first().cloned().unwrap_or_default();
+                            if !urls.is_empty() {
+                                self.start_jobs(&urls, JobMode::Audio);
+                            }
                         }
                         Err(e) => {
-                            let message = format!("AI 검색 실패: {e}");
+                            let message = format!("요청을 처리하지 못했습니다: {e}");
                             self.ai_tab.status = message.clone();
+                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
                             self.show_toast(&message, true);
                         }
                     }
@@ -579,7 +659,11 @@ impl YtMp3App {
         }
     }
 
-    fn start_ai_search(&mut self, keyword: &str, limit: u32) {
+    /// Turn a free-form request into a list of songs and download them.
+    fn start_ai_chat(&mut self, prompt: &str) {
+        if self.ai_tab.busy {
+            return;
+        }
         // Use whatever provider is signed in (default account first).
         let Some(account) = self.active_ai_account() else {
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
@@ -589,17 +673,24 @@ impl YtMp3App {
             self.show_toast("지원하지 않는 계정입니다.", true);
             return;
         };
-        let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
-            self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
-            return;
+
+        self.ai_tab.messages.push(ChatMessage::user(prompt));
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "AI가 곡 목록을 만드는 중...".into();
+
+        let limit = self.ai_tab.limit as usize;
+        let skip_duplicates = self.ai_tab.skip_duplicates;
+        // Titles that are already in the music folder.
+        let existing: Vec<String> = if skip_duplicates {
+            self.tracks
+                .iter()
+                .map(|track| normalize_title(&track.title))
+                .collect()
+        } else {
+            Vec::new()
         };
 
-        self.ai_tab.busy = true;
-        self.ai_tab.status = "YouTube 검색 중...".into();
-
-        let keyword = keyword.to_string();
-        let limit = limit as usize;
-        let tx = self.worker_tx.clone();
+        let mut account = account;
         let account_model = if account.kind == "gemini" {
             // Gemini is pinned to the model verified against Code Assist.
             providers::gemini::DEFAULT_MODEL.to_string()
@@ -611,28 +702,96 @@ impl YtMp3App {
             // Fall back to the first model the provider reports for this account.
             self.models_by_account
                 .iter()
-                .find(|(id, _)| *id == account.id)
+                .find(|(id, _)| id == &account.id)
                 .and_then(|(_, list)| list.first())
                 .map(|m| m.id.clone())
                 .unwrap_or_default()
         };
+        if !account_model.is_empty() {
+            account.model = account_model;
+        }
 
+        let prompt = prompt.to_string();
+        let tx = self.worker_tx.clone();
         std::thread::spawn(move || {
-            let candidates = converter::search_youtube(&ytdlp, &keyword, limit);
-            if candidates.is_empty() {
-                let _ = tx.send(WorkerMessage::AiPicked(
-                    keyword,
-                    Err("검색 결과가 없습니다.".into()),
-                ));
+            let _ = tx.send(WorkerMessage::AiChatNote(
+                "AI가 어떤 곡을 찾아야 할지 정리하는 중...".into(),
+            ));
+
+            let (songs, usage, model) = match providers::plan_songs(kind, &account, &prompt, limit) {
+                Ok(result) => result,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::AiChatDone(Err(e)));
+                    return;
+                }
+            };
+
+            let _ = tx.send(WorkerMessage::AiChatNote(format!(
+                "{}곡을 찾았습니다. YouTube에서 곡을 찾는 중...",
+                songs.len()
+            )));
+
+            let Some(ytdlp) = converter::ytdlp_path("") else {
+                let _ = tx.send(WorkerMessage::AiChatDone(Err(
+                    "yt-dlp 를 찾을 수 없습니다. 변환 탭에서 설치해주세요.".into(),
+                )));
                 return;
+            };
+
+            let mut planned: Vec<PlannedSong> = Vec::new();
+            let mut seen_ids: Vec<String> = Vec::new();
+            let mut seen_titles: Vec<String> = Vec::new();
+
+            for song in songs.iter().take(limit) {
+                let candidates = converter::search_youtube(&ytdlp, &song.query(), 3);
+                let Some((title, url)) = pick_best_match(&candidates, &song.title) else {
+                    planned.push(PlannedSong {
+                        title: song.title.clone(),
+                        url: String::new(),
+                        skipped: Some("YouTube에서 찾지 못했습니다.".into()),
+                    });
+                    continue;
+                };
+
+                let id = video_id(&url);
+                if !id.is_empty() && seen_ids.contains(&id) {
+                    planned.push(PlannedSong {
+                        title,
+                        url,
+                        skipped: Some("같은 영상 중복이라 건너뜁니다.".into()),
+                    });
+                    continue;
+                }
+                seen_ids.push(id);
+
+                let normalized = normalize_title(&title);
+                if seen_titles.contains(&normalized) {
+                    planned.push(PlannedSong {
+                        title,
+                        url,
+                        skipped: Some("같은 곡 중복이라 건너뜁니다.".into()),
+                    });
+                    continue;
+                }
+                seen_titles.push(normalized);
+
+                if skip_duplicates && existing.contains(&normalize_title(&song.title)) {
+                    planned.push(PlannedSong {
+                        title,
+                        url,
+                        skipped: Some("이미 있는 곡이라 건너뜁니다.".into()),
+                    });
+                    continue;
+                }
+
+                planned.push(PlannedSong {
+                    title,
+                    url,
+                    skipped: None,
+                });
             }
 
-            let mut account = account;
-            if !account_model.is_empty() {
-                account.model = account_model;
-            }
-            let picked = providers::pick_song(kind, &account, &keyword, &candidates);
-            let _ = tx.send(WorkerMessage::AiPicked(keyword, picked));
+            let _ = tx.send(WorkerMessage::AiChatDone(Ok((planned, usage, model))));
         });
     }
 
@@ -756,6 +915,47 @@ mod tests {
         assert!(finished, "the download never finished");
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert!(!files.is_empty(), "no file was written");
+    }
+
+    /// The chat flow: request -> song plan -> YouTube search.
+    ///
+    /// Run with: `cargo test --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires network access and a signed-in provider"]
+    fn ai_chat_turns_a_request_into_songs() {
+        let settings = crate::settings::Settings::load();
+        let Some(mut account) = settings
+            .accounts
+            .iter()
+            .find(|a| a.is_logged_in())
+            .cloned()
+        else {
+            panic!("no signed-in account found");
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        if account.kind == "gemini" {
+            account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
+        }
+        println!("using account: {} ({})", account.name, account.kind);
+
+        let request = "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.";
+        let (songs, usage, model) = crate::providers::plan_songs(kind, &account, request, 3)
+            .expect("the provider did not plan any songs");
+        println!("plan ({}):", songs.len());
+        for song in &songs {
+            println!("  - {} / {}", song.artist, song.title);
+        }
+        println!("usage: {} (model {})", usage.detail, model);
+        assert!(!songs.is_empty());
+
+        let ytdlp = crate::converter::ytdlp_path("").expect("yt-dlp not found");
+        for song in songs.iter().take(2) {
+            let candidates = crate::converter::search_youtube(&ytdlp, &song.query(), 3);
+            println!("  query '{}' -> {} results", song.query(), candidates.len());
+            assert!(!candidates.is_empty(), "no youtube result for {}", song.query());
+        }
     }
 
     #[test]
@@ -959,7 +1159,7 @@ impl eframe::App for YtMp3App {
                 };
                 for action in view.show(ui) {
                     match action {
-                        AiAction::Search(keyword, limit) => self.start_ai_search(&keyword, limit),
+                        AiAction::Send(prompt) => self.start_ai_chat(&prompt),
                         AiAction::RefreshUsage => {
                             // Refresh the usage of the account that is
                             // currently selected in the combo.

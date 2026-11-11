@@ -34,10 +34,14 @@
 - 진행률 · ETA · 취소 · 작업 큐
 - yt-dlp / ffmpeg 자동 탐색
 
-### 🤖 AI 다운로더
-- 키워드 입력 → YouTube 검색 → **AI가 직접 한 곡을 선택** → URL 자동 다운로드
+### 🤖 AI 다운로더 (비서 방식)
+- **프롬프트 한 줄**로 원하는 곡을 요청하면 AI가 직접 찾아서 받습니다
+  - 예: `J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.`
+- 흐름: 요청 → AI가 곡 목록(JSON) 작성 → 곡마다 YouTube 검색 → 중복 제거 → 자동 다운로드
+- 대화형 UI (요청 / AI 답변), `중복 건너뛰기` 옵션, 예시 요청 클릭으로 입력
 - 제공자: **Gemini / Codex / Claude**
 - Codex·Claude·Gemini 모두 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. Gemini는 API 키 없이 동작합니다.
+- **로그인한 제공자가 자동으로 사용됩니다** (Codex 로그인 → Codex, Gemini 로그인 → Antigravity/Code Assist)
 - 계정별 **사용량 조회**, **모델 선택**, **기본 계정 지정**, **로그아웃**
 
 ### ⚙️ 설정
@@ -66,6 +70,9 @@ cargo run --release
 릴리스 빌드(`cargo build --release`)에서는 **CMD 창이 뜨지 않습니다**
 (`#![windows_subsystem = "windows"]`). 디버그 빌드에서는 로그를 볼 수 있도록
 콘솔이 유지됩니다.
+
+다운로드 작업 중에도 콘솔 창이 나오지 않습니다. `yt-dlp` / `ffmpeg` 는
+`CREATE_NO_WINDOW` 플래그로 실행되기 때문입니다.
 
 ## 외부 의존성
 
