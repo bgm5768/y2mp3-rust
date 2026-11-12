@@ -5,7 +5,7 @@
 //! one-click install that drops the binaries next to the executable.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
@@ -104,7 +104,7 @@ pub fn ffmpeg_path(explicit: &str) -> Option<PathBuf> {
 
 /// Ask a tool for its version string (`None` when it cannot be run).
 pub fn version_of(path: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new(path)
+    let output = crate::converter::hidden_command(path)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -256,7 +256,7 @@ fn download(url: &str, target: &Path) -> Result<(), String> {
 
 /// Unpack a zip archive using `tar` (Windows 10+) or PowerShell.
 fn unzip(archive: &Path, target: &Path) -> bool {
-    let tar = Command::new("tar")
+    let tar = crate::converter::hidden_command(Path::new("tar"))
         .args(["-xf", &archive.to_string_lossy(), "-C", &target.to_string_lossy()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -267,7 +267,7 @@ fn unzip(archive: &Path, target: &Path) -> bool {
         return true;
     }
 
-    Command::new("powershell")
+    crate::converter::hidden_command(Path::new("powershell"))
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
