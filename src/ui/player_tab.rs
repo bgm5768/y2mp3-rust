@@ -338,7 +338,7 @@ impl PlayerTabView<'_> {
         }
     }
 
-    fn play_next(&mut self) {
+    pub fn play_next(&mut self) {
         let queue = if self.state.queue.is_empty() {
             &self.queue
         } else {
@@ -359,7 +359,7 @@ impl PlayerTabView<'_> {
         }
     }
 
-    fn play_previous(&mut self) {
+    pub fn play_previous(&mut self) {
         let queue = if self.state.queue.is_empty() {
             &self.queue
         } else {

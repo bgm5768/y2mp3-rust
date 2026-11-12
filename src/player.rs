@@ -75,6 +75,11 @@ impl Player {
         Ok(())
     }
 
+    pub fn play(&mut self) {
+        self.sink.play();
+        self.playing = true;
+    }
+
     pub fn toggle(&mut self) {
         if self.playing {
             self.sink.pause();

@@ -956,6 +956,232 @@ fn parse_plan_pairs(text: &str) -> Vec<PlanItem> {
     items
 }
 
+
+/// One step the assistant wants the app to perform.
+#[derive(Debug, Clone, Default)]
+pub struct AgentStep {
+    pub kind: AgentStepKind,
+    /// Free-form search query (used by search/download).
+    pub query: String,
+    /// "music" or "video" for downloads.
+    pub kind_hint: PlanKind,
+    /// How many results to fetch.
+    pub limit: usize,
+    /// Reference to a previous step's result (e.g. "r1").
+    pub from: String,
+    /// Index inside the referenced result.
+    pub index: usize,
+    /// Seconds (seek) or a volume (0..1).
+    pub value: f32,
+    /// Seconds (seek).
+    pub seconds: f32,
+    /// Boolean flag (auto DJ on/off).
+    pub enabled: bool,
+    /// Mode string (repeat mode).
+    pub mode: String,
+    /// Indices inside the referenced result.
+    pub indices: Vec<usize>,
+    /// Direct path to a file (used by play/queue).
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentStepKind {
+    #[default]
+    None,
+    Download,
+    Tidy,
+    Queue,
+    Play,
+    Pause,
+    Resume,
+    Stop,
+    Next,
+    Previous,
+    Seek,
+    Volume,
+    QueueAdd,
+    QueueClear,
+    AutoDj,
+    SearchLibrary,
+    SearchYoutube,
+    NowPlaying,
+    LibrarySummary,
+}
+
+impl AgentStepKind {
+    pub fn from_name(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "download" => Some(AgentStepKind::Download),
+            "tidy" | "organize" | "tag" => Some(AgentStepKind::Tidy),
+            "queue" | "queue_build" | "build_queue" => Some(AgentStepKind::Queue),
+            "play" => Some(AgentStepKind::Play),
+            "pause" => Some(AgentStepKind::Pause),
+            "resume" => Some(AgentStepKind::Resume),
+            "stop" => Some(AgentStepKind::Stop),
+            "next" => Some(AgentStepKind::Next),
+            "previous" | "prev" => Some(AgentStepKind::Previous),
+            "seek" => Some(AgentStepKind::Seek),
+            "volume" | "set_volume" => Some(AgentStepKind::Volume),
+            "queue_add" | "add_to_queue" => Some(AgentStepKind::QueueAdd),
+            "queue_clear" | "clear_queue" => Some(AgentStepKind::QueueClear),
+            "auto_dj" | "autodj" => Some(AgentStepKind::AutoDj),
+            "search_library" | "search" => Some(AgentStepKind::SearchLibrary),
+            "search_youtube" => Some(AgentStepKind::SearchYoutube),
+            "now_playing" | "current" => Some(AgentStepKind::NowPlaying),
+            "library_summary" | "library" => Some(AgentStepKind::LibrarySummary),
+            _ => None,
+        }
+    }
+}
+
+/// Ask the assistant to plan the whole interaction.
+pub fn plan_agent(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+    library_summary: &str,
+    now_playing: &str,
+) -> Result<(Vec<AgentStep>, String, UsageInfo, String), String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("요청 내용을 입력해주세요.".into());
+    }
+
+    let prompt = format!(
+        r#"당신은 음악 플레이어의 살아있는 DJ입니다. 사용자 요청을 만족하기 위해 아래 도구들을 순서대로 호출하세요. 도구가 필요 없으면 빈 배열을 출력하세요.
+
+사용자 요청: "{request}"
+라이브러리: {library_summary}
+지금 재생 중: {now_playing}
+
+사용 가능한 도구 (JSON 객체):
+- search_library: {{"type":"search_library","query":"...","id":"r1"}}  라이브러리에서 곡 검색
+- search_youtube:  {{"type":"search_youtube","query":"...","limit":3,"id":"r1"}} YouTube 검색
+- download:        {{"type":"download","from":"r1","index":0,"kind":"music"}}  검색 결과 다운로드 (kind: music/video)
+- play:            {{"type":"play","from":"r1","index":0}} 또는 {{"type":"play","query":"...","kind":"music"}} (검색→다운로드→재생 자동)
+- pause / resume / stop / next / previous
+- seek:            {{"type":"seek","seconds":30}}
+- volume:          {{"type":"volume","value":0.8}}
+- queue_add:       {{"type":"queue_add","from":"r1","index":0}}
+- queue_clear
+- auto_dj:         {{"type":"auto_dj","enabled":true}}
+- tidy:            {{"type":"tidy"}}  (라이브러리 정리: 이름/태그/폴더/중복)
+- queue_build:     {{"type":"queue_build"}}  (요청에 맞는 곡으로 큐 구성)
+- now_playing / library_summary
+
+규칙:
+- "프리텐더 받고 틀어줘" 라면 search_youtube -> play 순서로.
+- "기분 꿀꿀한데 신나는 노래 틀어줘" 라면 라이브러리에서 골라 play + auto_dj on.
+- "자동 추천으로 계속 틀어줘" 라면 auto_dj on.
+- 반드시 소수점 없이 JSON만 출력하세요:
+{{"actions":[...],"reply":"사용자에게 보여줄 답"}}"#
+    );
+
+    let response = chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )?;
+
+    let (steps, reply) = parse_agent(&response.text);
+    Ok((steps, reply, response.usage, response.model))
+}
+
+/// Parse the JSON answer of the assistant into a step list.
+pub fn parse_agent(text: &str) -> (Vec<AgentStep>, String) {
+    let cleaned = strip_code_fence(text);
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        let steps: Vec<AgentStep> = value
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|entries| entries.iter().filter_map(parse_agent_step).collect())
+            .unwrap_or_default();
+        if !steps.is_empty() || value.get("reply").is_some() {
+            let reply = value
+                .get("reply")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            return (steps, reply);
+        }
+    }
+
+    // Fallback: no plan.
+    (Vec::new(), cleaned.trim().to_string())
+}
+
+fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
+    let kind = AgentStepKind::from_name(
+        value
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+    )?;
+    let mut step = AgentStep {
+        kind,
+        query: value
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        kind_hint: match value.get("kind").and_then(|v| v.as_str()).unwrap_or("music") {
+            "video" => PlanKind::Video,
+            _ => PlanKind::Music,
+        },
+        limit: value.get("limit").and_then(|v| v.as_u64()).unwrap_or(3) as usize,
+        from: value
+            .get("from")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        index: value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        value: value
+            .get("value")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        seconds: value
+            .get("seconds")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
+        enabled: value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        mode: value
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        indices: value
+            .get("indices")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|n| n as usize))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    if step.value == 0.0 {
+        if let Some(value) = value.get("value").and_then(|v| v.as_f64()) {
+            step.value = value as f32;
+        }
+    }
+    if step.seconds == 0.0 {
+        if let Some(seconds) = value.get("seconds").and_then(|v| v.as_f64()) {
+            step.seconds = seconds as f32;
+        }
+    }
+    Some(step)
+}
+
 fn extract_index(text: &str) -> Option<usize> {
     let cleaned = text.replace('{', " {").replace('}', " } ");
     for token in cleaned.split_whitespace() {
