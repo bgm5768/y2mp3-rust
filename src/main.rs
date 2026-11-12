@@ -158,6 +158,10 @@ struct YtMp3App {
     ai_request_id: u64,
     /// When the running request started (watchdog).
     ai_busy_since: Option<Instant>,
+    /// Download job that should start playing as soon as it finishes.
+    agent_autoplay_job: Option<usize>,
+    /// Download jobs that should be added to the queue when they finish.
+    agent_queue_jobs: HashMap<usize, String>,
     toast: Option<(String, bool, Instant)>,
 }
 
@@ -204,6 +208,8 @@ impl YtMp3App {
             installing_tool: None,
             ai_request_id: 0,
             ai_busy_since: None,
+            agent_autoplay_job: None,
+            agent_queue_jobs: HashMap::new(),
             toast: None,
         };
 
@@ -372,6 +378,89 @@ impl YtMp3App {
                     }
                     if status == JobStatus::Done {
                         self.reload_library();
+                        let file_path = if event.file_path.is_empty() {
+                            self.jobs
+                                .iter()
+                                .find(|job| job.id == event.id)
+                                .map(|job| job.file_path.clone())
+                                .unwrap_or_default()
+                        } else {
+                            event.file_path.clone()
+                        };
+                        let title = if event.title.is_empty() {
+                            self.jobs
+                                .iter()
+                                .find(|job| job.id == event.id)
+                                .map(|job| job.title.clone())
+                                .unwrap_or_default()
+                        } else {
+                            event.title.clone()
+                        };
+
+                        // "받고 틀어줘": play the file as soon as it is ready.
+                        if self.agent_autoplay_job == Some(event.id) {
+                            self.agent_autoplay_job = None;
+                            if !file_path.is_empty() {
+                                match self.player.play_file(&file_path) {
+                                    Ok(()) => {
+                                        let note = format!("▶ 자동 재생: {title}");
+                                        self.player_tab.status = note.clone();
+                                        self.ai_tab.status = note.clone();
+                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                    }
+                                    Err(e) => {
+                                        let note = format!("재생할 수 없습니다: {e}");
+                                        self.player_tab.status = note.clone();
+                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                    }
+                                }
+                            }
+                        }
+
+                        // "큐에 추가": the download finished, add it now.
+                        if let Some(queue_title) = self.agent_queue_jobs.remove(&event.id) {
+                            let track = self
+                                .tracks
+                                .iter()
+                                .find(|track| track.path == file_path)
+                                .cloned()
+                                .or_else(|| {
+                                    if file_path.is_empty() {
+                                        None
+                                    } else {
+                                        Some(crate::library::Track {
+                                            id: file_path.clone(),
+                                            path: file_path.clone(),
+                                            file_name: queue_title.clone(),
+                                            title: queue_title.clone(),
+                                            artist: String::new(),
+                                            album: String::new(),
+                                            ext: "mp3".into(),
+                                            size: 0,
+                                            modified_at: 0,
+                                        })
+                                    }
+                                });
+                            if let Some(track) = track {
+                                if !self.player_tab.queue.iter().any(|t| t.path == track.path) {
+                                    self.player_tab.queue.push(track);
+                                    self.ai_tab.messages.push(ChatMessage::assistant(format!(
+                                        "큐에 추가: {queue_title}"
+                                    )));
+                                }
+                            }
+                        }
+                    } else if matches!(status, JobStatus::Error(_) | JobStatus::Cancelled) {
+                        // A failed download must not leave a stale autoplay or
+                        // queue promise behind.
+                        if self.agent_autoplay_job == Some(event.id) {
+                            self.agent_autoplay_job = None;
+                        }
+                        if self.agent_queue_jobs.remove(&event.id).is_some() {
+                            self.ai_tab.messages.push(ChatMessage::assistant(
+                                "다운로드가 끝나지 않아 큐에 추가하지 못했습니다.".to_string(),
+                            ));
+                        }
                     }
                 }
                 WorkerMessage::Usage(id, text) => {
@@ -537,11 +626,37 @@ impl YtMp3App {
                     }
                 }
                 WorkerMessage::NextTrack(path) => {
-                    let Some(path) = path else {
-                        return;
+                    // If the assistant could not pick (offline, quota), keep
+                    // the music going with another library track.
+                    let path = match path {
+                        Some(path) => path,
+                        None => {
+                            let current = self.player.current_path().to_string();
+                            let count = self.tracks.len();
+                            if count == 0 {
+                                continue;
+                            }
+                            let start = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as usize)
+                                .unwrap_or(0)
+                                % count;
+                            let mut picked = None;
+                            for offset in 0..count {
+                                let track = &self.tracks[(start + offset) % count];
+                                if track.path != current {
+                                    picked = Some(track.path.clone());
+                                    break;
+                                }
+                            }
+                            match picked {
+                                Some(path) => path,
+                                None => continue,
+                            }
+                        }
                     };
                     let Some(track) = self.tracks.iter().find(|t| t.path == path) else {
-                        return;
+                        continue;
                     };
                     let track = track.clone();
                     if let Err(e) = self.player.play_file(&track.path) {
@@ -911,9 +1026,7 @@ impl YtMp3App {
             match step.kind {
                 providers::AgentStepKind::Download => {
                     let result = self.agent_download(step, &mut context);
-                    if let Some(text) = result {
-                        results.push(text);
-                    }
+                    results.push(result);
                 }
                 providers::AgentStepKind::Tidy => {
                     self.start_library_plan(&self.ai_tab.last_prompt.clone());
@@ -994,44 +1107,90 @@ impl YtMp3App {
                 providers::AgentStepKind::AutoDj => {
                     self.player_tab.auto_dj = step.enabled;
                     if step.enabled {
+                        // If nothing is playing yet, start the first song so
+                        // the DJ has a flow to continue from.
+                        if self.player.current_path().is_empty() {
+                            let track = self
+                                .player_tab
+                                .queue
+                                .first()
+                                .cloned()
+                                .or_else(|| self.tracks.first().cloned());
+                            if let Some(track) = track {
+                                let _ = self.player.play_file(&track.path);
+                            }
+                        }
                         results.push("자동 DJ 모드를 켰습니다. 곡이 끝나면 AI가 다음 곡을 고릅니다.".into());
                     } else {
                         results.push("자동 DJ 모드를 껐습니다.".into());
                     }
                 }
                 providers::AgentStepKind::SearchLibrary => {
-                    let q = step.query.to_lowercase();
-                    let matches: Vec<(String, String)> = self
-                        .tracks
-                        .iter()
-                        .filter(|track| {
-                            let haystack = format!("{} {}", track.title, track.artist).to_lowercase();
-                            haystack.contains(&q)
-                        })
-                        .map(|track| (track.path.clone(), track.title.clone()))
-                        .collect();
-                    let id = if step.from.is_empty() {
-                        format!("search_{}", context.len())
+                    let q = step.query.trim().to_lowercase();
+                    let mut matches: Vec<(String, String)> = if q.is_empty() {
+                        Vec::new()
                     } else {
-                        step.from.clone()
+                        self.tracks
+                            .iter()
+                            .filter(|track| {
+                                let haystack =
+                                    format!("{} {} {}", track.title, track.artist, track.path)
+                                        .to_lowercase();
+                                haystack.contains(&q)
+                            })
+                            .map(|track| (track.path.clone(), track.title.clone()))
+                            .collect()
                     };
-                    context.insert(id, matches);
-                    results.push(format!("라이브러리에서 '{}' 검색", step.query));
+                    // No direct match: try the individual words of the mood.
+                    if matches.is_empty() && !q.is_empty() {
+                        let words: Vec<&str> = q
+                            .split_whitespace()
+                            .filter(|word| word.chars().count() >= 2)
+                            .collect();
+                        if !words.is_empty() {
+                            matches = self
+                                .tracks
+                                .iter()
+                                .filter(|track| {
+                                    let haystack =
+                                        format!("{} {}", track.title, track.artist).to_lowercase();
+                                    words.iter().any(|word| haystack.contains(word))
+                                })
+                                .map(|track| (track.path.clone(), track.title.clone()))
+                                .collect();
+                        }
+                    }
+                    // Still nothing (e.g. "신나는 노래"): take a fresh sample
+                    // of the library so the DJ always has something to play.
+                    if matches.is_empty() && !self.tracks.is_empty() {
+                        let total = self.tracks.len();
+                        let start = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as usize)
+                            .unwrap_or(0)
+                            % total;
+                        for offset in 0..total.min(20) {
+                            let track = &self.tracks[(start + offset) % total];
+                            matches.push((track.path.clone(), track.title.clone()));
+                        }
+                    }
+                    let count = matches.len();
+                    Self::remember_agent_items(&mut context, step, matches);
+                    results.push(format!("라이브러리에서 '{}' 검색: {}곡", step.query, count));
                 }
                 providers::AgentStepKind::SearchYoutube => {
                     let ytdlp = converter::ytdlp_path("");
                     let limit = if step.limit == 0 { 3 } else { step.limit };
                     let items = match ytdlp {
-                        Some(tool) => converter::search_youtube(&tool, &step.query, limit),
+                        Some(tool) => converter::search_youtube(&tool, &step.query, limit)
+                            .into_iter()
+                            .map(|(title, url)| (url, title))
+                            .collect(),
                         None => Vec::new(),
                     };
-                    let id = if step.from.is_empty() {
-                        format!("search_{}", context.len())
-                    } else {
-                        step.from.clone()
-                    };
-                    context.insert(id, items);
-                    results.push(format!("YouTube에서 '{}' 검색", step.query));
+                    let count = items.len();
+                    Self::remember_agent_items(&mut context, step, items);
+                    results.push(format!("YouTube에서 '{}' 검색: {}개", step.query, count));
                 }
                 providers::AgentStepKind::NowPlaying => {
                     results.push(self.now_playing_text());
@@ -1054,61 +1213,91 @@ impl YtMp3App {
         }
     }
 
-    /// Resolve a path from a step (from the context or by searching).
-    fn agent_resolve_path(
-        &mut self,
+    /// Remember search results for later steps (and as "last").
+    fn remember_agent_items(
+        context: &mut HashMap<String, Vec<(String, String)>>,
         step: &providers::AgentStep,
-        context: &mut std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> Option<String> {
-        // Direct path.
+        items: Vec<(String, String)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let key = if !step.id.is_empty() {
+            step.id.clone()
+        } else if !step.from.is_empty() {
+            step.from.clone()
+        } else {
+            format!("r{}", context.len() + 1)
+        };
+        context.insert(key, items.clone());
+        context.insert("last".to_string(), items);
+    }
+
+    /// Look up the target (path or URL) and title a step refers to.
+    fn agent_lookup(
+        &self,
+        step: &providers::AgentStep,
+        context: &HashMap<String, Vec<(String, String)>>,
+    ) -> Option<(String, String)> {
         if !step.path.is_empty() {
-            return Some(step.path.clone());
+            let title = step
+                .path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&step.path)
+                .to_string();
+            return Some((step.path.clone(), title));
         }
-        // From a previous result.
-        if !step.from.is_empty() {
-            if let Some(items) = context.get(&step.from) {
-                if let Some(item) = items.get(step.index) {
-                    return Some(item.0.clone());
-                }
+        for key in [step.from.as_str(), "last"] {
+            if key.is_empty() {
+                continue;
             }
-        }
-        // A query: search YouTube and download on the fly.
-        if !step.query.is_empty() {
-            let ytdlp = converter::ytdlp_path("")?;
-            let candidates = converter::search_youtube(&ytdlp, &step.query, 3);
-            return candidates.first().map(|(_, url)| url.clone());
+            if let Some(items) = context.get(key) {
+                if items.is_empty() {
+                    continue;
+                }
+                let index = step.index.min(items.len() - 1);
+                return Some(items[index].clone());
+            }
         }
         None
     }
 
-    /// Download the item a step refers to (resolving search results first).
-    fn agent_download(
-        &mut self,
+    /// Resolve a step to (target, title), searching YouTube when needed.
+    fn agent_resolve(
+        &self,
         step: &providers::AgentStep,
-        context: &mut std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> Option<String> {
-        let Some(ytdlp) = converter::ytdlp_path("") else {
-            return Some("yt-dlp 를 찾을 수 없습니다.".into());
-        };
+        context: &HashMap<String, Vec<(String, String)>>,
+    ) -> Result<(String, String), String> {
+        if let Some(found) = self.agent_lookup(step, context) {
+            return Ok(found);
+        }
+        if !step.query.trim().is_empty() {
+            let ytdlp = converter::ytdlp_path("")
+                .ok_or_else(|| "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string())?;
+            let candidates = converter::search_youtube(&ytdlp, step.query.trim(), 3);
+            if let Some((title, url)) = candidates.into_iter().next() {
+                return Ok((url, title));
+            }
+            return Err(format!(
+                "YouTube에서 '{}'를 찾지 못했습니다.",
+                step.query.trim()
+            ));
+        }
+        Err("재생할 곡을 찾지 못했습니다.".to_string())
+    }
+
+    /// Queue a download job. `autoplay` plays the file when it finishes.
+    fn enqueue_agent_download(
+        &mut self,
+        url: &str,
+        title: &str,
+        step: &providers::AgentStep,
+        autoplay: bool,
+    ) -> Result<usize, String> {
+        let ytdlp = converter::ytdlp_path("")
+            .ok_or_else(|| "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string())?;
         let ffmpeg = converter::ffmpeg_path("");
-
-        // Resolve the URL.
-        let url = if !step.from.is_empty() {
-            // from a search result
-            let items = context.get(&step.from)?;
-            let index = if step.indices.is_empty() {
-                step.index
-            } else {
-                step.indices[0]
-            };
-            items.get(index)?.1.clone()
-        } else if !step.query.is_empty() {
-            let candidates = converter::search_youtube(&ytdlp, &step.query, 3);
-            candidates.first()?.1.clone()
-        } else {
-            return Some("다운로드할 곡을 찾지 못했습니다.".into());
-        };
-
         let mode = match step.kind_hint {
             providers::PlanKind::Video => JobMode::Video,
             _ => JobMode::Audio,
@@ -1128,19 +1317,24 @@ impl YtMp3App {
 
         let (job_tx, job_rx) = std::sync::mpsc::channel::<QueueEvent>();
         let worker_tx = self.worker_tx.clone();
-        let forwarder = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             while let Ok(event) = job_rx.recv() {
                 if worker_tx.send(WorkerMessage::Queue(event)).is_err() {
                     break;
                 }
             }
         });
+
         let id = self.next_job_id;
         self.next_job_id += 1;
         self.jobs.push(Job {
             id,
-            url: url.clone(),
-            title: url.clone(),
+            url: url.to_string(),
+            title: if title.is_empty() {
+                url.to_string()
+            } else {
+                title.to_string()
+            },
             status: JobStatus::Waiting,
             percent: 0.0,
             eta: String::new(),
@@ -1149,85 +1343,86 @@ impl YtMp3App {
         });
         let cancel = Arc::new(Mutex::new(false));
         self.cancel_flags.insert(id, cancel.clone());
-        let ytdlp = ytdlp.clone();
-        let ffmpeg = ffmpeg.clone();
-        let url_for_thread = url.clone();
-        let options = options.clone();
+        if autoplay {
+            self.agent_autoplay_job = Some(id);
+        }
+
+        let url = url.to_string();
         std::thread::spawn(move || {
             converter::run_job(
                 id,
-                &url_for_thread,
+                &url,
                 &options,
                 &ytdlp,
                 ffmpeg.as_deref(),
-                job_tx.clone(),
+                job_tx,
                 cancel,
             );
-            drop(job_tx);
         });
-        let _ = forwarder;
-
-        // Store the downloaded URL as the result for later steps.
-        context.insert(format!("download_{}", context.len()), vec![(url.clone(), url.clone())]);
-        Some(format!("다운로드 시작: {}", url))
+        Ok(id)
     }
 
-    /// Play the item a step refers to.
+    /// Download the item a step refers to.
+    fn agent_download(
+        &mut self,
+        step: &providers::AgentStep,
+        context: &mut HashMap<String, Vec<(String, String)>>,
+    ) -> String {
+        let (target, title) = match self.agent_resolve(step, context) {
+            Ok(found) => found,
+            Err(e) => return e,
+        };
+
+        if !target.starts_with("http") {
+            if step.autoplay {
+                return self.play_local_agent_file(&target, &title);
+            }
+            return format!("이미 라이브러리에 있습니다: {title}");
+        }
+
+        match self.enqueue_agent_download(&target, &title, step, step.autoplay) {
+            Ok(_) => {
+                if step.autoplay {
+                    format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
+                } else {
+                    format!("다운로드 시작: {title}")
+                }
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Play the item a step refers to (downloading first when needed).
     fn agent_play(
         &mut self,
         step: &providers::AgentStep,
-        context: &mut std::collections::HashMap<String, Vec<(String, String)>>,
+        context: &mut HashMap<String, Vec<(String, String)>>,
     ) -> String {
-        // Resolve a local path or a URL.
-        let target = self.agent_resolve_path(step, context);
-        let Some(target) = target else {
-            return "재생할 곡을 찾지 못했습니다.".into();
+        let (target, title) = match self.agent_resolve(step, context) {
+            Ok(found) => found,
+            Err(e) => return e,
         };
 
-        // If it is a URL, download it first (audio).
-        let path = if target.starts_with("http") {
-            // Reuse the download path.
-            let ytdlp = match converter::ytdlp_path("") {
-                Some(p) => p,
-                None => return "yt-dlp 를 찾을 수 없습니다.".into(),
+        if target.starts_with("http") {
+            return match self.enqueue_agent_download(&target, &title, step, true) {
+                Ok(_) => format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다."),
+                Err(e) => e,
             };
-            let ffmpeg = converter::ffmpeg_path("");
-            let dir = std::env::temp_dir().join("y2mp3-agent");
-            let _ = std::fs::create_dir_all(&dir);
-            let options = JobOptions {
-                mode: JobMode::Audio,
-                quality: "192".into(),
-                format: "mp3".into(),
-                video_quality: "best".into(),
-                video_format: "mp4".into(),
-                save_path: dir.to_string_lossy().to_string(),
-            };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let cancel = Arc::new(Mutex::new(false));
-            converter::run_job(99999, &target, &options, &ytdlp, ffmpeg.as_deref(), tx, cancel);
-            let mut done = false;
-            let mut file = String::new();
-            while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                match event.status {
-                    JobStatus::Done => {
-                        done = true;
-                        file = event.file_path;
-                    }
-                    JobStatus::Error(e) => return format!("다운로드 실패: {e}"),
-                    _ => {}
-                }
-            }
-            if !done || file.is_empty() {
-                return "다운로드에 실패했습니다.".into();
-            }
-            file
-        } else {
-            target
-        };
+        }
+        self.play_local_agent_file(&target, &title)
+    }
 
-        // Play it.
-        match self.player.play_file(&path) {
-            Ok(_) => format!("재생 중: {}", path.rsplit('\\').next().unwrap_or(&path)),
+    fn play_local_agent_file(&mut self, path: &str, title: &str) -> String {
+        if !std::path::Path::new(path).exists() {
+            return format!("파일을 찾을 수 없습니다: {path}");
+        }
+        match self.player.play_file(path) {
+            Ok(()) => {
+                let note = format!("▶ 재생: {title}");
+                self.player_tab.status = note.clone();
+                self.ai_tab.status = note.clone();
+                note
+            }
             Err(e) => format!("재생할 수 없습니다: {e}"),
         }
     }
@@ -1236,71 +1431,44 @@ impl YtMp3App {
     fn agent_queue_add(
         &mut self,
         step: &providers::AgentStep,
-        context: &mut std::collections::HashMap<String, Vec<(String, String)>>,
+        context: &mut HashMap<String, Vec<(String, String)>>,
     ) -> String {
-        let target = match self.agent_resolve_path(step, context) {
-            Some(t) => t,
-            None => return "큐에 추가할 곡을 찾지 못했습니다.".into(),
+        let (target, title) = match self.agent_resolve(step, context) {
+            Ok(found) => found,
+            Err(e) => return e,
         };
 
-        // Resolve to a local path.
-        let path = if target.starts_with("http") {
-            // Download first.
-            let ytdlp = match converter::ytdlp_path("") {
-                Some(p) => p,
-                None => return "yt-dlp 를 찾을 수 없습니다.".into(),
-            };
-            let ffmpeg = converter::ffmpeg_path("");
-            let dir = std::env::temp_dir().join("y2mp3-agent");
-            let _ = std::fs::create_dir_all(&dir);
-            let options = JobOptions {
-                mode: JobMode::Audio,
-                quality: "192".into(),
-                format: "mp3".into(),
-                video_quality: "best".into(),
-                video_format: "mp4".into(),
-                save_path: dir.to_string_lossy().to_string(),
-            };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let cancel = Arc::new(Mutex::new(false));
-            converter::run_job(99998, &target, &options, &ytdlp, ffmpeg.as_deref(), tx, cancel);
-            let mut file = String::new();
-            let mut ok = false;
-            while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                match event.status {
-                    JobStatus::Done => {
-                        ok = true;
-                        file = event.file_path;
-                    }
-                    JobStatus::Error(e) => return format!("다운로드 실패: {e}"),
-                    _ => {}
+        if target.starts_with("http") {
+            return match self.enqueue_agent_download(&target, &title, step, false) {
+                Ok(id) => {
+                    self.agent_queue_jobs.insert(id, title.clone());
+                    format!("'{title}' 다운로드가 끝나면 큐에 추가합니다.")
                 }
-            }
-            if !ok || file.is_empty() {
-                return "다운로드에 실패했습니다.".into();
-            }
-            file
-        } else {
-            target
-        };
-
-        // Add to the queue (dedupe).
-        if self.player_tab.queue.iter().any(|t| t.path == path) {
-            return "이미 큐에 있습니다.".into();
+                Err(e) => e,
+            };
         }
-        let title = path.rsplit('\\').next().unwrap_or(&path).to_string();
-        self.player_tab.queue.push(crate::library::Track {
-            id: path.clone(),
-            path: path.clone(),
-            file_name: title.clone(),
-            title: title.clone(),
-            artist: String::new(),
-            album: String::new(),
-            ext: "mp3".into(),
-            size: 0,
-            modified_at: 0,
-        });
-        format!("큐에 추가: {}", title)
+
+        if self.player_tab.queue.iter().any(|track| track.path == target) {
+            return "이미 큐에 있습니다.".to_string();
+        }
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.path == target)
+            .cloned()
+            .unwrap_or_else(|| crate::library::Track {
+                id: target.clone(),
+                path: target.clone(),
+                file_name: title.clone(),
+                title: title.clone(),
+                artist: String::new(),
+                album: String::new(),
+                ext: "mp3".into(),
+                size: 0,
+                modified_at: 0,
+            });
+        self.player_tab.queue.push(track);
+        format!("큐에 추가: {title}")
     }
 
     /// A short description of the library (used by the assistant).
@@ -1482,9 +1650,9 @@ impl YtMp3App {
 
     /// Let the assistant pick the next song (auto DJ).
     fn start_auto_dj(&mut self) {
-        if self.ai_tab.busy {
-            return;
-        }
+        // Auto DJ runs in its own thread: a chat request must not stop the
+        // music. Without this the DJ would silently stop when the user is
+        // talking to the assistant.
         let Some(account) = self.active_ai_account() else {
             return;
         };
@@ -1506,11 +1674,37 @@ impl YtMp3App {
             .map(|track| track.title.clone())
             .collect();
         let last = self.player.current_path().to_string();
-        let candidates: Vec<(String, String)> = self
+        // Do not pick the song that just ended (or an immediate repeat from
+        // the queue) when there is anything else in the library.
+        let recent_paths: Vec<String> = self
+            .player_tab
+            .queue
+            .iter()
+            .rev()
+            .take(5)
+            .map(|track| track.path.clone())
+            .collect();
+        let mut candidates: Vec<(String, String)> = self
             .tracks
             .iter()
+            .filter(|track| track.path != last && !recent_paths.contains(&track.path))
             .map(|track| (track.path.clone(), track.title.clone()))
             .collect();
+        if candidates.is_empty() {
+            candidates = self
+                .tracks
+                .iter()
+                .filter(|track| track.path != last)
+                .map(|track| (track.path.clone(), track.title.clone()))
+                .collect();
+        }
+        if candidates.is_empty() {
+            candidates = self
+                .tracks
+                .iter()
+                .map(|track| (track.path.clone(), track.title.clone()))
+                .collect();
+        }
 
         let request = format!(
             "지금 마지막으로 들은 곡은 \"{last}\" 입니다. \
@@ -2210,6 +2404,42 @@ mod tests {
         assert!(
             steps.iter().any(|s| s.kind == crate::providers::AgentStepKind::AutoDj),
             "expected an auto_dj step"
+        );
+
+        // "캐치캐치 받아줘" must actually download something.
+        let (steps, reply, ..) = crate::providers::plan_agent(
+            kind,
+            &account,
+            "캐치캐치 받아줘",
+            summary,
+            now_playing,
+        )
+        .expect("the assistant did not plan anything");
+        println!("reply: {reply}");
+        for step in &steps {
+            println!("  - {:?} {:?}", step.kind, step.query);
+        }
+        assert!(
+            steps.iter().any(|s| s.kind == crate::providers::AgentStepKind::Download),
+            "a download request must produce a download step"
+        );
+
+        // "프리텐더 받으라고" must download too (it used to only search).
+        let (steps, reply, ..) = crate::providers::plan_agent(
+            kind,
+            &account,
+            "프리텐더 받으라고",
+            summary,
+            now_playing,
+        )
+        .expect("the assistant did not plan anything");
+        println!("reply: {reply}");
+        for step in &steps {
+            println!("  - {:?} {:?}", step.kind, step.query);
+        }
+        assert!(
+            steps.iter().any(|s| s.kind == crate::providers::AgentStepKind::Download),
+            "a download request must produce a download step"
         );
     }
 

@@ -967,8 +967,12 @@ pub struct AgentStep {
     pub kind_hint: PlanKind,
     /// How many results to fetch.
     pub limit: usize,
+    /// Id of this step's result (e.g. "r1").
+    pub id: String,
     /// Reference to a previous step's result (e.g. "r1").
     pub from: String,
+    /// Play the downloaded file as soon as it is ready.
+    pub autoplay: bool,
     /// Index inside the referenced result.
     pub index: usize,
     /// Seconds (seek) or a volume (0..1).
@@ -1012,23 +1016,32 @@ pub enum AgentStepKind {
 impl AgentStepKind {
     pub fn from_name(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "download" => Some(AgentStepKind::Download),
-            "tidy" | "organize" | "tag" => Some(AgentStepKind::Tidy),
-            "queue" | "queue_build" | "build_queue" => Some(AgentStepKind::Queue),
-            "play" => Some(AgentStepKind::Play),
+            "download" | "download_song" | "download_music" => Some(AgentStepKind::Download),
+            "download_and_play" | "download_play" | "get_and_play" => {
+                Some(AgentStepKind::Download)
+            }
+            "tidy" | "organize" | "organise" | "cleanup" | "clean" | "tag" => {
+                Some(AgentStepKind::Tidy)
+            }
+            "queue" | "queue_build" | "build_queue" | "playlist" => Some(AgentStepKind::Queue),
+            "play" | "play_song" | "play_music" | "start" => Some(AgentStepKind::Play),
             "pause" => Some(AgentStepKind::Pause),
-            "resume" => Some(AgentStepKind::Resume),
-            "stop" => Some(AgentStepKind::Stop),
-            "next" => Some(AgentStepKind::Next),
-            "previous" | "prev" => Some(AgentStepKind::Previous),
-            "seek" => Some(AgentStepKind::Seek),
+            "resume" | "unpause" => Some(AgentStepKind::Resume),
+            "stop" | "stop_music" => Some(AgentStepKind::Stop),
+            "next" | "next_song" | "skip" => Some(AgentStepKind::Next),
+            "previous" | "prev" | "previous_song" | "prev_song" => Some(AgentStepKind::Previous),
+            "seek" | "jump" => Some(AgentStepKind::Seek),
             "volume" | "set_volume" => Some(AgentStepKind::Volume),
-            "queue_add" | "add_to_queue" => Some(AgentStepKind::QueueAdd),
+            "queue_add" | "add_to_queue" | "enqueue" | "add_queue" => {
+                Some(AgentStepKind::QueueAdd)
+            }
             "queue_clear" | "clear_queue" => Some(AgentStepKind::QueueClear),
-            "auto_dj" | "autodj" => Some(AgentStepKind::AutoDj),
-            "search_library" | "search" => Some(AgentStepKind::SearchLibrary),
-            "search_youtube" => Some(AgentStepKind::SearchYoutube),
-            "now_playing" | "current" => Some(AgentStepKind::NowPlaying),
+            "auto_dj" | "autodj" | "auto" => Some(AgentStepKind::AutoDj),
+            "search_library" | "library_search" | "search" | "find" => {
+                Some(AgentStepKind::SearchLibrary)
+            }
+            "search_youtube" | "youtube_search" | "youtube" => Some(AgentStepKind::SearchYoutube),
+            "now_playing" | "current" | "current_song" => Some(AgentStepKind::NowPlaying),
             "library_summary" | "library" => Some(AgentStepKind::LibrarySummary),
             _ => None,
         }
@@ -1049,33 +1062,38 @@ pub fn plan_agent(
     }
 
     let prompt = format!(
-        r#"당신은 음악 플레이어의 살아있는 DJ입니다. 사용자 요청을 만족하기 위해 아래 도구들을 순서대로 호출하세요. 도구가 필요 없으면 빈 배열을 출력하세요.
+        r#"당신은 이 음악 플레이어의 살아있는 DJ입니다. 사용자의 말을 듣고 아래 도구를 골라 JSON으로만 답하세요.
 
 사용자 요청: "{request}"
 라이브러리: {library_summary}
 지금 재생 중: {now_playing}
 
-사용 가능한 도구 (JSON 객체):
-- search_library: {{"type":"search_library","query":"...","id":"r1"}}  라이브러리에서 곡 검색
-- search_youtube:  {{"type":"search_youtube","query":"...","limit":3,"id":"r1"}} YouTube 검색
-- download:        {{"type":"download","from":"r1","index":0,"kind":"music"}}  검색 결과 다운로드 (kind: music/video)
-- play:            {{"type":"play","from":"r1","index":0}} 또는 {{"type":"play","query":"...","kind":"music"}} (검색→다운로드→재생 자동)
+도구:
+- search_youtube: {{"type":"search_youtube","query":"곡 제목이나 검색어","limit":3,"id":"r1"}}
+- search_library: {{"type":"search_library","query":"검색어","id":"r1"}}
+- download:       {{"type":"download","from":"r1","index":0,"kind":"music","autoplay":true}}  (kind: music|video)
+- play:           {{"type":"play","from":"r1","index":0}} 또는 {{"type":"play","query":"곡 제목"}}
 - pause / resume / stop / next / previous
-- seek:            {{"type":"seek","seconds":30}}
-- volume:          {{"type":"volume","value":0.8}}
-- queue_add:       {{"type":"queue_add","from":"r1","index":0}}
+- seek:           {{"type":"seek","seconds":30}}
+- volume:         {{"type":"volume","value":0.8}}
+- queue_add:      {{"type":"queue_add","from":"r1","index":0}}
 - queue_clear
-- auto_dj:         {{"type":"auto_dj","enabled":true}}
-- tidy:            {{"type":"tidy"}}  (라이브러리 정리: 이름/태그/폴더/중복)
-- queue_build:     {{"type":"queue_build"}}  (요청에 맞는 곡으로 큐 구성)
+- auto_dj:        {{"type":"auto_dj","enabled":true}}
+- tidy:           {{"type":"tidy"}}
+- queue_build:    {{"type":"queue_build"}}
 - now_playing / library_summary
 
-규칙:
-- "프리텐더 받고 틀어줘" 라면 search_youtube -> play 순서로.
-- "기분 꿀꿀한데 신나는 노래 틀어줘" 라면 라이브러리에서 골라 play + auto_dj on.
-- "자동 추천으로 계속 틀어줘" 라면 auto_dj on.
-- 반드시 소수점 없이 JSON만 출력하세요:
-{{"actions":[...],"reply":"사용자에게 보여줄 답"}}"#
+중요 규칙:
+1. "받아줘 / 다운받아 / 저장해" 는 반드시 search_youtube 다음에 download까지 하세요. 검색만 하고 끝내면 안 됩니다.
+2. "받고 틀어줘" 는 search_youtube -> download 에 "autoplay": true 를 넣으세요. 다운로드가 끝나면 앱이 자동 재생합니다.
+3. "틀어줘 / 재생해" 는 play 입니다. 라이브러리에 없으면 play의 query만 넣으세요. 앱이 검색->다운로드->재생을 처리합니다.
+4. "라이브러리 / 내 음악 / 가지고 있는 곡" 이면 search_library -> play (from 사용).
+5. "기분 / 분위기" 요청은 search_library에 분위기 문장을 넣고 play + auto_dj on.
+6. "계속 / 자동 추천 / 알아서" 는 auto_dj on.
+7. 검색 결과를 이어 쓸 때는 search 단계의 "id"와 같은 값을 download/play의 "from"에 넣으세요.
+8. 인사나 질문("뭐 들어?", "지금 뭐야?")이면 actions는 빈 배열, 질문이면 now_playing만.
+9. reply에는 사용자에게 할 짧은 말. 반드시 JSON만:
+{{"actions":[...],"reply":"..."}}"#
     );
 
     let response = chat(
@@ -1087,8 +1105,387 @@ pub fn plan_agent(
         },
     )?;
 
-    let (steps, reply) = parse_agent(&response.text);
+    let (mut steps, reply) = parse_agent(&response.text);
+    apply_intent_fallback(request, &mut steps);
     Ok((steps, reply, response.usage, response.model))
+}
+
+/// Safety net: make sure a request always turns into a real action.
+///
+/// Models sometimes answer "I'll look for it" and only emit a search step.
+/// The player would then do nothing. These rules turn such plans into the
+/// action the user actually asked for.
+pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
+    let lower = request.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+
+    let wants_download = has(&[
+        "받아", "받고", "받기", "받으", "다운", "저장", "내려받", "download", "mp3",
+        "mp4",
+    ]);
+    let wants_play = has(&[
+        "틀어", "재생", "플레이", "들려", "play", "노래", "음악",
+    ]);
+    // An explicit play command ("틀어줘") as opposed to just mentioning a song.
+    let wants_play_verb = has(&["틀어", "재생", "플레이", "들려", "play"]);
+    let wants_tidy = has(&["정리", "태그", "중복", "rename", "tidy"]);
+    let wants_auto = has(&[
+        "자동 추천",
+        "자동추천",
+        "계속 틀어",
+        "계속 재생",
+        "계속 들려",
+        "알아서",
+        "auto dj",
+        "autodj",
+        "자동 dj",
+        "자동디제이",
+        "끊기지",
+    ]);
+    let wants_library = has(&[
+        "라이브러리",
+        "내 음악",
+        "내음악",
+        "가지고 있는",
+        "저장된",
+        "보관",
+    ]);
+    let mood = has(&[
+        "기분", "분위기", "신나는", "슬픈", "우울", "꿀꿀", "잔잔", "행복", "출근",
+        "퇴근", "공부", "카페", "드라이브", "운동", "새벽", "밤에", "비 오는", "힙한",
+        "감성",
+    ]);
+
+    let title = extract_title(request);
+
+    // A new song request must not stop at a library search.
+    if wants_download && !wants_library {
+        steps.retain(|step| step.kind != AgentStepKind::SearchLibrary);
+    }
+
+    if wants_download {
+        let download_idx = steps.iter().position(|step| step.kind == AgentStepKind::Download);
+        let play_idx = steps.iter().position(|step| step.kind == AgentStepKind::Play);
+
+        match (download_idx, play_idx) {
+            (Some(download_idx), Some(play_idx)) => {
+                // "받고 틀어줘": download once, then autoplay when it is done.
+                let play = steps.remove(play_idx);
+                let download = &mut steps[download_idx - usize::from(play_idx < download_idx)];
+                download.autoplay = wants_play_verb;
+                if download.from.is_empty() && download.query.is_empty() {
+                    download.from = play.from;
+                    download.query = play.query;
+                }
+                if download.query.is_empty() && download.from.is_empty() {
+                    download.query = title.clone();
+                }
+            }
+            (None, Some(play_idx)) => {
+                // The model wanted to play a new song: turn it into a
+                // download with autoplay so it is saved in the library.
+                let play = steps.remove(play_idx);
+                let mut download = AgentStep {
+                    kind: AgentStepKind::Download,
+                    from: play.from,
+                    query: play.query,
+                    kind_hint: play.kind_hint,
+                    autoplay: wants_play_verb,
+                    ..Default::default()
+                };
+                if download.from.is_empty() && download.query.is_empty() {
+                    download.query = title.clone();
+                }
+                steps.insert(play_idx, download);
+            }
+            (None, None) => {
+                let id = ensure_search(steps, AgentStepKind::SearchYoutube, &title, "r1");
+                steps.push(AgentStep {
+                    kind: AgentStepKind::Download,
+                    from: id,
+                    kind_hint: PlanKind::Music,
+                    autoplay: wants_play_verb,
+                    ..Default::default()
+                });
+            }
+            (Some(download_idx), None) => {
+                if wants_play_verb {
+                    steps[download_idx].autoplay = true;
+                }
+            }
+        }
+    } else if wants_play
+        && !(wants_tidy && !wants_play_verb)
+        && !steps.iter().any(|step| step.kind == AgentStepKind::Play)
+    {
+        let has_download = steps.iter().any(|step| step.kind == AgentStepKind::Download);
+        if has_download {
+            if let Some(download) = steps.iter_mut().find(|step| step.kind == AgentStepKind::Download) {
+                download.autoplay = wants_play_verb;
+            }
+        } else if mood || wants_library {
+            let query = if request.trim().is_empty() {
+                title.clone()
+            } else {
+                request.trim().to_string()
+            };
+            let id = ensure_search(steps, AgentStepKind::SearchLibrary, &query, "r1");
+            steps.push(AgentStep {
+                kind: AgentStepKind::Play,
+                from: id,
+                ..Default::default()
+            });
+        } else {
+            steps.push(AgentStep {
+                kind: AgentStepKind::Play,
+                query: if title.is_empty() {
+                    request.trim().to_string()
+                } else {
+                    title.clone()
+                },
+                ..Default::default()
+            });
+        }
+    }
+
+    // Clean YouTube queries ("캐치캐치 받아줘" -> "캐치캐치").
+    for step in steps.iter_mut() {
+        if step.kind == AgentStepKind::SearchYoutube && !step.query.is_empty() {
+            let cleaned = extract_title(&step.query);
+            if !cleaned.is_empty() {
+                step.query = cleaned;
+            }
+        }
+    }
+
+    // Give every search step an id so download/play can reference it.
+    let mut counter = 0;
+    for step in steps.iter_mut() {
+        if matches!(
+            step.kind,
+            AgentStepKind::SearchYoutube | AgentStepKind::SearchLibrary
+        ) {
+            counter += 1;
+            if step.id.is_empty() {
+                step.id = format!("r{counter}");
+            }
+        }
+    }
+
+    // Fill in missing references (the model sometimes omits "from").
+    let search_ids: Vec<String> = steps
+        .iter()
+        .filter(|step| {
+            matches!(
+                step.kind,
+                AgentStepKind::SearchYoutube | AgentStepKind::SearchLibrary
+            )
+        })
+        .map(|step| step.id.clone())
+        .collect();
+    let last_search_id = search_ids.last().cloned();
+    for step in steps.iter_mut() {
+        if matches!(
+            step.kind,
+            AgentStepKind::Download | AgentStepKind::Play | AgentStepKind::QueueAdd
+        ) {
+            if step.from.is_empty() {
+                if let Some(id) = &last_search_id {
+                    step.from = id.clone();
+                } else if step.query.is_empty() && !title.is_empty() {
+                    step.query = title.clone();
+                }
+            } else if !search_ids.iter().any(|id| id == &step.from) {
+                if let Some(id) = &last_search_id {
+                    step.from = id.clone();
+                }
+            }
+        }
+    }
+
+    if wants_tidy && !steps.iter().any(|step| step.kind == AgentStepKind::Tidy) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Tidy,
+            ..Default::default()
+        });
+    }
+
+    if wants_auto && !steps.iter().any(|step| step.kind == AgentStepKind::AutoDj) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::AutoDj,
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    // A bare song title (no verb) should still do something: find it on
+    // YouTube and download it. This is what users type most often.
+    let looks_like_question = has(&["?", "뭐", "누구", "어떻", "알려", "언제", "왜"]);
+    let looks_like_greeting = has(&["안녕", "하이", "hello", "hi ", "고마워", "ㅋㅋ", "반가"]);
+    let looks_like_control = has(&[
+        "볼륨", "소리", "음량", "일시정지", "멈춰", "정지", "다음", "이전", "스킵",
+        "반복", "셔플", "설정", "켜줘", "꺼줘", "종료",
+    ]);
+    let has_action = steps.iter().any(|step| {
+        matches!(
+            step.kind,
+            AgentStepKind::Download
+                | AgentStepKind::Play
+                | AgentStepKind::Pause
+                | AgentStepKind::Resume
+                | AgentStepKind::Stop
+                | AgentStepKind::Next
+                | AgentStepKind::Previous
+                | AgentStepKind::Seek
+                | AgentStepKind::Volume
+                | AgentStepKind::QueueAdd
+                | AgentStepKind::QueueClear
+                | AgentStepKind::AutoDj
+                | AgentStepKind::Tidy
+                | AgentStepKind::Queue
+        )
+    });
+    if !has_action
+        && !wants_download
+        && !wants_play
+        && !wants_auto
+        && !wants_tidy
+        && !looks_like_question
+        && !looks_like_greeting
+        && !looks_like_control
+        && !mood
+        && !title.is_empty()
+    {
+        let id = ensure_search(steps, AgentStepKind::SearchYoutube, &title, "r1");
+        steps.push(AgentStep {
+            kind: AgentStepKind::Download,
+            from: id,
+            kind_hint: PlanKind::Music,
+            ..Default::default()
+        });
+    }
+}
+
+/// Make sure a search step with this query exists and return its id.
+fn ensure_search(
+    steps: &mut Vec<AgentStep>,
+    kind: AgentStepKind,
+    query: &str,
+    default_id: &str,
+) -> String {
+    if let Some(step) = steps
+        .iter()
+        .find(|step| step.kind == kind && step.query == query && !step.id.is_empty())
+    {
+        return step.id.clone();
+    }
+    let id = if steps.iter().any(|step| step.id == default_id) {
+        format!("r{}", steps.len() + 1)
+    } else {
+        default_id.to_string()
+    };
+    steps.push(AgentStep {
+        kind,
+        query: query.to_string(),
+        id: id.clone(),
+        ..Default::default()
+    });
+    id
+}
+
+/// Pull the song title out of a command ("프리텐더 받고 틀어줘" -> "프리텐더").
+pub fn extract_title(request: &str) -> String {
+    const PHRASES: &[&str] = &[
+        "받아서 틀어줘",
+        "받고 틀어줘",
+        "받아서 재생해줘",
+        "받고 재생해줘",
+        "다운로드하고 틀어줘",
+        "다운받고 틀어줘",
+        "다운로드해줘",
+        "다운로드",
+        "다운받아줘",
+        "다운받아",
+        "저장해줘",
+        "저장해",
+        "내려받아줘",
+        "받아줘",
+        "받아 줘",
+        "받으라고",
+        "받으래",
+        "틀어줘",
+        "틀어 줘",
+        "재생해줘",
+        "재생해",
+        "플레이해줘",
+        "플레이",
+        "들려줘",
+        "들려",
+        "찾아줘",
+        "골라줘",
+        "부탁해",
+        "부탁",
+        "해줘",
+        "해 줘",
+    ];
+
+    let mut text = request.to_string();
+    for phrase in PHRASES {
+        text = replace_ignore_case(&text, phrase, " ");
+    }
+
+    let cleaned: Vec<String> = text
+        .split_whitespace()
+        .map(|token| {
+            let token = token.trim_matches(|c: char| c.is_ascii_punctuation() || c == '…');
+            trim_particle(token).to_string()
+        })
+        .filter(|token| !token.is_empty())
+        .filter(|token| {
+            !matches!(
+                token.to_lowercase().as_str(),
+                "좀" | "그리고" | "the" | "a" | "me" | "please" | "download" | "play"
+            )
+        })
+        .collect();
+
+    let title = cleaned.join(" ").trim().to_string();
+    if title.is_empty() {
+        request.trim().to_string()
+    } else {
+        title
+    }
+}
+
+fn replace_ignore_case(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let lower_text = text.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let mut result = String::with_capacity(text.len());
+    let mut start = 0;
+    while let Some(offset) = lower_text[start..].find(&lower_needle) {
+        let found = start + offset;
+        result.push_str(&text[start..found]);
+        result.push_str(replacement);
+        start = found + needle.len();
+    }
+    result.push_str(&text[start..]);
+    result
+}
+
+fn trim_particle(token: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "으로", "에서", "부터", "까지", "를", "을", "은", "는", "이", "가", "도", "만",
+        "로", "에", "의",
+    ];
+    for suffix in SUFFIXES {
+        if token.len() > suffix.len() && token.ends_with(suffix) {
+            return &token[..token.len() - suffix.len()];
+        }
+    }
+    token
 }
 
 /// Parse the JSON answer of the assistant into a step list.
@@ -1136,12 +1533,23 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
             _ => PlanKind::Music,
         },
         limit: value.get("limit").and_then(|v| v.as_u64()).unwrap_or(3) as usize,
+        id: value
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
         from: value
             .get("from")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .trim()
             .to_string(),
+        autoplay: value
+            .get("autoplay")
+            .and_then(|v| v.as_bool())
+            .or_else(|| value.get("play").and_then(|v| v.as_bool()))
+            .unwrap_or(false),
         index: value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
         value: value
             .get("value")
@@ -1265,6 +1673,150 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].0, "C:/m/a.mp3");
         assert_eq!(tracks[0].1, "비 오는 날");
+    }
+
+    #[test]
+    fn parses_agent_ids_and_autoplay() {
+        let answer = r#"{"actions":[
+            {"type":"search_youtube","query":"Pretender","id":"r1"},
+            {"type":"download","from":"r1","autoplay":true}
+        ],"reply":"받아서 틀게요"}"#;
+        let (steps, reply) = parse_agent(answer);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].id, "r1");
+        assert_eq!(steps[0].query, "Pretender");
+        assert_eq!(steps[1].from, "r1");
+        assert!(steps[1].autoplay);
+        assert_eq!(reply, "받아서 틀게요");
+    }
+
+    #[test]
+    fn fallback_downloads_instead_of_only_searching_the_library() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::SearchLibrary,
+            query: "캐치캐치 받아줘".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("캐치캐치 받아줘", &mut steps);
+
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::SearchLibrary));
+        let search = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::SearchYoutube)
+            .expect("a YouTube search step");
+        assert_eq!(search.query, "캐치캐치");
+        assert_eq!(search.id, "r1");
+        let download = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::Download)
+            .expect("a download step");
+        assert_eq!(download.from, "r1");
+        assert!(!download.autoplay);
+    }
+
+    #[test]
+    fn fallback_autoplays_a_download_and_play_request() {
+        let mut steps = Vec::new();
+        apply_intent_fallback("프리텐더 받고 틀어줘", &mut steps);
+
+        let download = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::Download)
+            .expect("a download step");
+        assert!(download.autoplay);
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+    }
+
+    #[test]
+    fn fallback_turns_a_play_of_a_new_song_into_download_and_play() {
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "Pretender".into(),
+                id: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Play,
+                from: "r1".into(),
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback("프리텐더 받고 틀어줘", &mut steps);
+
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].kind, AgentStepKind::Download);
+        assert_eq!(steps[1].from, "r1");
+        assert!(steps[1].autoplay);
+    }
+
+    #[test]
+    fn fallback_builds_a_mood_queue() {
+        let mut steps = Vec::new();
+        apply_intent_fallback(
+            "기분 꿀꿀한데 신나는 노래 틀어줘 그리고 자동 추천으로 계속 틀어줘",
+            &mut steps,
+        );
+
+        assert!(steps.iter().any(|step| step.kind == AgentStepKind::SearchLibrary));
+        assert!(steps.iter().any(|step| step.kind == AgentStepKind::Play));
+        assert!(steps
+            .iter()
+            .any(|step| step.kind == AgentStepKind::AutoDj && step.enabled));
+    }
+
+    #[test]
+    fn fallback_links_a_download_without_a_reference() {
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "캐치캐치 받아줘".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback("캐치캐치 받아줘", &mut steps);
+
+        assert_eq!(steps[0].query, "캐치캐치");
+        assert_eq!(steps[0].id, "r1");
+        assert_eq!(steps[1].from, "r1");
+    }
+
+    #[test]
+    fn fallback_does_not_play_after_a_tidy_request() {
+        let mut steps = Vec::new();
+        apply_intent_fallback("노래 파일 정리해줘", &mut steps);
+
+        assert!(steps.iter().any(|step| step.kind == AgentStepKind::Tidy));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Download));
+    }
+
+    #[test]
+    fn fallback_acts_on_a_bare_title() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::SearchLibrary,
+            query: "캐치캐치".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("캐치캐치", &mut steps);
+
+        let search = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::SearchYoutube)
+            .expect("a YouTube search step");
+        assert_eq!(search.query, "캐치캐치");
+        assert!(steps.iter().any(|step| step.kind == AgentStepKind::Download));
+    }
+
+    #[test]
+    fn extract_title_strips_the_command() {
+        assert_eq!(extract_title("프리텐더 받고 틀어줘"), "프리텐더");
+        assert_eq!(extract_title("캐치캐치 받아줘"), "캐치캐치");
+        assert_eq!(extract_title("Pretender download"), "Pretender");
     }
 
     #[test]
