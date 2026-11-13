@@ -38,11 +38,16 @@ use ui::settings_tab::{SettingsAction, SettingsTabState, SettingsTabView};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    /// Chat with the AI DJ. This is the main screen.
+    Home,
     Player,
-    /// Chat + URL downloads in one screen.
-    Download,
+    /// URL / MP3 / video conversion and the job queue.
+    Downloader,
     Settings,
 }
+
+/// How many recently played tracks auto DJ must not repeat.
+const AUTO_DJ_NO_REPEAT: usize = 5;
 
 /// Messages produced by background workers.
 enum WorkerMessage {
@@ -93,6 +98,28 @@ fn normalize_title(title: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+/// Add a played track to the history (newest last, no duplicates, capped).
+fn remember_recent_play(recent: &mut Vec<String>, path: &str, max: usize) {
+    if path.is_empty() {
+        return;
+    }
+    recent.retain(|recent| recent != path);
+    recent.push(path.to_string());
+    if recent.len() > max {
+        let drop = recent.len() - max;
+        recent.drain(0..drop);
+    }
+}
+
+/// Paths auto DJ must avoid: the current track plus the last `window` plays.
+fn blocked_recent_paths(recent: &[String], current: &str, window: usize) -> Vec<String> {
+    let mut blocked: Vec<String> = recent.iter().rev().take(window).cloned().collect();
+    if !current.is_empty() {
+        blocked.push(current.to_string());
+    }
+    blocked
 }
 
 /// The YouTube video id of a watch URL.
@@ -162,6 +189,12 @@ struct YtMp3App {
     agent_autoplay_job: Option<usize>,
     /// Download jobs that should be added to the queue when they finish.
     agent_queue_jobs: HashMap<usize, String>,
+    /// Tracks that actually played recently (oldest first).
+    recent_plays: Vec<String>,
+    /// The track seen on the previous frame, used to detect track changes.
+    last_seen_path: String,
+    /// Whether the sidebar menu is expanded.
+    sidebar_open: bool,
     toast: Option<(String, bool, Instant)>,
 }
 
@@ -174,10 +207,13 @@ impl YtMp3App {
 
         // Allows starting on a specific tab (useful for testing / shortcuts).
         let tab = match std::env::var("Y2MP3_TAB").as_deref() {
-            Ok("convert") | Ok("ai") | Ok("download") => Tab::Download,
+            Ok("player") => Tab::Player,
+            Ok("convert") | Ok("downloader") | Ok("downloads") => Tab::Downloader,
             Ok("settings") => Tab::Settings,
-            _ => Tab::Player,
+            // "ai", "home", "chat", "download" and anything else start on Home.
+            _ => Tab::Home,
         };
+        let recent_plays = settings.recent_plays.clone();
 
         // Check the download tools before the settings are moved into the app.
         let tool_status = deps::status(&settings.ytdlp_path, &settings.ffmpeg_path);
@@ -210,6 +246,9 @@ impl YtMp3App {
             ai_busy_since: None,
             agent_autoplay_job: None,
             agent_queue_jobs: HashMap::new(),
+            recent_plays,
+            last_seen_path: String::new(),
+            sidebar_open: true,
             toast: None,
         };
 
@@ -626,34 +665,19 @@ impl YtMp3App {
                     }
                 }
                 WorkerMessage::NextTrack(path) => {
-                    // If the assistant could not pick (offline, quota), keep
-                    // the music going with another library track.
-                    let path = match path {
-                        Some(path) => path,
-                        None => {
-                            let current = self.player.current_path().to_string();
-                            let count = self.tracks.len();
-                            if count == 0 {
-                                continue;
-                            }
-                            let start = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs() as usize)
-                                .unwrap_or(0)
-                                % count;
-                            let mut picked = None;
-                            for offset in 0..count {
-                                let track = &self.tracks[(start + offset) % count];
-                                if track.path != current {
-                                    picked = Some(track.path.clone());
-                                    break;
-                                }
-                            }
-                            match picked {
-                                Some(path) => path,
-                                None => continue,
-                            }
-                        }
+                    // Never replay a track from the no-repeat window, even if
+                    // the assistant ignored the candidate list. If the
+                    // assistant could not pick (offline, quota), keep the
+                    // music going with another safe library track.
+                    let blocked = self.auto_dj_blocked_paths();
+                    let safe = path
+                        .filter(|path| {
+                            !blocked.contains(path)
+                                && self.tracks.iter().any(|track| &track.path == path)
+                        })
+                        .or_else(|| self.auto_dj_fallback_track().map(|track| track.path));
+                    let Some(path) = safe else {
+                        continue;
                     };
                     let Some(track) = self.tracks.iter().find(|t| t.path == path) else {
                         continue;
@@ -1195,12 +1219,14 @@ impl YtMp3App {
             && self.player.current_path().is_empty()
             && self.agent_autoplay_job.is_none()
         {
+            let blocked = self.auto_dj_blocked_paths();
             let track = self
                 .player_tab
                 .queue
-                .first()
+                .iter()
+                .find(|track| !blocked.contains(&track.path))
                 .cloned()
-                .or_else(|| self.tracks.first().cloned());
+                .or_else(|| self.auto_dj_fallback_track());
             if let Some(track) = track {
                 let _ = self.player.play_file(&track.path);
             }
@@ -1687,15 +1713,92 @@ impl YtMp3App {
         });
     }
 
+    /// Remember a track that started playing (newest last, no duplicates).
+    fn remember_play(&mut self, path: &str) {
+        // Keep enough history for the no-repeat window without growing forever.
+        remember_recent_play(&mut self.recent_plays, path, AUTO_DJ_NO_REPEAT * 6);
+    }
+
+    /// Record a track change. A track counts as played once it starts.
+    fn track_play_history(&mut self) {
+        let current = self.player.current_path().to_string();
+        if current == self.last_seen_path {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.last_seen_path, current.clone());
+        if !previous.is_empty() {
+            self.remember_play(&previous);
+        }
+        if !current.is_empty() {
+            self.remember_play(&current);
+        }
+    }
+
+    /// Paths auto DJ must avoid: the current track plus the last five plays.
+    fn auto_dj_blocked_paths(&self) -> Vec<String> {
+        blocked_recent_paths(
+            &self.recent_plays,
+            &self.player.current_path(),
+            AUTO_DJ_NO_REPEAT,
+        )
+    }
+
+    /// Pick a library track outside the no-repeat window (offline fallback).
+    fn auto_dj_fallback_track(&self) -> Option<library::Track> {
+        let blocked = self.auto_dj_blocked_paths();
+        let current = self.player.current_path().to_string();
+        let pick = |candidates: &[&library::Track]| -> Option<library::Track> {
+            if candidates.is_empty() {
+                return None;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as usize)
+                .unwrap_or(0);
+            Some(candidates[now % candidates.len()].clone())
+        };
+
+        let strict: Vec<&library::Track> = self
+            .tracks
+            .iter()
+            .filter(|track| !blocked.contains(&track.path))
+            .collect();
+        if let Some(track) = pick(&strict) {
+            return Some(track);
+        }
+        // A library smaller than the window: at least avoid the current track.
+        let relaxed: Vec<&library::Track> = self
+            .tracks
+            .iter()
+            .filter(|track| track.path != current)
+            .collect();
+        if let Some(track) = pick(&relaxed) {
+            return Some(track);
+        }
+        let all: Vec<&library::Track> = self.tracks.iter().collect();
+        pick(&all)
+    }
+
+    /// Keep the music going when the assistant is not available.
+    fn play_auto_dj_fallback(&mut self) {
+        if let Some(track) = self.auto_dj_fallback_track() {
+            if self.player.play_file(&track.path).is_ok() {
+                self.player_tab.status = format!("AI 없이 다음 곡: {}", track.title);
+            }
+        }
+    }
+
     /// Let the assistant pick the next song (auto DJ).
     fn start_auto_dj(&mut self) {
         // Auto DJ runs in its own thread: a chat request must not stop the
         // music. Without this the DJ would silently stop when the user is
         // talking to the assistant.
         let Some(account) = self.active_ai_account() else {
+            self.play_auto_dj_fallback();
             return;
         };
         let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            self.play_auto_dj_fallback();
             return;
         };
 
@@ -1704,32 +1807,41 @@ impl YtMp3App {
             account.model = providers::gemini::DEFAULT_MODEL.to_string();
         }
 
-        let recent: Vec<String> = self
-            .player_tab
-            .queue
+        // The no-repeat window is based on what actually played, not on the
+        // queue (the queue may be the whole library).
+        let recent_titles: Vec<String> = self
+            .recent_plays
             .iter()
             .rev()
-            .take(3)
-            .map(|track| track.title.clone())
+            .take(AUTO_DJ_NO_REPEAT)
+            .filter_map(|path| {
+                self.tracks
+                    .iter()
+                    .find(|track| &track.path == path)
+                    .map(|track| track.title.clone())
+            })
             .collect();
         let last = self.player.current_path().to_string();
-        // Do not pick the song that just ended (or an immediate repeat from
-        // the queue) when there is anything else in the library.
-        let recent_paths: Vec<String> = self
-            .player_tab
-            .queue
+        let last_title = self
+            .tracks
             .iter()
-            .rev()
-            .take(5)
-            .map(|track| track.path.clone())
-            .collect();
+            .find(|track| track.path == last)
+            .map(|track| track.title.clone())
+            .unwrap_or_else(|| {
+                last.rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let blocked = self.auto_dj_blocked_paths();
         let mut candidates: Vec<(String, String)> = self
             .tracks
             .iter()
-            .filter(|track| track.path != last && !recent_paths.contains(&track.path))
+            .filter(|track| !blocked.contains(&track.path))
             .map(|track| (track.path.clone(), track.title.clone()))
             .collect();
         if candidates.is_empty() {
+            // A library smaller than the window: at least avoid the current track.
             candidates = self
                 .tracks
                 .iter()
@@ -1744,14 +1856,18 @@ impl YtMp3App {
                 .map(|track| (track.path.clone(), track.title.clone()))
                 .collect();
         }
+        if candidates.is_empty() {
+            return;
+        }
 
         let request = format!(
-            "지금 마지막으로 들은 곡은 \"{last}\" 입니다. \
-             방금 들은 곡: {}. 이 흐름에 이어서 듣기 좋은 곡을 1곡만 골라주세요.",
-            if recent.is_empty() {
+            "지금 마지막으로 들은 곡은 \"{last_title}\" 입니다. \
+             최근에 들은 곡: {}. 이 곡들은 다시 고르지 마세요. \
+             이 흐름에 이어서 듣기 좋은 곡을 1곡만 골라주세요.",
+            if recent_titles.is_empty() {
                 "없음".to_string()
             } else {
-                recent.join(", ")
+                recent_titles.join(", ")
             }
         );
 
@@ -1940,6 +2056,7 @@ impl YtMp3App {
     }
 
     fn save(&mut self) {
+        self.settings.recent_plays = self.recent_plays.clone();
         let _ = self.settings.save();
     }
 
@@ -1958,6 +2075,8 @@ impl YtMp3App {
 
 #[cfg(test)]
 mod tests {
+    use super::{blocked_recent_paths, remember_recent_play};
+
     /// Full AI flow: search YouTube, let the provider pick a song, download it.
     ///
     /// Run with: `cargo test --release -- --ignored --nocapture`
@@ -2609,6 +2728,46 @@ mod tests {
     }
 
     #[test]
+    fn auto_dj_avoids_the_last_five_plays() {
+        let mut recent = Vec::new();
+        for i in 0..8 {
+            remember_recent_play(&mut recent, &format!("track{i}"), 30);
+        }
+        let blocked = blocked_recent_paths(&recent, "track8", 5);
+
+        // The current track and the last five plays are blocked.
+        for i in 3..8 {
+            assert!(
+                blocked.contains(&format!("track{i}")),
+                "track{i} must not repeat yet"
+            );
+        }
+        assert!(blocked.contains(&"track8".to_string()));
+        // Older plays are allowed again.
+        assert!(!blocked.contains(&"track2".to_string()));
+    }
+
+    #[test]
+    fn recent_plays_have_no_duplicates() {
+        let mut recent = Vec::new();
+        remember_recent_play(&mut recent, "a", 30);
+        remember_recent_play(&mut recent, "b", 30);
+        remember_recent_play(&mut recent, "a", 30);
+        assert_eq!(recent, vec!["b".to_string(), "a".to_string()]);
+    }
+
+    #[test]
+    fn recent_plays_are_capped() {
+        let mut recent = Vec::new();
+        for i in 0..40 {
+            remember_recent_play(&mut recent, &format!("t{i}"), 30);
+        }
+        assert_eq!(recent.len(), 30);
+        assert_eq!(recent.first().unwrap(), "t10");
+        assert_eq!(recent.last().unwrap(), "t39");
+    }
+
+    #[test]
     fn codex_usage_payload_is_parsed() {
         // Real payload shape returned by chatgpt.com/backend-api/codex/usage
         let payload = serde_json::json!({
@@ -2674,6 +2833,8 @@ fn format_usage(info: &providers::UsageInfo) -> String {
 impl eframe::App for YtMp3App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.tick();
+        // Remember what actually played so auto DJ can avoid repeats.
+        self.track_play_history();
         self.poll_workers();
         self.poll_login();
         self.refresh_expiring_tokens();
@@ -2704,28 +2865,102 @@ impl eframe::App for YtMp3App {
         // Background work is polled from a timer so the UI stays responsive.
         ctx.request_repaint_after(Duration::from_millis(200));
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("YT MP3");
-                ui.separator();
-                // Tabs wrap when the window is narrow instead of overflowing.
-                ui.horizontal_wrapped(|ui| {
-                    let tabs = [
-                        (Tab::Player, "♪ 플레이어"),
-                        (Tab::Download, "↓ 다운로드"),
-                        (Tab::Settings, "⚙ 설정"),
+        // A collapsible sidebar is the main navigation. When it is closed a
+        // compact top bar keeps the toggle and the current screen visible.
+        let mut sidebar_toggle: Option<bool> = None;
+        if self.sidebar_open {
+            egui::SidePanel::left("sidebar")
+                .resizable(false)
+                .exact_width(190.0)
+                .show(ctx, |ui| {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("YT MP3").heading());
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .small_button("«")
+                                    .on_hover_text("사이드바 접기")
+                                    .clicked()
+                                {
+                                    sidebar_toggle = Some(false);
+                                }
+                            },
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new("AI Music Player")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    let items = [
+                        (Tab::Home, "Chat", "AI DJ와 대화 (Home)"),
+                        (Tab::Player, "Player", "플레이어와 라이브러리"),
+                        (Tab::Downloader, "Downloader", "MP3 · 동영상 변환과 작업 큐"),
+                        (Tab::Settings, "Settings", "계정과 앱 설정"),
                     ];
-                    for (tab, label) in tabs {
-                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                    for (tab, label, hint) in items {
+                        let selected = self.tab == tab;
+                        let text = if selected {
+                            egui::RichText::new(label).strong().size(15.0)
+                        } else {
+                            egui::RichText::new(label).size(15.0)
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 34.0],
+                                egui::SelectableLabel::new(selected, text),
+                            )
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
                             self.tab = tab;
                         }
+                        ui.add_space(2.0);
                     }
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "v{}",
+                                self.update_state.current_version
+                            ))
+                            .small()
+                            .color(egui::Color32::GRAY),
+                        );
+                    });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("v{}", self.update_state.current_version));
+        } else {
+            egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("☰")
+                        .on_hover_text("사이드바 열기")
+                        .clicked()
+                    {
+                        sidebar_toggle = Some(true);
+                    }
+                    ui.heading(match self.tab {
+                        Tab::Home => "Home",
+                        Tab::Player => "Player",
+                        Tab::Downloader => "Downloader",
+                        Tab::Settings => "Settings",
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("v{}", self.update_state.current_version));
+                    });
                 });
             });
-        });
+        }
+        if let Some(open) = sidebar_toggle {
+            self.sidebar_open = open;
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Player => {
@@ -2744,8 +2979,19 @@ impl eframe::App for YtMp3App {
                 };
                 view.show(ui);
             }
-            Tab::Download => {
-                // ---- AI chat (top) -------------------------------------
+            Tab::Home => {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Home");
+                    ui.label(
+                        egui::RichText::new("AI DJ와 대화하듯 음악을 찾고, 받고, 틀어보세요.")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                // ---- AI chat (the main experience) ---------------------
                 let accounts = self
                     .settings
                     .accounts
@@ -2828,9 +3074,22 @@ impl eframe::App for YtMp3App {
                     }
                 }
 
+            }
+            Tab::Downloader => {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Downloader");
+                    ui.label(
+                        egui::RichText::new(
+                            "URL을 붙여넣어 MP3 · 동영상으로 저장하고 작업 큐를 확인하세요.",
+                        )
+                        .small()
+                        .color(egui::Color32::GRAY),
+                    );
+                });
+                ui.add_space(4.0);
                 ui.separator();
 
-                // ---- URL downloads (bottom) ----------------------------
                 let deps_ready = self.deps_ready();
                 let mut view = ConvertTabView {
                     state: &mut self.convert_tab,
@@ -2963,6 +3222,7 @@ impl eframe::App for YtMp3App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.settings.volume = self.player.volume();
         self.settings.last_track_path = self.player.current_path().to_string();
+        self.settings.recent_plays = self.recent_plays.clone();
         let _ = self.settings.save();
     }
 }

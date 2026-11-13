@@ -250,8 +250,9 @@ impl PlayerTabView<'_> {
         let mut seek_requested: Option<std::time::Duration> = None;
 
         // Transport row: buttons first (left aligned) so they never get
-        // pushed out of the window when the text is long.
-        ui.horizontal(|ui| {
+        // pushed out of the window when the text is long. Wrapped so the
+        // seek slider moves to the next line in a narrow window (sidebar).
+        ui.horizontal_wrapped(|ui| {
             if ui.button("▶▶").clicked() {
                 self.play_next();
             }
@@ -277,8 +278,8 @@ impl PlayerTabView<'_> {
             ui.label(format_time(duration));
         });
 
-        // Volume + modes row.
-        ui.horizontal_wrapped(|ui| {
+        // Volume row.
+        ui.horizontal(|ui| {
             ui.label("🔈");
             let mut volume = self.player.volume();
             if ui
@@ -287,7 +288,10 @@ impl PlayerTabView<'_> {
             {
                 self.player.set_volume(volume);
             }
+        });
 
+        // Modes row (wraps in narrow windows).
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_label("재생 순서")
                 .selected_text(match self.player.order_mode() {
                     OrderMode::Normal => "순서대로",

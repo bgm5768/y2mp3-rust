@@ -77,6 +77,8 @@ pub struct Settings {
     pub repeat_mode: String,
     pub last_track_path: String,
     pub last_position: f64,
+    /// Recently played tracks (oldest first). Auto DJ avoids the last few.
+    pub recent_plays: Vec<String>,
     pub auto_update_enabled: bool,
     pub last_update_check_at: u64,
     pub applied_update_version: String,
@@ -102,6 +104,7 @@ impl Default for Settings {
             repeat_mode: "stop-current".into(),
             last_track_path: String::new(),
             last_position: 0.0,
+            recent_plays: Vec::new(),
             auto_update_enabled: true,
             last_update_check_at: 0,
             applied_update_version: String::new(),

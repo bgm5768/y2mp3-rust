@@ -1,4 +1,4 @@
-//! AI downloader tab: a chat that turns a request into downloads.
+//! Home tab: a chat with the AI DJ that controls the player and downloads.
 
 use egui::RichText;
 
@@ -87,7 +87,8 @@ pub struct AiTabView<'a> {
 }
 
 /// Example requests shown when the conversation is still empty.
-const EXAMPLES: [&str; 3] = [
+const EXAMPLES: [&str; 4] = [
+    "조용한 카페 분위기로 계속 틀어줘",
     "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.",
     "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘",
     "내 음악 파일 이름이랑 태그 정리하고 장르별로 분류해줘",
@@ -147,11 +148,9 @@ impl AiTabView<'_> {
             ui.separator();
         }
 
-        // The chat fills the window, the input stays at the bottom and the
-        // URL section below still has room.
-        let input_height = 74.0;
-        let url_section = 170.0;
-        let chat_height = (ui.available_height() - input_height - url_section).max(80.0);
+        // The conversation fills the screen; only the input area is reserved.
+        let input_height = 118.0;
+        let chat_height = (ui.available_height() - input_height).max(80.0);
 
         egui::ScrollArea::vertical()
             .id_salt("ai-chat")
@@ -159,8 +158,17 @@ impl AiTabView<'_> {
             .max_height(chat_height)
             .show(ui, |ui| {
                 if self.state.messages.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("무엇을 들려드릴까요?").heading());
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("예시")
+                        RichText::new("곡 이름, 분위기, 다운로드, 파일 정리까지 문장으로 말해보세요.")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("이렇게 말해보세요")
                             .small()
                             .color(egui::Color32::GRAY),
                     );
@@ -261,16 +269,19 @@ impl AiTabView<'_> {
                 short = short.replace(" · ", " ");
                 short.trim().to_string()
             });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(self.state.status.clone()).small());
-            if let Some(usage) = usage {
-                ui.label(
+        ui.add(
+            egui::Label::new(RichText::new(self.state.status.clone()).small()).wrap(),
+        );
+        if let Some(usage) = usage {
+            ui.add(
+                egui::Label::new(
                     RichText::new(format!("사용량 · {usage}"))
                         .small()
                         .color(egui::Color32::GRAY),
-                );
-            }
-        });
+                )
+                .wrap(),
+            );
+        }
 
         // A clean-up plan waits for the user's confirmation.
         if !self.state.pending_tidy.is_empty() {
