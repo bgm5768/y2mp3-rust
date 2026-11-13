@@ -1071,7 +1071,7 @@ pub fn plan_agent(
 도구:
 - search_youtube: {{"type":"search_youtube","query":"곡 제목이나 검색어","limit":3,"id":"r1"}}
 - search_library: {{"type":"search_library","query":"검색어","id":"r1"}}
-- download:       {{"type":"download","from":"r1","index":0,"kind":"music","autoplay":true}}  (kind: music|video)
+- download:       {{"type":"download","from":"r1","index":0,"kind":"music","autoplay":false}}  (autoplay:true only for "받고 틀어줘")
 - play:           {{"type":"play","from":"r1","index":0}} 또는 {{"type":"play","query":"곡 제목"}}
 - pause / resume / stop / next / previous
 - seek:           {{"type":"seek","seconds":30}}
@@ -1092,7 +1092,11 @@ pub fn plan_agent(
 6. "계속 / 자동 추천 / 알아서" 는 auto_dj on.
 7. 검색 결과를 이어 쓸 때는 search 단계의 "id"와 같은 값을 download/play의 "from"에 넣으세요.
 8. 인사나 질문("뭐 들어?", "지금 뭐야?")이면 actions는 빈 배열, 질문이면 now_playing만.
-9. reply에는 사용자에게 할 짧은 말. 반드시 JSON만:
+9. "2곡 / 5개"처럼 여러 곡을 받을 때는 download 단계를 여러 개 만들고 "index"를 0,1,2...로 다르게 하세요.
+10. "큐에 넣어줘 / 재생목록 / 플레이리스트"는 queue_add 또는 queue_build 입니다. play가 아닙니다.
+11. "지금 곡 / 이 곡 / 현재 곡"은 play에 query를 넣지 말고 그대로 play 하세요.
+12. "정리하지 마 / 받지 마 / 틀지 마" 같은 부정문이면 그 작업은 하지 마세요.
+13. reply에는 사용자에게 할 짧은 말. 반드시 JSON만:
 {{"actions":[...],"reply":"..."}}"#
     );
 
@@ -1119,16 +1123,50 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
     let lower = request.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
 
-    let wants_download = has(&[
-        "받아", "받고", "받기", "받으", "다운", "저장", "내려받", "download", "mp3",
-        "mp4",
+    // Negations must win over the verb they negate.
+    let download_negated = has(&[
+        "받지 마",
+        "받지 말",
+        "다운받지 마",
+        "다운받지 말",
+        "다운로드하지 마",
+        "다운로드하지 말",
+        "저장하지 마",
+        "저장하지 말",
+        "내려받지 마",
+        "내려받지 말",
     ]);
+    let tidy_negated = has(&[
+        "정리하지 마",
+        "정리하지 말",
+        "정리 말",
+        "태그하지 마",
+        "태그하지 말",
+        "건드리지 마",
+        "건드리지 말",
+        "변경하지 마",
+        "변경하지 말",
+        "옮기지 마",
+        "옮기지 말",
+    ]);
+
+    let wants_download = !download_negated
+        && has(&[
+            "받아", "받고", "받기", "받으", "다운", "저장", "내려받", "download", "mp3",
+            "mp4",
+        ]);
     let wants_play = has(&[
         "틀어", "재생", "플레이", "들려", "play", "노래", "음악",
     ]);
     // An explicit play command ("틀어줘") as opposed to just mentioning a song.
     let wants_play_verb = has(&["틀어", "재생", "플레이", "들려", "play"]);
-    let wants_tidy = has(&["정리", "태그", "중복", "rename", "tidy"]);
+    let wants_tidy = !tidy_negated && has(&["정리", "태그", "중복", "rename", "tidy"]);
+    let looks_like_question = has(&["?", "뭐", "누구", "어떻", "알려", "언제", "왜", "무슨"]);
+    let looks_like_greeting = has(&["안녕", "하이", "hello", "hi ", "고마워", "ㅋㅋ", "반가"]);
+    let looks_like_control = has(&[
+        "볼륨", "소리", "음량", "일시정지", "멈춰", "정지", "다음", "이전", "스킵",
+        "반복", "셔플", "설정", "켜줘", "꺼줘", "종료",
+    ]);
     let wants_auto = has(&[
         "자동 추천",
         "자동추천",
@@ -1150,6 +1188,7 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         "저장된",
         "보관",
     ]);
+    let wants_queue = has(&["큐", "queue", "재생목록", "플레이리스트", "playlist"]);
     let mood = has(&[
         "기분", "분위기", "신나는", "슬픈", "우울", "꿀꿀", "잔잔", "행복", "출근",
         "퇴근", "공부", "카페", "드라이브", "운동", "새벽", "밤에", "비 오는", "힙한",
@@ -1215,7 +1254,10 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             }
         }
     } else if wants_play
+        && (wants_play_verb
+            || (!looks_like_question && !looks_like_greeting && !looks_like_control))
         && !(wants_tidy && !wants_play_verb)
+        && !(wants_queue && !wants_play_verb)
         && !steps.iter().any(|step| step.kind == AgentStepKind::Play)
     {
         let has_download = steps.iter().any(|step| step.kind == AgentStepKind::Download);
@@ -1224,12 +1266,25 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 download.autoplay = wants_play_verb;
             }
         } else if mood || wants_library {
-            let query = if request.trim().is_empty() {
-                title.clone()
+            // Reuse a search the model already planned instead of searching
+            // the full sentence a second time.
+            let next_id = format!("r{}", steps.len() + 1);
+            let id = if let Some(step) = steps
+                .iter_mut()
+                .find(|step| step.kind == AgentStepKind::SearchLibrary)
+            {
+                if step.id.is_empty() {
+                    step.id = next_id;
+                }
+                step.id.clone()
             } else {
-                request.trim().to_string()
+                let query = if request.trim().is_empty() {
+                    title.clone()
+                } else {
+                    request.trim().to_string()
+                };
+                ensure_search(steps, AgentStepKind::SearchLibrary, &query, "r1")
             };
-            let id = ensure_search(steps, AgentStepKind::SearchLibrary, &query, "r1");
             steps.push(AgentStep {
                 kind: AgentStepKind::Play,
                 from: id,
@@ -1246,6 +1301,21 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 ..Default::default()
             });
         }
+    }
+
+    // "큐에 넣어줘" means build a queue, not just play one song.
+    if wants_queue && !wants_auto {
+        steps.retain(|step| step.kind != AgentStepKind::AutoDj);
+    }
+    if wants_queue
+        && !steps
+            .iter()
+            .any(|step| matches!(step.kind, AgentStepKind::Queue | AgentStepKind::QueueAdd))
+    {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Queue,
+            ..Default::default()
+        });
     }
 
     // Clean YouTube queries ("캐치캐치 받아줘" -> "캐치캐치").
@@ -1269,6 +1339,22 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             if step.id.is_empty() {
                 step.id = format!("r{counter}");
             }
+        }
+    }
+
+    // Multiple downloads/queue adds from the same search must use different
+    // results (otherwise "2곡" downloads the same song twice).
+    let mut used_indices: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for step in steps.iter_mut() {
+        if matches!(step.kind, AgentStepKind::Download | AgentStepKind::QueueAdd)
+            && !step.from.is_empty()
+        {
+            let next = used_indices.entry(step.from.clone()).or_insert(0);
+            if step.index == 0 && *next > 0 {
+                step.index = *next;
+            }
+            *next += 1;
         }
     }
 
@@ -1320,12 +1406,6 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
 
     // A bare song title (no verb) should still do something: find it on
     // YouTube and download it. This is what users type most often.
-    let looks_like_question = has(&["?", "뭐", "누구", "어떻", "알려", "언제", "왜"]);
-    let looks_like_greeting = has(&["안녕", "하이", "hello", "hi ", "고마워", "ㅋㅋ", "반가"]);
-    let looks_like_control = has(&[
-        "볼륨", "소리", "음량", "일시정지", "멈춰", "정지", "다음", "이전", "스킵",
-        "반복", "셔플", "설정", "켜줘", "꺼줘", "종료",
-    ]);
     let has_action = steps.iter().any(|step| {
         matches!(
             step.kind,
@@ -1350,6 +1430,8 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         && !wants_play
         && !wants_auto
         && !wants_tidy
+        && !download_negated
+        && !tidy_negated
         && !looks_like_question
         && !looks_like_greeting
         && !looks_like_control
@@ -1793,6 +1875,116 @@ mod tests {
         assert!(steps.iter().any(|step| step.kind == AgentStepKind::Tidy));
         assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
         assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Download));
+    }
+
+    #[test]
+    fn fallback_builds_a_queue_instead_of_playing() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::SearchLibrary,
+            query: "운동 신나는".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback(
+            "운동할 때 듣기 좋은 신나는 노래 5개 큐에 넣어줘",
+            &mut steps,
+        );
+
+        assert!(steps
+            .iter()
+            .any(|step| step.kind == AgentStepKind::Queue));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::AutoDj));
+    }
+
+    #[test]
+    fn fallback_gives_repeated_downloads_distinct_indices() {
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "인기 JPOP".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                from: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                from: "r1".into(),
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback("2곡만 찾아서 받아줘", &mut steps);
+
+        let indices: Vec<usize> = steps
+            .iter()
+            .filter(|step| step.kind == AgentStepKind::Download)
+            .map(|step| step.index)
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn fallback_reuses_the_existing_library_search() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::SearchLibrary,
+            query: "조용한 카페".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("조용한 카페 분위기로 계속 틀어줘", &mut steps);
+
+        let searches: Vec<&AgentStep> = steps
+            .iter()
+            .filter(|step| step.kind == AgentStepKind::SearchLibrary)
+            .collect();
+        assert_eq!(searches.len(), 1);
+        let play = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::Play)
+            .expect("a play step");
+        assert_eq!(play.from, searches[0].id);
+        assert!(!play.from.is_empty());
+    }
+
+    #[test]
+    fn fallback_does_not_act_on_a_question() {
+        for request in ["방금 그 노래 뭐야?", "지금 뭐 들어?", "무슨 노래야"] {
+            let mut steps = Vec::new();
+            apply_intent_fallback(request, &mut steps);
+            assert!(
+                !steps.iter().any(|step| step.kind == AgentStepKind::Play),
+                "a question must not start playback: {request}"
+            );
+            assert!(
+                !steps.iter().any(|step| step.kind == AgentStepKind::Download),
+                "a question must not download: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_does_not_play_for_a_control_command() {
+        let mut steps = Vec::new();
+        apply_intent_fallback("다음 노래", &mut steps);
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+
+        let mut steps = Vec::new();
+        apply_intent_fallback("볼륨 줄여줘", &mut steps);
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+    }
+
+    #[test]
+    fn fallback_respects_negation() {
+        let mut steps = Vec::new();
+        apply_intent_fallback("정리하지 말고 그냥 지금 곡 틀어줘", &mut steps);
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Tidy));
+        assert!(steps.iter().any(|step| step.kind == AgentStepKind::Play));
+
+        let mut steps = Vec::new();
+        apply_intent_fallback("받지 마", &mut steps);
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Download));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::SearchYoutube));
     }
 
     #[test]

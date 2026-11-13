@@ -1107,19 +1107,6 @@ impl YtMp3App {
                 providers::AgentStepKind::AutoDj => {
                     self.player_tab.auto_dj = step.enabled;
                     if step.enabled {
-                        // If nothing is playing yet, start the first song so
-                        // the DJ has a flow to continue from.
-                        if self.player.current_path().is_empty() {
-                            let track = self
-                                .player_tab
-                                .queue
-                                .first()
-                                .cloned()
-                                .or_else(|| self.tracks.first().cloned());
-                            if let Some(track) = track {
-                                let _ = self.player.play_file(&track.path);
-                            }
-                        }
                         results.push("자동 DJ 모드를 켰습니다. 곡이 끝나면 AI가 다음 곡을 고릅니다.".into());
                     } else {
                         results.push("자동 DJ 모드를 껐습니다.".into());
@@ -1199,6 +1186,23 @@ impl YtMp3App {
                     results.push(self.library_summary());
                 }
                 providers::AgentStepKind::None => {}
+            }
+        }
+
+        // Auto DJ with nothing playing: start a song after all steps have run,
+        // so a play or download step is never preempted.
+        if self.player_tab.auto_dj
+            && self.player.current_path().is_empty()
+            && self.agent_autoplay_job.is_none()
+        {
+            let track = self
+                .player_tab
+                .queue
+                .first()
+                .cloned()
+                .or_else(|| self.tracks.first().cloned());
+            if let Some(track) = track {
+                let _ = self.player.play_file(&track.path);
             }
         }
 
@@ -1295,6 +1299,12 @@ impl YtMp3App {
         step: &providers::AgentStep,
         autoplay: bool,
     ) -> Result<usize, String> {
+        // Never queue the same URL twice while it is still downloading.
+        if self.jobs.iter().any(|job| {
+            job.url == url && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
+        }) {
+            return Err(format!("이미 다운로드 중입니다: {title}"));
+        }
         let ytdlp = converter::ytdlp_path("")
             .ok_or_else(|| "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string())?;
         let ffmpeg = converter::ffmpeg_path("");
@@ -1398,6 +1408,35 @@ impl YtMp3App {
         step: &providers::AgentStep,
         context: &mut HashMap<String, Vec<(String, String)>>,
     ) -> String {
+        // "지금 곡 / 이 곡" refers to the current track, not a new search.
+        let self_reference = [
+            "지금 곡",
+            "지금곡",
+            "현재 곡",
+            "현재곡",
+            "이 곡",
+            "이곡",
+            "듣고 있는",
+            "재생 중인",
+            "방금 그 곡",
+        ];
+        let wants_current = self_reference
+            .iter()
+            .any(|word| step.query.contains(word))
+            || (step.query.is_empty() && step.from.is_empty() && step.path.is_empty());
+        if wants_current {
+            let current = self.player.current_path().to_string();
+            if !current.is_empty() {
+                let title = current
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&current)
+                    .to_string();
+                return self.play_local_agent_file(&current, &title);
+            }
+            return "재생 중인 곡이 없습니다. 먼저 곡을 골라주세요.".to_string();
+        }
+
         let (target, title) = match self.agent_resolve(step, context) {
             Ok(found) => found,
             Err(e) => return e,
@@ -2440,6 +2479,132 @@ mod tests {
         assert!(
             steps.iter().any(|s| s.kind == crate::providers::AgentStepKind::Download),
             "a download request must produce a download step"
+        );
+    }
+
+    /// Natural-language variations that do not use the exact example phrases.
+    #[test]
+    #[ignore = "requires network access and a signed-in provider"]
+    fn ai_agent_understands_varied_phrasing() {
+        let settings = crate::settings::Settings::load();
+        let Some(mut account) = settings
+            .default_account()
+            .filter(|a| a.is_logged_in())
+            .cloned()
+            .or_else(|| settings.accounts.iter().find(|a| a.is_logged_in()).cloned())
+        else {
+            panic!("no signed-in account found");
+        };
+        let Some(kind) = crate::providers::ProviderKind::from_slug(&account.kind) else {
+            panic!("unknown provider kind");
+        };
+        if account.expires_at <= crate::providers::gemini::now_secs() + 120 {
+            crate::providers::refresh_token(kind, &mut account);
+        }
+        if account.kind == "gemini" {
+            account.model = crate::providers::gemini::DEFAULT_MODEL.to_string();
+        }
+
+        let summary = "총 40곡, 폴더: AI, JPOP, ZARD, ...";
+        let now_playing = "재생 중인 곡 없음";
+        let prompts = [
+            "지금 듣는 거 볼륨 좀 줄이고 30초 뒤로 돌려줘",
+            "이 곡 별로야 다음 곡",
+            "방금 그 노래 뭐야?",
+            "조용한 카페 분위기로 계속 틀어줘",
+            "운동할 때 듣기 좋은 신나는 노래 5개 큐에 넣어줘",
+            "어제 라디오에서 들은 잔잔한 여자 발라드 틀어줘",
+            "프리텐더 말고 다른 일본 노래 받아줘",
+            "정리하지 말고 그냥 지금 곡 틀어줘",
+            "2곡만 찾아서 받아줘",
+        ];
+
+        let mut results: std::collections::HashMap<&str, Vec<crate::providers::AgentStep>> =
+            std::collections::HashMap::new();
+        for prompt in prompts {
+            let (steps, reply, ..) = crate::providers::plan_agent(
+                kind,
+                &account,
+                prompt,
+                summary,
+                now_playing,
+            )
+            .expect("the assistant did not plan anything");
+            println!("\n[{prompt}]");
+            println!("  reply: {reply}");
+            for step in &steps {
+                println!(
+                    "  - {:?} query={:?} from={:?} index={} autoplay={}",
+                    step.kind, step.query, step.from, step.index, step.autoplay
+                );
+            }
+            results.insert(prompt, steps);
+        }
+
+        let steps_for = |prompt: &str| -> &Vec<crate::providers::AgentStep> {
+            results.get(prompt).expect("prompt was planned")
+        };
+
+        // Clear control commands must not turn into playback.
+        let steps = steps_for("지금 듣는 거 볼륨 좀 줄이고 30초 뒤로 돌려줘");
+        assert!(steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::Volume));
+        assert!(steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::Seek));
+
+        let steps = steps_for("이 곡 별로야 다음 곡");
+        assert!(steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::Next));
+
+        let steps = steps_for("방금 그 노래 뭐야?");
+        assert!(!steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::Play));
+        assert!(!steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::Download));
+
+        let steps = steps_for("조용한 카페 분위기로 계속 틀어줘");
+        assert!(steps
+            .iter()
+            .any(|s| s.kind == crate::providers::AgentStepKind::AutoDj));
+
+        let steps = steps_for("운동할 때 듣기 좋은 신나는 노래 5개 큐에 넣어줘");
+        let queue_adds: Vec<&crate::providers::AgentStep> = steps
+            .iter()
+            .filter(|s| s.kind == crate::providers::AgentStepKind::QueueAdd)
+            .collect();
+        assert!(
+            !queue_adds.is_empty()
+                || steps
+                    .iter()
+                    .any(|s| s.kind == crate::providers::AgentStepKind::Queue)
+        );
+        let mut indices: Vec<usize> = queue_adds.iter().map(|s| s.index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(
+            indices.len(),
+            queue_adds.len(),
+            "queue adds must use distinct indices"
+        );
+
+        let steps = steps_for("2곡만 찾아서 받아줘");
+        let downloads: Vec<&crate::providers::AgentStep> = steps
+            .iter()
+            .filter(|s| s.kind == crate::providers::AgentStepKind::Download)
+            .collect();
+        assert!(!downloads.is_empty(), "expected a download");
+        let mut indices: Vec<usize> = downloads.iter().map(|s| s.index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(
+            indices.len(),
+            downloads.len(),
+            "downloads must use distinct indices"
         );
     }
 
