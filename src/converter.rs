@@ -490,15 +490,18 @@ fn run_ytdlp(
                 let _ = child.kill();
                 return Err(DownloadFailure::Cancelled);
             }
-            let (percent, eta) = parse_progress(&line);
-            let _ = tx.send(QueueEvent {
-                id,
-                status: JobStatus::Running,
-                percent,
-                eta,
-                title: String::new(),
-                file_path: String::new(),
-            });
+            // Only real progress lines may update the bar. Metadata lines
+            // (e.g. "[youtube] Extracting URL") must not reset it to 0%.
+            if let Some((percent, eta)) = parse_progress(&line) {
+                let _ = tx.send(QueueEvent {
+                    id,
+                    status: JobStatus::Running,
+                    percent,
+                    eta,
+                    title: String::new(),
+                    file_path: String::new(),
+                });
+            }
         }
     }
 
@@ -618,20 +621,36 @@ fn find_latest_output(dir: &Path) -> String {
 }
 
 /// Parse a yt-dlp progress line into (percent, eta).
-pub fn parse_progress(line: &str) -> (f32, String) {
-    if let Some(idx) = line.find('%') {
-        if let Some(start) = line[..idx].rfind(|c: char| c.is_ascii_digit()) {
-            if let Ok(value) = line[start..idx].parse::<f32>() {
-                let eta = line
-                    .split_whitespace()
-                    .find(|t| t.contains("ETA"))
-                    .map(|t| t.trim_start_matches("ETA").trim().to_string())
-                    .unwrap_or_default();
-                return (value.clamp(0.0, 100.0), eta);
-            }
-        }
+///
+/// A line looks like:
+/// `[download]  45.3% of  3.29MiB at  1.20MiB/s ETA 00:12`
+/// and yt-dlp pads the number, so the whole numeric token before `%` must be
+/// read (not just its last digit).
+pub fn parse_progress(line: &str) -> Option<(f32, String)> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("[download]") {
+        return None;
     }
-    (0.0, String::new())
+    let idx = line.find('%')?;
+    let prefix = &line[..idx];
+    let start = prefix
+        .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let value = prefix[start..].trim().parse::<f32>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let eta = tokens
+        .iter()
+        .position(|token| *token == "ETA")
+        .and_then(|index| tokens.get(index + 1))
+        .filter(|eta| !eta.eq_ignore_ascii_case("unknown"))
+        .map(|eta| eta.to_string())
+        .unwrap_or_default();
+    Some((value.clamp(0.0, 100.0), eta))
 }
 
 /// Receive queue events in the UI thread.
@@ -643,6 +662,29 @@ pub fn spawn_queue() -> (Sender<QueueEvent>, Receiver<QueueEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_whole_progress_percentage() {
+        let line = "[download]  45.3% of  3.29MiB at  1.20MiB/s ETA 00:12";
+        let (percent, eta) = parse_progress(line).expect("progress line");
+        assert!((percent - 45.3).abs() < 0.01, "percent was {percent}");
+        assert_eq!(eta, "00:12");
+    }
+
+    #[test]
+    fn parses_finished_download() {
+        let line = "[download] 100% of    3.29MiB in 00:05";
+        let (percent, eta) = parse_progress(line).expect("progress line");
+        assert_eq!(percent, 100.0);
+        assert!(eta.is_empty());
+    }
+
+    #[test]
+    fn ignores_non_progress_output() {
+        assert!(parse_progress("[youtube] Extracting URL").is_none());
+        assert!(parse_progress("[download] Destination: song.mp3").is_none());
+        assert!(parse_progress("[info] 100% useless").is_none());
+    }
 
     #[test]
     #[cfg(windows)]
@@ -696,6 +738,7 @@ mod tests {
         );
 
         let mut finished = false;
+        let mut max_progress = 0.0f32;
         while let Ok(event) = rx.recv_timeout(std::time::Duration::from_secs(240)) {
             match event.status {
                 JobStatus::Done => {
@@ -703,11 +746,18 @@ mod tests {
                     println!("done: {}", event.file_path);
                 }
                 JobStatus::Error(error) => panic!("download failed: {error}"),
+                JobStatus::Running => {
+                    max_progress = max_progress.max(event.percent);
+                }
                 _ => {}
             }
         }
 
         assert!(finished, "the job never finished");
+        assert!(
+            max_progress > 1.0,
+            "no download progress was reported (max {max_progress}%)"
+        );
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert!(!files.is_empty(), "no file was written");
         let size = files[0].metadata().unwrap().len();

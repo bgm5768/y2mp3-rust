@@ -44,10 +44,17 @@ pub struct AiTabState {
     pub last_picked: String,
     /// The conversation with the assistant.
     pub messages: Vec<ChatMessage>,
-    /// Skip songs that are already in the music folder.
-    pub skip_duplicates: bool,
     /// A library clean-up plan waiting for the user's confirmation.
     pub pending_tidy: Vec<crate::providers::FilePlan>,
+}
+
+/// A chat-triggered download that is still running.
+#[derive(Debug, Clone)]
+pub struct DownloadActivity {
+    pub title: String,
+    pub percent: f32,
+    /// Number of downloads that are still active.
+    pub count: usize,
 }
 
 impl Default for AiTabState {
@@ -61,7 +68,6 @@ impl Default for AiTabState {
             busy: false,
             last_picked: String::new(),
             messages: Vec::new(),
-            skip_duplicates: true,
             pending_tidy: Vec::new(),
         }
     }
@@ -84,6 +90,8 @@ pub struct AiTabView<'a> {
     pub usage_by_account: &'a [(String, String)],
     /// Provider that is used automatically (the signed-in account).
     pub active_provider: String,
+    /// Download started from the chat, shown at the top right while it runs.
+    pub download_activity: Option<DownloadActivity>,
 }
 
 /// Example requests shown when the conversation is still empty.
@@ -97,6 +105,35 @@ const EXAMPLES: [&str; 4] = [
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
         let mut actions = Vec::new();
+
+        // Chat downloads are announced at the top right of the conversation.
+        if let Some(activity) = &self.download_activity {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 22.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::ProgressBar::new((activity.percent / 100.0).clamp(0.0, 1.0))
+                            .desired_width(90.0)
+                            .show_percentage(),
+                    );
+                    let label = if activity.count > 1 {
+                        format!(
+                            "다운로드 중 {}곡 · {}",
+                            activity.count, activity.title
+                        )
+                    } else {
+                        format!("다운로드 중 · {}", activity.title)
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label).small().color(egui::Color32::GRAY),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        }
 
         // Top bar: account, model and the usage button.
         if !self.accounts.is_empty() {
@@ -248,7 +285,6 @@ impl AiTabView<'_> {
                     send = true;
                 }
             }
-            ui.checkbox(&mut self.state.skip_duplicates, "중복 건너뛰기");
         });
 
         if send {

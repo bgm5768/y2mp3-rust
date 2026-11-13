@@ -31,7 +31,8 @@ use providers::{LoginEvent, ProviderKind};
 use settings::Settings;
 use updater::UpdateState;
 
-use ui::ai_tab::{AiAction, AiTabState, AiTabView, ChatMessage};use ui::common;
+use ui::ai_tab::{AiAction, AiTabState, AiTabView, ChatMessage, DownloadActivity};
+use ui::common;
 use ui::convert_tab::{ConvertAction, ConvertTabState, ConvertTabView};
 use ui::player_tab::{PlayerTabState, PlayerTabView};
 use ui::settings_tab::{SettingsAction, SettingsTabState, SettingsTabView};
@@ -189,6 +190,9 @@ struct YtMp3App {
     agent_autoplay_job: Option<usize>,
     /// Download jobs that should be added to the queue when they finish.
     agent_queue_jobs: HashMap<usize, String>,
+    /// Jobs started from the chat, with their display title. Used for the
+    /// download indicator at the top right of the chat.
+    chat_jobs: HashMap<usize, String>,
     /// Tracks that actually played recently (oldest first).
     recent_plays: Vec<String>,
     /// The track seen on the previous frame, used to detect track changes.
@@ -246,6 +250,7 @@ impl YtMp3App {
             ai_busy_since: None,
             agent_autoplay_job: None,
             agent_queue_jobs: HashMap::new(),
+            chat_jobs: HashMap::new(),
             recent_plays,
             last_seen_path: String::new(),
             sidebar_open: true,
@@ -414,6 +419,12 @@ impl YtMp3App {
                         if !event.file_path.is_empty() {
                             job.file_path = event.file_path.clone();
                         }
+                    }
+                    if matches!(
+                        &status,
+                        JobStatus::Done | JobStatus::Error(_) | JobStatus::Cancelled
+                    ) {
+                        self.chat_jobs.remove(&event.id);
                     }
                     if status == JobStatus::Done {
                         self.reload_library();
@@ -775,6 +786,40 @@ impl YtMp3App {
                 }
             }
         }
+    }
+
+    /// Summary of chat-started downloads for the chat header.
+    fn chat_download_activity(&self) -> Option<DownloadActivity> {
+        let active: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                self.chat_jobs.contains_key(&job.id)
+                    && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
+            })
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let count = active.len();
+        let percent = active.iter().map(|job| job.percent).sum::<f32>() / count as f32;
+        let title = active
+            .iter()
+            .find(|job| job.status == JobStatus::Running)
+            .or_else(|| active.first())
+            .map(|job| {
+                if job.title.is_empty() {
+                    job.url.clone()
+                } else {
+                    job.title.clone()
+                }
+            })
+            .unwrap_or_default();
+        Some(DownloadActivity {
+            title,
+            percent,
+            count,
+        })
     }
 
     fn poll_login(&mut self) {
@@ -1377,6 +1422,14 @@ impl YtMp3App {
             file_path: String::new(),
             options: options.clone(),
         });
+        self.chat_jobs.insert(
+            id,
+            if title.is_empty() {
+                url.to_string()
+            } else {
+                title.to_string()
+            },
+        );
         let cancel = Arc::new(Mutex::new(false));
         self.cancel_flags.insert(id, cancel.clone());
         if autoplay {
@@ -1896,16 +1949,13 @@ impl YtMp3App {
         self.ai_tab.busy = true;
         self.ai_tab.status = "AI가 곡 목록을 만드는 중...".into();
 
-        let skip_duplicates = self.ai_tab.skip_duplicates;
-        // Titles that are already in the music folder.
-        let existing: Vec<String> = if skip_duplicates {
-            self.tracks
-                .iter()
-                .map(|track| normalize_title(&track.title))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Titles that are already in the music folder. Duplicate skipping is
+        // always on, so a request never downloads a song twice.
+        let existing: Vec<String> = self
+            .tracks
+            .iter()
+            .map(|track| normalize_title(&track.title))
+            .collect();
 
         let mut account = account;
         let account_model = if account.kind == "gemini" {
@@ -2001,7 +2051,7 @@ impl YtMp3App {
                 }
                 seen_titles.push(normalized);
 
-                if skip_duplicates && existing.contains(&normalize_title(&item.title)) {
+                if existing.contains(&normalize_title(&item.title)) {
                     planned.push(PlannedItem {
                         label: title,
                         url,
@@ -3046,12 +3096,14 @@ impl eframe::App for YtMp3App {
                     self.ai_tab.selected_model =
                         models.first().map(|m| m.id.clone()).unwrap_or_default();
                 }
+                let download_activity = self.chat_download_activity();
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
                     models,
                     usage_by_account: &self.usage_by_account,
                     active_provider,
+                    download_activity,
                 };
                 for action in view.show(ui) {
                     match action {
@@ -3102,6 +3154,7 @@ impl eframe::App for YtMp3App {
                     match action {
                         ConvertAction::Convert(urls, mode) => self.start_jobs(&urls, mode),
                         ConvertAction::Cancel(id) => {
+                            self.chat_jobs.remove(&id);
                             if let Some(flag) = self.cancel_flags.get(&id) {
                                 if let Ok(mut guard) = flag.lock() {
                                     *guard = true;
@@ -3111,6 +3164,7 @@ impl eframe::App for YtMp3App {
                         ConvertAction::Clear => {
                             self.jobs.clear();
                             self.cancel_flags.clear();
+                            self.chat_jobs.clear();
                         }
                         ConvertAction::InstallTool(what) => self.install_tool(what),
                     }
