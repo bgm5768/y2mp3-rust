@@ -10,20 +10,20 @@ egui = "0.29"
 rodio = "0.19"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 dirs = "5"
 walkdir = "2"
-id3 = "1"
-image = "0.25"
+id3 = { version = "1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 open = "5"
-rfd = "0.15"
+rfd = { version = "0.15", default-features = false }
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
-urlencoding = "2"
 
 [profile.release]
-opt-level = 3
-lto = true
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
+panic = "abort"
