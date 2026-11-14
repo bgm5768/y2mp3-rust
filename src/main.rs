@@ -286,6 +286,7 @@ impl RadioSession {
             request.push_str(" 유명한 곡만 반복하지 말고 다양한 가수의 곡을 골라줘.");
         }
         request.push_str(" 서로 다른 가수의 곡으로 골라줘. 실제로 존재하는 곡의 정확한 제목과 가수를 써줘.");
+        request.push_str(" 포괄적인 요청(예: OST, 모음)은 피하고 구체적인 곡 제목과 가수를 써줘.");
         if !avoid.is_empty() {
             request.push_str(&format!(" 이 곡들은 제외: {}.", avoid.join(", ")));
         }
@@ -489,24 +490,46 @@ fn pick_best_match(
     kind: providers::PlanKind,
 ) -> Option<(String, String)> {
     let wanted = normalize_title(wanted);
-    let mut fallback = None;
+    // For videos the first result of the query is the best guess.
+    if kind == providers::PlanKind::Video {
+        return candidates.first().cloned();
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    // Prefer an exact/substring title match.
     for (title, url) in candidates {
-        if fallback.is_none() {
-            fallback = Some((title.clone(), url.clone()));
-        }
-        if wanted.is_empty() || kind == providers::PlanKind::Video {
-            // For videos the first result of the query is the best guess.
-            if kind == providers::PlanKind::Video {
-                break;
-            }
-            continue;
-        }
         let normalized = normalize_title(title);
         if normalized.contains(&wanted) || wanted.contains(&normalized) {
             return Some((title.clone(), url.clone()));
         }
     }
-    fallback
+    // Otherwise accept a candidate that shares at least a meaningful
+    // fragment with the requested title (avoids playing completely unrelated
+    // videos that YouTube returned for a vague query).
+    for (title, url) in candidates {
+        let normalized = normalize_title(title);
+        if titles_overlap(&wanted, &normalized) {
+            return Some((title.clone(), url.clone()));
+        }
+    }
+    None
+}
+
+/// True when two normalized titles share a fragment of at least two
+/// characters (filters out totally unrelated search results).
+fn titles_overlap(a: &str, b: &str) -> bool {
+    if a.len() < 2 || b.len() < 2 {
+        return false;
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    for i in 0..a_chars.len().saturating_sub(1) {
+        let frag: String = a_chars[i..i + 2].iter().collect();
+        if b.contains(&frag) {
+            return true;
+        }
+    }
+    false
 }
 
 struct MuserApp {
