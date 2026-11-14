@@ -46,6 +46,12 @@ pub struct AiTabState {
     pub messages: Vec<ChatMessage>,
     /// A library clean-up plan waiting for the user's confirmation.
     pub pending_tidy: Vec<crate::providers::FilePlan>,
+    /// Last non-trivial topic (title/keyword) the user asked about, kept
+    /// even after the chat scrolls past it.
+    pub last_topic: String,
+    /// Rolling memory of recent user requests so older context survives the
+    /// sliding window.
+    pub topic_memory: Vec<String>,
 }
 
 /// A chat-triggered download that is still running.
@@ -69,6 +75,8 @@ impl Default for AiTabState {
             last_picked: String::new(),
             messages: Vec::new(),
             pending_tidy: Vec::new(),
+            last_topic: String::new(),
+            topic_memory: Vec::new(),
         }
     }
 }
@@ -92,6 +100,11 @@ pub struct AiTabView<'a> {
     pub active_provider: String,
     /// Download started from the chat, shown at the top right while it runs.
     pub download_activity: Option<DownloadActivity>,
+    /// What is playing right now (shown in the chat).
+    pub now_playing: String,
+    pub current_path: String,
+    pub thumbnail_bytes: &'a std::collections::HashMap<String, Vec<u8>>,
+    pub thumbnail_textures: &'a mut std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 /// Example requests shown when the conversation is still empty.
@@ -133,6 +146,57 @@ impl AiTabView<'_> {
                     );
                 },
             );
+        }
+
+        // Now playing (compact) so the user always sees what is on.
+        if !self.now_playing.is_empty() || !self.current_path.is_empty() {
+            let mut drawn = false;
+            egui::Frame::group(ui.style())
+                .inner_margin(6.0)
+                .fill(ui.visuals().faint_bg_color)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let size = egui::vec2(40.0, 40.0);
+                        if !self.current_path.is_empty() {
+                            if let Some(tex) = self.thumbnail_textures.get(&self.current_path) {
+                                ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+                                drawn = true;
+                            } else if let Some(bytes) = self.thumbnail_bytes.get(&self.current_path) {
+                                if let Ok(img) = image::load_from_memory(bytes) {
+                                    let rgba = img.to_rgba8();
+                                    let (w, h) = rgba.dimensions();
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                        [w as usize, h as usize],
+                                        rgba.as_flat_samples().as_slice(),
+                                    );
+                                    let tex = ui.ctx().load_texture(
+                                        format!("chat-thumb-{}", self.current_path),
+                                        color_img,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
+                                    self.thumbnail_textures.insert(self.current_path.to_string(), tex);
+                                    drawn = true;
+                                }
+                            }
+                        }
+                        if !drawn && !self.current_path.is_empty() {
+                            ui.allocate_ui_with_layout(
+                                size,
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    ui.label(RichText::new("♪").size(18.0).color(egui::Color32::GRAY));
+                                },
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("지금 재생 중").small().color(egui::Color32::GRAY));
+                            ui.add(egui::Label::new(RichText::new(&self.now_playing).strong()).truncate());
+                        });
+                    });
+                });
+            ui.add_space(2.0);
         }
 
         // Top bar: account, model and the usage button.

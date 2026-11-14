@@ -47,6 +47,8 @@ pub enum SettingsAction {
     CheckUpdate,
     ApplyUpdate,
     PickFolder(bool),
+    /// Install / update `yt-dlp` or `ffmpeg`.
+    InstallTool(&'static str),
 }
 
 pub struct SettingsTabView<'a> {
@@ -59,6 +61,8 @@ pub struct SettingsTabView<'a> {
     pub update_state: &'a UpdateState,
     pub models_by_account: &'a [(String, Vec<crate::providers::ModelInfo>)],
     pub usage_by_account: &'a [(String, String)],
+    pub tool_status: &'a crate::deps::ToolStatus,
+    pub installing: Option<&'a str>,
 }
 
 impl SettingsTabView<'_> {
@@ -71,6 +75,8 @@ impl SettingsTabView<'_> {
         self.show_accounts(ui, &mut actions);
         ui.separator();
         self.show_folders(ui, &mut actions);
+        ui.separator();
+        self.show_download_tools(ui, &mut actions);
         ui.separator();
         self.show_update(ui, &mut actions);
 
@@ -336,6 +342,56 @@ impl SettingsTabView<'_> {
             );
             if ui.button("선택").clicked() {
                 actions.push(SettingsAction::PickFolder(false));
+            }
+        });
+    }
+
+    fn show_download_tools(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        ui.label(RichText::new("다운로드 도구").strong());
+        ui.add(
+            egui::Label::new(
+                RichText::new("YouTube 다운로드와 MP3 변환에 사용됩니다. 없으면 아래 버튼으로 설치하세요.")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            )
+            .wrap(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let ytdlp = match &self.tool_status.ytdlp_version {
+                Some(version) if self.tool_status.ytdlp_outdated => {
+                    RichText::new(format!("yt-dlp {version} (오래됨)"))
+                        .color(crate::ui::common::warn_color())
+                }
+                Some(version) => RichText::new(format!("yt-dlp {version}")),
+                None => RichText::new("yt-dlp 없음").color(crate::ui::common::err_color()),
+            };
+            ui.label(ytdlp);
+
+            let ffmpeg = match &self.tool_status.ffmpeg_version {
+                Some(version) => RichText::new(format!("ffmpeg {version}")),
+                None => RichText::new("ffmpeg 없음").color(crate::ui::common::warn_color()),
+            };
+            ui.label(ffmpeg);
+
+            let busy = self.installing.is_some();
+            let ytdlp_label = match &self.tool_status.ytdlp_version {
+                Some(_) => "yt-dlp 업데이트",
+                None => "yt-dlp 설치",
+            };
+            if ui
+                .add_enabled(!busy, egui::Button::new(ytdlp_label))
+                .clicked()
+            {
+                actions.push(SettingsAction::InstallTool("yt-dlp"));
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("ffmpeg 설치"))
+                .clicked()
+            {
+                actions.push(SettingsAction::InstallTool("ffmpeg"));
+            }
+            if let Some(what) = self.installing {
+                ui.label(RichText::new(format!("{what} 설치 중...")).small());
             }
         });
     }

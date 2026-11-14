@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use id3::TagLike;
+
 use serde::{Deserialize, Serialize};
 
 const AUDIO_EXTS: [&str; 7] = ["mp3", "m4a", "wav", "ogg", "opus", "aac", "flac"];
@@ -106,18 +108,46 @@ pub fn scan(root: &str) -> Vec<Track> {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let title = path
+        let mut title = path
             .file_stem()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "제목 없음".into());
+        let mut artist = String::new();
+        let mut album = String::new();
+
+        // Read embedded metadata (ID3 for mp3) when available.
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("mp3"))
+            .unwrap_or(false)
+        {
+            if let Ok(tag) = id3::Tag::read_from_path(path) {
+                if let Some(t) = tag.title() {
+                    if !t.trim().is_empty() {
+                        title = t.trim().to_string();
+                    }
+                }
+                if let Some(a) = tag.artist() {
+                    if !a.trim().is_empty() {
+                        artist = a.trim().to_string();
+                    }
+                }
+                if let Some(al) = tag.album() {
+                    if !al.trim().is_empty() {
+                        album = al.trim().to_string();
+                    }
+                }
+            }
+        }
 
         tracks.push(Track {
             id: track_id(path),
             path: path.to_string_lossy().to_string(),
             file_name,
             title,
-            artist: String::new(),
-            album: String::new(),
+            artist,
+            album,
             ext: path
                 .extension()
                 .and_then(|e| e.to_str())

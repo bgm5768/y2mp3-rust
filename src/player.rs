@@ -190,7 +190,9 @@ impl Player {
         if elapsed > self.last_pos {
             self.last_pos = elapsed;
             self.last_progress = std::time::Instant::now();
-        } else if self.last_progress.elapsed() > Duration::from_secs(3) {
+        } else if self.duration > Duration::ZERO
+            && self.last_progress.elapsed() > Duration::from_secs(3)
+        {
             self.last_progress = std::time::Instant::now();
             self.last_pos = Duration::ZERO;
             self.recover_audio();

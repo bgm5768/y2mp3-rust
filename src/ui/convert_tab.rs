@@ -152,48 +152,6 @@ impl ConvertTabView<'_> {
             self.state.last_analysis = summary;
         });
 
-        // Download tools: yt-dlp / ffmpeg with a one-click install.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("다운로드 도구").strong());
-            let ytdlp = match &self.tool_status.ytdlp_version {
-                Some(version) if self.tool_status.ytdlp_outdated => {
-                    RichText::new(format!("yt-dlp {version} (오래됨)"))
-                        .color(crate::ui::common::warn_color())
-                }
-                Some(version) => RichText::new(format!("yt-dlp {version}")),
-                None => RichText::new("yt-dlp 없음").color(crate::ui::common::err_color()),
-            };
-            ui.label(ytdlp);
-
-            let ffmpeg = match &self.tool_status.ffmpeg_version {
-                Some(version) => RichText::new(format!("ffmpeg {version}")),
-                None => RichText::new("ffmpeg 없음").color(crate::ui::common::warn_color()),
-            };
-            ui.label(ffmpeg);
-
-            let busy = self.installing.is_some();
-            let ytdlp_label = match &self.tool_status.ytdlp_version {
-                Some(_) => "yt-dlp 업데이트",
-                None => "yt-dlp 설치",
-            };
-            if ui
-                .add_enabled(!busy, egui::Button::new(ytdlp_label))
-                .clicked()
-            {
-                actions.push(ConvertAction::InstallTool("yt-dlp"));
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("ffmpeg 설치"))
-                .clicked()
-            {
-                actions.push(ConvertAction::InstallTool("ffmpeg"));
-            }
-            if let Some(what) = self.installing {
-                ui.label(RichText::new(format!("{what} 설치 중...")).small());
-            }
-        });
-
-        ui.separator();
         ui.horizontal(|ui| {
             let mut show_queue = self.state.show_queue;
             if ui

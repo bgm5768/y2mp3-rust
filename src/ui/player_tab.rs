@@ -43,6 +43,8 @@ pub struct PlayerTabView<'a> {
     pub state: &'a mut PlayerTabState,
     pub queue: Vec<Track>,
     pub on_open_folder: &'a str,
+    pub thumbnail_bytes: Option<&'a std::collections::HashMap<String, Vec<u8>>>,
+    pub thumbnail_textures: Option<&'a mut std::collections::HashMap<String, egui::TextureHandle>>,
 }
 
 impl PlayerTabView<'_> {
@@ -94,6 +96,9 @@ impl PlayerTabView<'_> {
             );
         }
 
+        // ---- Now playing card -----------------------------------------
+        self.show_now_playing(ui);
+
         // Queue + auto DJ.
         ui.horizontal_wrapped(|ui| {
             let queue_len = self.state.queue.len();
@@ -117,6 +122,104 @@ impl PlayerTabView<'_> {
 
         // ---- tree (scrolls, the controls stay visible) -----------------
         self.show_tree(ui);
+    }
+
+    fn show_now_playing(&mut self, ui: &mut egui::Ui) {
+        let current_path = self.player.current_path().to_string();
+        if current_path.is_empty() {
+            return;
+        }
+        let track = self.tracks.iter().find(|t| t.path == current_path).cloned();
+        let title = track
+            .as_ref()
+            .map(|t| {
+                if t.title.is_empty() {
+                    t.file_name.clone()
+                } else {
+                    t.title.clone()
+                }
+            })
+            .unwrap_or_else(|| {
+                current_path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&current_path)
+                    .to_string()
+            });
+        let artist = track.as_ref().map(|t| t.artist.clone()).unwrap_or_default();
+        let album = track.as_ref().map(|t| t.album.clone()).unwrap_or_default();
+
+        egui::Frame::group(ui.style())
+            .inner_margin(10.0)
+            .fill(ui.visuals().faint_bg_color)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Thumbnail.
+                    let size = egui::vec2(96.0, 96.0);
+                    let mut drawn = false;
+                    if let Some(map) = self.thumbnail_textures.as_ref() {
+                        if let Some(tex) = map.get(&current_path) {
+                            ui.add(egui::Image::new(tex).fit_to_exact_size(size));
+                            drawn = true;
+                        }
+                    }
+                    if !drawn {
+                        if let Some(map) = self.thumbnail_bytes.as_ref() {
+                            if let Some(bytes) = map.get(&current_path) {
+                                if let Ok(img) = image::load_from_memory(bytes) {
+                                    let rgba = img.to_rgba8();
+                                    let (w, h) = rgba.dimensions();
+                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                        [w as usize, h as usize],
+                                        rgba.as_flat_samples().as_slice(),
+                                    );
+                                    let tex = ui.ctx().load_texture(
+                                        format!("thumb-{}", current_path),
+                                        color_img,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    if let Some(map) = self.thumbnail_textures.as_mut() {
+                                        map.insert(current_path.clone(), tex.clone());
+                                    }
+                                    ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
+                                    drawn = true;
+                                }
+                            }
+                        }
+                    }
+                    if !drawn {
+                        // Placeholder.
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.label(RichText::new("♪").size(36.0).color(egui::Color32::GRAY));
+                            },
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&title).strong().size(16.0));
+                        if !artist.is_empty() {
+                            ui.label(RichText::new(&artist).color(egui::Color32::GRAY));
+                        }
+                        if !album.is_empty() {
+                            ui.label(RichText::new(&album).small().color(egui::Color32::GRAY));
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                self.player.is_playing().then(|| "재생 중").unwrap_or("정지"),
+                                crate::player::format_time(self.player.duration())
+                            ))
+                            .small()
+                            .color(crate::ui::common::accent()),
+                        );
+                    });
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn show_tree(&mut self, ui: &mut egui::Ui) {

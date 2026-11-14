@@ -62,14 +62,24 @@ enum WorkerMessage {
     AiChatDone(u64, Result<(Vec<PlannedItem>, providers::UsageInfo, String), String>),
     /// The library clean-up plan is ready.
     LibraryPlan(u64, Result<(Vec<providers::FilePlan>, providers::UsageInfo, String), String>),
+    /// The clean-up plan has been applied (background).
+    LibraryApplied(u64, Vec<crate::library_ops::ApplyResult>),
     /// The queue plan is ready.
     QueuePlan(u64, Result<(Vec<(String, String)>, providers::UsageInfo, String), String>),
     /// The assistant picked the next song (auto DJ).
     NextTrack(Option<String>),
+    /// The radio found songs on YouTube: (label, YouTube title, url).
+    RadioPicks {
+        generation: u64,
+        play_now: bool,
+        picks: Vec<(String, String, String)>,
+    },
     /// The assistant decided what has to be done with the request.
     AgentPlan(u64, Result<(Vec<providers::AgentStep>, String, providers::UsageInfo, String), String>),
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
+    /// A YouTube thumbnail finished downloading.
+    Thumbnail(String, Vec<u8>),
 }
 
 /// A song the assistant found on YouTube.
@@ -99,6 +109,324 @@ fn normalize_title(title: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+/// Words that say nothing about which song a title names.
+const TITLE_NOISE: &[&str] = &[
+    "the", "a", "an", "of", "mv", "m", "v", "official", "music", "video", "audio", "lyrics",
+    "lyric", "ft", "feat", "hd", "full", "ver", "version", "mp3", "가사", "자막", "해석",
+    "발음", "한글",
+];
+
+/// The meaningful words of a title, normalized ("Leina - 선잠(utatane)" -> leina, 선잠, utatane).
+fn title_words(title: &str) -> Vec<String> {
+    let mut words: Vec<String> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .map(normalize_title)
+        .filter(|w| w.chars().count() >= 2 && !TITLE_NOISE.contains(&w.as_str()))
+        .collect();
+    words.dedup();
+    words
+}
+
+/// Find the library track that `wanted` (a request or a YouTube title) names.
+///
+/// A single shared word is not enough: "SPYAIR - TURN ON THE RADIO" must not
+/// match another SPYAIR song just because the artist name is the same.
+fn match_library_track<'a>(
+    tracks: &'a [library::Track],
+    wanted: &str,
+) -> Option<&'a library::Track> {
+    let wanted_norm = normalize_title(wanted);
+    if wanted_norm.chars().count() < 2 {
+        return None;
+    }
+    let stem = |track: &library::Track| -> String {
+        match track.file_name.rsplit_once('.') {
+            Some((stem, ext)) if ext.len() <= 4 => stem.to_string(),
+            _ => track.file_name.clone(),
+        }
+    };
+
+    // 1. The whole title on one side contains the whole title on the other.
+    for track in tracks {
+        let title_norm = normalize_title(&track.title);
+        let file_norm = normalize_title(&stem(track));
+        let hit = |name: &str| {
+            name.chars().count() >= 2 && (name.contains(&wanted_norm) || wanted_norm.contains(name))
+        };
+        if hit(&title_norm) || hit(&file_norm) {
+            return Some(track);
+        }
+    }
+
+    // 2. Every meaningful word of the request appears in the track's name
+    //    ("염라" -> "달의하루 『염라』 MV").
+    let wanted_words = title_words(wanted);
+    if !wanted_words.is_empty() {
+        for track in tracks {
+            let haystack = format!(
+                "{}{}{}",
+                normalize_title(&track.title),
+                normalize_title(&track.artist),
+                normalize_title(&stem(track))
+            );
+            let hits = wanted_words
+                .iter()
+                .filter(|w| haystack.contains(w.as_str()))
+                .count();
+            // All words, or at least two that make up two thirds of them: a
+            // single shared word (the artist) is never enough.
+            if hits == wanted_words.len() || (hits >= 2 && hits * 3 >= wanted_words.len() * 2) {
+                return Some(track);
+            }
+        }
+    }
+
+    // 3. Every meaningful word of the track's name appears in the request
+    //    (local "Leina - 선잠" for a long YouTube title).
+    for track in tracks {
+        let words = title_words(&stem(track));
+        if words.len() >= 2 && words.iter().all(|w| wanted_norm.contains(w.as_str())) {
+            return Some(track);
+        }
+    }
+    None
+}
+
+/// Where the radio looks for its songs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadioSource {
+    /// Only songs already in the library.
+    Library,
+    /// New songs found on YouTube (downloaded as they come up).
+    Youtube,
+    /// Either: library songs are fine, new ones are fetched when needed.
+    Mixed,
+}
+
+/// What the user asked the auto DJ to play ("오늘은 J-POP 위주로, 새로운 곡").
+#[derive(Debug, Clone)]
+struct RadioSession {
+    genre: String,
+    mood: String,
+    artists: String,
+    prefer_new: bool,
+    source: RadioSource,
+    /// Normalized names of everything the radio already picked.
+    picked: Vec<String>,
+}
+
+impl RadioSession {
+    /// `None` for a plain "auto DJ on" (no conditions): the library DJ.
+    fn from_step(step: &providers::AgentStep) -> Option<Self> {
+        let source = match step.source.as_str() {
+            "library" | "local" => Some(RadioSource::Library),
+            "youtube" | "online" | "new" => Some(RadioSource::Youtube),
+            "mixed" | "both" => Some(RadioSource::Mixed),
+            _ => None,
+        };
+        let has_theme =
+            !step.genre.is_empty() || !step.mood.is_empty() || !step.artists.is_empty();
+        let source = source.or(if step.prefer_new {
+            Some(RadioSource::Youtube)
+        } else if !step.genre.is_empty() || !step.artists.is_empty() {
+            Some(RadioSource::Mixed)
+        } else if has_theme {
+            Some(RadioSource::Library)
+        } else {
+            None
+        })?;
+        Some(Self {
+            genre: step.genre.clone(),
+            mood: step.mood.clone(),
+            artists: step.artists.clone(),
+            prefer_new: step.prefer_new,
+            source,
+            picked: Vec::new(),
+        })
+    }
+
+    /// Short label: "J-POP · 새로운 곡".
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for part in [&self.genre, &self.mood, &self.artists] {
+            if !part.is_empty() {
+                parts.push(part.clone());
+            }
+        }
+        if self.prefer_new {
+            parts.push("새로운 곡".into());
+        }
+        if parts.is_empty() {
+            "자동 DJ".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Songs are fetched from YouTube (not only picked from the library).
+    fn fetches_new_songs(&self) -> bool {
+        self.source != RadioSource::Library
+    }
+
+    /// The request that asks the model for the next songs.
+    fn recommend_request(&self, avoid: &[String], count: usize) -> String {
+        let mut request = format!("다음 조건에 맞는 노래 {count}곡을 추천해줘.");
+        if !self.genre.is_empty() {
+            request.push_str(&format!(" 장르: {}.", self.genre));
+        }
+        if !self.mood.is_empty() {
+            request.push_str(&format!(" 분위기: {}.", self.mood));
+        }
+        if !self.artists.is_empty() {
+            request.push_str(&format!(" 이런 가수 위주 (다른 가수도 섞어서): {}.", self.artists));
+        }
+        if self.prefer_new {
+            request.push_str(" 유명한 곡만 반복하지 말고 다양한 가수의 곡을 골라줘.");
+        }
+        request.push_str(" 서로 다른 가수의 곡으로 골라줘. 실제로 존재하는 곡의 정확한 제목과 가수를 써줘.");
+        if !avoid.is_empty() {
+            request.push_str(&format!(" 이 곡들은 제외: {}.", avoid.join(", ")));
+        }
+        request
+    }
+}
+
+/// Where the song a step names lives.
+#[derive(Debug)]
+enum Resolved {
+    /// Already on disk.
+    Local { path: String, title: String },
+    /// Being downloaded right now.
+    Downloading { job_id: usize, title: String },
+    /// Found on YouTube; needs a download.
+    Remote { url: String, title: String },
+    NotFound(String),
+}
+
+/// The earlier result a step points at ("from": "r1").
+///
+/// "last" (the most recent result) is only a guess, so it is used only when
+/// the step names no song of its own: `play{query:"B"}` after a search for "A"
+/// must play B, not A.
+fn context_item(
+    context: &HashMap<String, Vec<(String, String)>>,
+    from: &str,
+    index: usize,
+    query: &str,
+) -> Option<(String, String)> {
+    let mut keys = vec![from];
+    if query.trim().is_empty() {
+        keys.push("last");
+    }
+    keys.into_iter()
+        .filter(|key| !key.is_empty())
+        .find_map(|key| context.get(key).filter(|items| !items.is_empty()))
+        .map(|items| items[index.min(items.len() - 1)].clone())
+}
+
+/// The song as a library file, or as a download that is already running.
+/// `active_jobs` are (job id, url, title) of waiting/running downloads.
+fn find_local_or_downloading(
+    tracks: &[library::Track],
+    active_jobs: &[(usize, &str, &str)],
+    wanted: &str,
+    url: &str,
+) -> Option<Resolved> {
+    if let Some(track) = match_library_track(tracks, wanted) {
+        let title = if track.title.is_empty() {
+            track.file_name.clone()
+        } else {
+            track.title.clone()
+        };
+        return Some(Resolved::Local { path: track.path.clone(), title });
+    }
+    let wanted_norm = normalize_title(wanted);
+    active_jobs
+        .iter()
+        .find(|(_, job_url, job_title)| {
+            (!url.is_empty() && *job_url == url)
+                || (wanted_norm.chars().count() >= 2
+                    && normalize_title(job_title).contains(&wanted_norm))
+        })
+        .map(|(id, _, title)| Resolved::Downloading { job_id: *id, title: title.to_string() })
+}
+
+/// Library songs whose name appears in the request ("선잠으로 노래 바꿔줘"
+/// -> "Leina - 선잠"). Shown to the planner so a song name is not read as a mood.
+fn library_hits(tracks: &[library::Track], request: &str) -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "노래", "음악", "곡", "틀어줘", "틀어", "바꿔줘", "바꿔", "재생", "재생해줘", "지금", "바로",
+        "다음", "다른", "좋은", "듣기", "자동", "계속", "알아서", "추천", "라디오", "jpop", "kpop",
+        "pop", "music", "play", "song",
+    ];
+    let mut hits: Vec<String> = Vec::new();
+    for token in request.split_whitespace() {
+        let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+        let token = providers::trim_particle(token);
+        let lower = token.to_lowercase();
+        if token.chars().count() < 2 || GENERIC.contains(&lower.as_str()) {
+            continue;
+        }
+        if let Some(track) = match_library_track(tracks, token) {
+            let label = if track.title.is_empty() {
+                track.file_name.clone()
+            } else {
+                track.title.clone()
+            };
+            if !hits.contains(&label) {
+                hits.push(label);
+            }
+        }
+        if hits.len() >= 3 {
+            break;
+        }
+    }
+    hits
+}
+
+/// The request asks to hear something now ("바로 틀어줘", "다른 걸로 바꿔줘").
+fn wants_play_now(request: &str) -> bool {
+    [
+        "틀어", "재생", "바꿔", "다른", "바로", "지금", "당장", "넘겨", "스킵", "다음 곡", "켜",
+    ]
+    .iter()
+    .any(|word| request.contains(word))
+}
+
+/// What a `play` step without a title should do.
+#[derive(Debug, PartialEq)]
+enum EmptyPlay {
+    /// Play this title (taken from the request).
+    Title(String),
+    /// Replay / continue the current song ("틀어줘", "다시 틀어줘").
+    Current,
+    /// A multi-part request: guessing would play the wrong song.
+    Unknown,
+}
+
+fn empty_play_title(request: &str) -> EmptyPlay {
+    const FILLER: &[&str] = &[
+        "다시", "그냥", "계속", "이어서", "노래", "음악", "곡", "이거", "그거", "아무거나",
+        "아무", "지금", "좀", "한번", "다시한번", "틀어줘", "틀어", "재생해줘", "재생", "들려줘",
+        "플레이", "play",
+    ];
+    let multi_part = ["그리고", "다음에", "다음 곡", "하고 ", ",", "랑 ", "이랑"]
+        .iter()
+        .any(|word| request.contains(word));
+    let title = providers::extract_title(request);
+    let useful: Vec<&str> = title
+        .split_whitespace()
+        .filter(|word| !FILLER.contains(word))
+        .collect();
+    if useful.is_empty() {
+        return EmptyPlay::Current;
+    }
+    if multi_part {
+        return EmptyPlay::Unknown;
+    }
+    EmptyPlay::Title(useful.join(" "))
 }
 
 /// Add a played track to the history (newest last, no duplicates, capped).
@@ -186,10 +514,25 @@ struct YtMp3App {
     ai_request_id: u64,
     /// When the running request started (watchdog).
     ai_busy_since: Option<Instant>,
-    /// Download job that should start playing as soon as it finishes.
-    agent_autoplay_job: Option<usize>,
+    /// Download jobs that should start playing as soon as they finish.
+    agent_autoplay_jobs: std::collections::HashSet<usize>,
     /// Download jobs that should be added to the queue when they finish.
     agent_queue_jobs: HashMap<usize, String>,
+    /// What the auto DJ plays (genre, new songs...). `None`: library DJ.
+    radio: Option<RadioSession>,
+    /// Labels of the songs the radio picked (so it does not repeat them).
+    radio_labels: Vec<String>,
+    /// A radio recommendation is being fetched.
+    radio_busy: bool,
+    /// Downloads of the radio's next song (played when the current one ends).
+    radio_prefetch_jobs: std::collections::HashSet<usize>,
+    /// Songs the user asked for "next" ("이 노래 다음에 X"): auto DJ plays
+    /// these before picking anything itself.
+    up_next: std::collections::VecDeque<String>,
+    /// Radio songs that are downloaded and ready to play next.
+    radio_ready: std::collections::VecDeque<String>,
+    /// Bumped when the radio changes: older recommendations are dropped.
+    radio_gen: u64,
     /// Jobs started from the chat, with their display title. Used for the
     /// download indicator at the top right of the chat.
     chat_jobs: HashMap<usize, String>,
@@ -199,6 +542,14 @@ struct YtMp3App {
     last_seen_path: String,
     /// Whether the sidebar menu is expanded.
     sidebar_open: bool,
+    /// YouTube video id per downloaded file path.
+    video_ids: HashMap<String, String>,
+    /// Raw thumbnail bytes per file path.
+    thumbnail_bytes: HashMap<String, Vec<u8>>,
+    /// Uploaded thumbnail textures per file path.
+    thumbnail_textures: HashMap<String, egui::TextureHandle>,
+    /// File paths whose thumbnail has already been requested.
+    thumbnail_requested: std::collections::HashSet<String>,
     toast: Option<(String, bool, Instant)>,
 }
 
@@ -248,12 +599,23 @@ impl YtMp3App {
             installing_tool: None,
             ai_request_id: 0,
             ai_busy_since: None,
-            agent_autoplay_job: None,
+            agent_autoplay_jobs: std::collections::HashSet::new(),
             agent_queue_jobs: HashMap::new(),
+            radio: None,
+            radio_labels: Vec::new(),
+            radio_busy: false,
+            radio_prefetch_jobs: std::collections::HashSet::new(),
+            up_next: std::collections::VecDeque::new(),
+            radio_ready: std::collections::VecDeque::new(),
+            radio_gen: 0,
             chat_jobs: HashMap::new(),
             recent_plays,
             last_seen_path: String::new(),
             sidebar_open: true,
+            video_ids: HashMap::new(),
+            thumbnail_bytes: HashMap::new(),
+            thumbnail_textures: HashMap::new(),
+            thumbnail_requested: std::collections::HashSet::new(),
             toast: None,
         };
 
@@ -428,7 +790,7 @@ impl YtMp3App {
                     }
                     if status == JobStatus::Done {
                         self.reload_library();
-                        let file_path = if event.file_path.is_empty() {
+                        let mut file_path = if event.file_path.is_empty() {
                             self.jobs
                                 .iter()
                                 .find(|job| job.id == event.id)
@@ -437,6 +799,15 @@ impl YtMp3App {
                         } else {
                             event.file_path.clone()
                         };
+                        // Fallback if the reported path is missing.
+                        if !file_path.is_empty() && !std::path::Path::new(&file_path).exists() {
+                            if let Some(job) = self.jobs.iter().find(|job| job.id == event.id) {
+                                let fallback = converter::find_latest_output(&std::path::PathBuf::from(&job.options.save_path));
+                                if !fallback.is_empty() {
+                                    file_path = fallback;
+                                }
+                            }
+                        }
                         let title = if event.title.is_empty() {
                             self.jobs
                                 .iter()
@@ -447,10 +818,18 @@ impl YtMp3App {
                             event.title.clone()
                         };
 
+                        // Remember the YouTube video id for this file so we can
+                        // fetch and show its thumbnail later.
+                        if let Some(job) = self.jobs.iter().find(|j| j.id == event.id) {
+                            let vid = video_id(&job.url);
+                            if !vid.is_empty() && !file_path.is_empty() {
+                                self.video_ids.insert(file_path.clone(), vid);
+                            }
+                        }
+
                         // "받고 틀어줘": play the file as soon as it is ready.
-                        if self.agent_autoplay_job == Some(event.id) {
-                            self.agent_autoplay_job = None;
-                            if !file_path.is_empty() {
+                        if self.agent_autoplay_jobs.remove(&event.id) {
+                            if !file_path.is_empty() && std::path::Path::new(&file_path).exists() {
                                 match self.player.play_file(&file_path) {
                                     Ok(()) => {
                                         let note = format!("▶ 자동 재생: {title}");
@@ -467,8 +846,16 @@ impl YtMp3App {
                             }
                         }
 
+                        // The radio's next song is ready.
+                        if self.radio_prefetch_jobs.remove(&event.id) && !file_path.is_empty() {
+                            self.radio_ready.push_back(file_path.clone());
+                        }
+
                         // "큐에 추가": the download finished, add it now.
                         if let Some(queue_title) = self.agent_queue_jobs.remove(&event.id) {
+                            if self.player_tab.auto_dj && !file_path.is_empty() {
+                                self.up_next.push_back(file_path.clone());
+                            }
                             let track = self
                                 .tracks
                                 .iter()
@@ -503,9 +890,8 @@ impl YtMp3App {
                     } else if matches!(status, JobStatus::Error(_) | JobStatus::Cancelled) {
                         // A failed download must not leave a stale autoplay or
                         // queue promise behind.
-                        if self.agent_autoplay_job == Some(event.id) {
-                            self.agent_autoplay_job = None;
-                        }
+                        self.agent_autoplay_jobs.remove(&event.id);
+                        self.radio_prefetch_jobs.remove(&event.id);
                         if self.agent_queue_jobs.remove(&event.id).is_some() {
                             self.ai_tab.messages.push(ChatMessage::assistant(
                                 "다운로드가 끝나지 않아 큐에 추가하지 못했습니다.".to_string(),
@@ -567,6 +953,11 @@ impl YtMp3App {
                         self.show_toast(&e, true);
                     }
                 },
+                WorkerMessage::Thumbnail(path, bytes) => {
+                    if !bytes.is_empty() {
+                        self.thumbnail_bytes.insert(path, bytes);
+                    }
+                }
                 WorkerMessage::ToolInstalled(what, result) => {
                     self.installing_tool = None;
                     // Re-read the tool versions after the install.
@@ -637,6 +1028,41 @@ impl YtMp3App {
                         }
                     }
                 }
+                WorkerMessage::LibraryApplied(id, results) => {
+                    if id != self.ai_request_id {
+                        // Still apply the results; just ignore staleness for UI.
+                    }
+                    self.ai_tab.busy = false;
+                    let mut lines: Vec<String> = Vec::new();
+                    let mut changed = 0usize;
+                    for result in &results {
+                        let name = result
+                            .target
+                            .as_ref()
+                            .and_then(|target| target.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&result.label)
+                            .to_string();
+                        if let Some(error) = &result.error {
+                            lines.push(format!("· {} — {error}", result.label));
+                            continue;
+                        }
+                        changed += 1;
+                        if result.duplicate {
+                            lines.push(format!("· {} — 중복이라 '_중복' 폴더로 옮김", result.label));
+                        } else {
+                            lines.push(format!("· {} → {name}", result.label));
+                        }
+                    }
+                    self.ai_tab.messages.push(ChatMessage::assistant(format!(
+                        "{}개 파일을 정리했습니다.\n{}",
+                        changed,
+                        lines.join("\n")
+                    )));
+                    self.ai_tab.status = format!("{changed}개 파일 정리 완료");
+                    self.reload_library();
+                    self.show_toast(&format!("{changed}개 파일 정리 완료"), false);
+                }
                 WorkerMessage::QueuePlan(id, result) => {
                     if id != self.ai_request_id {
                         return;
@@ -673,6 +1099,11 @@ impl YtMp3App {
                             self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
                             self.show_toast(&message, true);
                         }
+                    }
+                }
+                WorkerMessage::RadioPicks { generation, play_now, picks } => {
+                    if generation == self.radio_gen {
+                        self.on_radio_picks(play_now, picks);
                     }
                 }
                 WorkerMessage::NextTrack(path) => {
@@ -1051,6 +1482,63 @@ impl YtMp3App {
         };
 
         self.ai_tab.messages.push(ChatMessage::user(prompt));
+        // If a download is still running, do not let a play/resume request
+        // hijack it (e.g. "바로 틀어" resuming the previous, wrong track).
+        let has_active_download = self
+            .jobs
+            .iter()
+            .any(|job| {
+                self.chat_jobs.contains_key(&job.id)
+                    && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
+            });
+        let lower_prompt = prompt.to_lowercase();
+        let playish = lower_prompt.contains("틀어")
+            || lower_prompt.contains("재생")
+            || lower_prompt.contains("플레이")
+            || lower_prompt.contains("바로");
+        // Only short-circuit vague play requests ("틀어줘", "바로 틀어").
+        // A request that names a concrete song is still allowed.
+        let vague = providers::extract_title(prompt).is_empty();
+        if has_active_download && playish && vague {
+            let progress: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|job| {
+                    self.chat_jobs.contains_key(&job.id)
+                        && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
+                })
+                .map(|job| {
+                    if job.title.is_empty() {
+                        format!("{:.0}%", job.percent)
+                    } else {
+                        format!("{} ({:.0}%)", job.title, job.percent)
+                    }
+                })
+                .collect();
+            let note = format!(
+                "다운로드가 아직 진행 중입니다: {}. 완료되면 자동으로 재생됩니다. 잠시만 기다려주세요.",
+                progress.join(" · ")
+            );
+            self.ai_tab.messages.push(ChatMessage::assistant(note.clone()));
+            self.ai_tab.status = note;
+            return;
+        }
+        // Remember the topic so vague follow-ups ("다운받아서 틀어줘") can
+        // still resolve what the user is talking about, even after the chat
+        // scrolls past the original request.
+        let title = providers::extract_title(prompt);
+        if !title.is_empty() {
+            self.ai_tab.last_topic = title;
+        }
+        if !prompt.trim().is_empty()
+            && !self.ai_tab.topic_memory.last().map(|s| s == prompt).unwrap_or(false)
+        {
+            self.ai_tab.topic_memory.push(prompt.to_string());
+            if self.ai_tab.topic_memory.len() > 10 {
+                let drop = self.ai_tab.topic_memory.len() - 10;
+                self.ai_tab.topic_memory.drain(0..drop);
+            }
+        }
         self.ai_tab.last_prompt = prompt.to_string();
         self.ai_tab.busy = true;
         self.ai_tab.status = "AI가 생각하는 중...".into();
@@ -1063,13 +1551,70 @@ impl YtMp3App {
         }
 
         let prompt = prompt.to_string();
-        let library_summary = self.library_summary();
-        let now_playing = self.now_playing_text();
+        let mut library_summary = self.library_summary();
+        let hits = library_hits(&self.tracks, &prompt);
+        if !hits.is_empty() {
+            library_summary.push_str(&format!("\n요청에 나온 라이브러리 곡: {}", hits.join(", ")));
+        }
+        let mut now_playing = self.now_playing_text();
+        // Tell the assistant (and thus the user) about downloads that are
+        // still running so a long video does not look like "nothing happens".
+        let active_downloads: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                self.chat_jobs.contains_key(&job.id)
+                    && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
+            })
+            .map(|job| {
+                if job.title.is_empty() {
+                    job.url.clone()
+                } else {
+                    format!("{} ({:.0}%)", job.title, job.percent)
+                }
+            })
+            .collect();
+        if !active_downloads.is_empty() {
+            now_playing = format!(
+                "{}\n다운로드 진행 중: {}",
+                now_playing,
+                active_downloads.join(" · ")
+            );
+        }
+        // Carry the recent conversation so follow-ups like "다운받아서 틀어줘"
+        // can resolve what the user is referring to. Keep a wider window (30)
+        // plus a rolling topic memory so older context survives the slide.
+        let mut history_parts: Vec<String> = Vec::new();
+        if !self.ai_tab.topic_memory.is_empty() {
+            history_parts.push(format!(
+                "기억된 이전 요청: {}",
+                self.ai_tab.topic_memory.join(" / ")
+            ));
+        }
+        if !self.ai_tab.last_topic.is_empty() {
+            history_parts.push(format!("현재 주제: {}", self.ai_tab.last_topic));
+        }
+        let recent: Vec<String> = self
+            .ai_tab
+            .messages
+            .iter()
+            .rev()
+            .take(30)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| match m.role {
+                crate::ui::ai_tab::ChatRole::User => format!("사용자: {}", m.text),
+                crate::ui::ai_tab::ChatRole::Assistant => format!("AI: {}", m.text),
+            })
+            .collect();
+        history_parts.extend(recent);
+        let history = history_parts.join("\n");
         let tx = self.worker_tx.clone();
         let id = self.next_request_id();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                providers::plan_agent(kind, &account, &prompt, &library_summary, &now_playing)
+                providers::plan_agent(kind, &account, &prompt, &library_summary, &now_playing, &history)
             }))
             .unwrap_or_else(|_| {
                 Err("요청 처리 중 오류가 발생했습니다.".to_string())
@@ -1080,6 +1625,8 @@ impl YtMp3App {
 
     /// Execute the plan the assistant returned.
     fn run_agent_plan(&mut self, steps: Vec<providers::AgentStep>, reply: String) {
+        let radio_was_on = self.player_tab.auto_dj
+            && self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs());
         // The conversation shows the assistant's reply first.
         if !reply.is_empty() {
             self.ai_tab.messages.push(ChatMessage::assistant(reply));
@@ -1136,6 +1683,8 @@ impl YtMp3App {
                         state: &mut self.player_tab,
                         queue,
                         on_open_folder: &self.settings.audio_root(),
+                        thumbnail_bytes: None,
+                        thumbnail_textures: None,
                     };
                     view.play_next();
                     results.push("다음 곡".into());
@@ -1153,6 +1702,8 @@ impl YtMp3App {
                         state: &mut self.player_tab,
                         queue,
                         on_open_folder: &self.settings.audio_root(),
+                        thumbnail_bytes: None,
+                        thumbnail_textures: None,
                     };
                     view.play_previous();
                     results.push("이전 곡".into());
@@ -1175,10 +1726,41 @@ impl YtMp3App {
                 }
                 providers::AgentStepKind::AutoDj => {
                     self.player_tab.auto_dj = step.enabled;
-                    if step.enabled {
-                        results.push("자동 DJ 모드를 켰습니다. 곡이 끝나면 AI가 다음 곡을 고릅니다.".into());
-                    } else {
-                        results.push("자동 DJ 모드를 껐습니다.".into());
+                    let next = if step.enabled { RadioSession::from_step(step) } else { None };
+                    let same = match (&self.radio, &next) {
+                        (Some(old), Some(new)) => old.describe() == new.describe(),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same {
+                        // A different radio: songs picked for the old one
+                        // must not play, but what was played stays excluded.
+                        let picked = self.radio.take().map(|r| r.picked).unwrap_or_default();
+                        self.radio = next.map(|mut radio| {
+                            radio.picked = picked;
+                            radio
+                        });
+                        self.radio_ready.clear();
+                        self.radio_prefetch_jobs.clear();
+                        self.radio_gen += 1;
+                        self.radio_busy = false;
+                    }
+                    if !step.enabled {
+                        self.radio_labels.clear();
+                    }
+                    match (&self.radio, step.enabled) {
+                        (_, false) => results.push("자동 DJ 모드를 껐습니다.".into()),
+                        (Some(radio), true) if radio.fetches_new_songs() => results.push(format!(
+                            "📻 {} 라디오를 켰어요. 곡을 찾아서 계속 이어서 틀어드릴게요.",
+                            radio.describe()
+                        )),
+                        (Some(radio), true) => results.push(format!(
+                            "자동 DJ 모드를 켰습니다 ({}). 곡이 끝나면 라이브러리에서 이어서 고릅니다.",
+                            radio.describe()
+                        )),
+                        (None, true) => results.push(
+                            "자동 DJ 모드를 켰습니다. 곡이 끝나면 AI가 다음 곡을 고릅니다.".into(),
+                        ),
                     }
                 }
                 providers::AgentStepKind::SearchLibrary => {
@@ -1237,13 +1819,80 @@ impl YtMp3App {
                 providers::AgentStepKind::SearchYoutube => {
                     let ytdlp = converter::ytdlp_path("");
                     let limit = if step.limit == 0 { 3 } else { step.limit };
-                    let items = match ytdlp {
+                    let ytdlp_for_search = ytdlp.clone();
+                    let mut items: Vec<(String, String)> = match ytdlp_for_search {
                         Some(tool) => converter::search_youtube(&tool, &step.query, limit)
                             .into_iter()
                             .map(|(title, url)| (url, title))
                             .collect(),
                         None => Vec::new(),
                     };
+                    // If the only result does not even contain the query, retry
+                    // with a refined query (helps '심장이아파' -> '심장이 아파').
+                    if items.len() == 1 {
+                        let normalize = |s: &str| -> String {
+                            s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+                        };
+                        let qn = normalize(&step.query);
+                        let tn = normalize(&items[0].1);
+                        if !qn.is_empty() && !tn.contains(&qn) && qn.len() >= 2 {
+                            if let Some(tool) = ytdlp {
+                                let refined = format!("{} 노래", step.query.trim());
+                                let extra = converter::search_youtube(&tool, &refined, limit)
+                                    .into_iter()
+                                    .map(|(title, url)| (url, title))
+                                    .collect::<Vec<_>>();
+                                if !extra.is_empty() {
+                                    items = extra;
+                                }
+                            }
+                        }
+                    }
+                    // For "새로/다른" requests, drop candidates already in the
+                    // library so we do not re-download the same song.
+                    let last = self.ai_tab.last_prompt.to_lowercase();
+                    let wants_new = last.contains("새로") || last.contains("다른") || last.contains("새");
+                    if wants_new && !items.is_empty() {
+                        let existing: Vec<String> = self
+                            .tracks
+                            .iter()
+                            .map(|t| {
+                                t.title.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect::<String>()
+                            })
+                            .collect();
+                        let filtered: Vec<(String, String)> = items
+                            .iter()
+                            .filter(|(_, title)| {
+                                let tn: String = title.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
+                                !existing.iter().any(|e| !e.is_empty() && (tn.contains(e) || e.contains(&tn)))
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered.is_empty() {
+                            items = filtered;
+                        }
+                    }
+                    // When several results come back, ask the AI to pick the
+                    // actual song (not a sports clip / compilation) so the
+                    // first result is the one we download by default.
+                    if items.len() > 1 {
+                        if let Some(account) = self.active_ai_account() {
+                            if let Some(kind) = ProviderKind::from_slug(&account.kind) {
+                                let candidates: Vec<(String, String)> =
+                                    items.iter().map(|(url, title)| (title.clone(), url.clone())).collect();
+                                if let Ok((url, _usage, _model)) =
+                                    providers::pick_song(kind, &account, &step.query, &candidates)
+                                {
+                                    if let Some(pos) = items.iter().position(|(u, _)| *u == url) {
+                                        if pos != 0 {
+                                            let picked = items.remove(pos);
+                                            items.insert(0, picked);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let count = items.len();
                     Self::remember_agent_items(&mut context, step, items);
                     results.push(format!("YouTube에서 '{}' 검색: {}개", step.query, count));
@@ -1260,9 +1909,35 @@ impl YtMp3App {
 
         // Auto DJ with nothing playing: start a song after all steps have run,
         // so a play or download step is never preempted.
-        if self.player_tab.auto_dj
+        let radio_fetches = self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs());
+        // Only when this request turned the radio on: "볼륨 줄여" while the
+        // radio plays must not fetch songs.
+        let radio_started = steps
+            .iter()
+            .any(|step| step.kind == providers::AgentStepKind::AutoDj && step.enabled);
+        if self.player_tab.auto_dj && radio_fetches && radio_started {
+            let idle = self.player.current_path().is_empty() && self.agent_autoplay_jobs.is_empty();
+            let plays_own_song = steps.iter().any(|step| {
+                matches!(
+                    step.kind,
+                    providers::AgentStepKind::Play
+                        | providers::AgentStepKind::Download
+                        | providers::AgentStepKind::QueueAdd
+                )
+            });
+            // "더 좋은 노래 틀어줘 / 바로 틀어줘 / 시티팝으로 바꿔줘" while the
+            // radio plays: switch now instead of waiting for the song to end.
+            let switch_now = !plays_own_song
+                && (radio_was_on || wants_play_now(&self.ai_tab.last_prompt));
+            if idle || switch_now {
+                self.start_auto_dj();
+            } else {
+                // Get the next song ready so the radio has no gap.
+                self.start_radio_pick(false);
+            }
+        } else if self.player_tab.auto_dj
             && self.player.current_path().is_empty()
-            && self.agent_autoplay_job.is_none()
+            && self.agent_autoplay_jobs.is_empty()
         {
             let blocked = self.auto_dj_blocked_paths();
             let track = self
@@ -1308,60 +1983,6 @@ impl YtMp3App {
         context.insert("last".to_string(), items);
     }
 
-    /// Look up the target (path or URL) and title a step refers to.
-    fn agent_lookup(
-        &self,
-        step: &providers::AgentStep,
-        context: &HashMap<String, Vec<(String, String)>>,
-    ) -> Option<(String, String)> {
-        if !step.path.is_empty() {
-            let title = step
-                .path
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(&step.path)
-                .to_string();
-            return Some((step.path.clone(), title));
-        }
-        for key in [step.from.as_str(), "last"] {
-            if key.is_empty() {
-                continue;
-            }
-            if let Some(items) = context.get(key) {
-                if items.is_empty() {
-                    continue;
-                }
-                let index = step.index.min(items.len() - 1);
-                return Some(items[index].clone());
-            }
-        }
-        None
-    }
-
-    /// Resolve a step to (target, title), searching YouTube when needed.
-    fn agent_resolve(
-        &self,
-        step: &providers::AgentStep,
-        context: &HashMap<String, Vec<(String, String)>>,
-    ) -> Result<(String, String), String> {
-        if let Some(found) = self.agent_lookup(step, context) {
-            return Ok(found);
-        }
-        if !step.query.trim().is_empty() {
-            let ytdlp = converter::ytdlp_path("")
-                .ok_or_else(|| "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string())?;
-            let candidates = converter::search_youtube(&ytdlp, step.query.trim(), 3);
-            if let Some((title, url)) = candidates.into_iter().next() {
-                return Ok((url, title));
-            }
-            return Err(format!(
-                "YouTube에서 '{}'를 찾지 못했습니다.",
-                step.query.trim()
-            ));
-        }
-        Err("재생할 곡을 찾지 못했습니다.".to_string())
-    }
-
     /// Queue a download job. `autoplay` plays the file when it finishes.
     fn enqueue_agent_download(
         &mut self,
@@ -1374,7 +1995,9 @@ impl YtMp3App {
         if self.jobs.iter().any(|job| {
             job.url == url && matches!(job.status, JobStatus::Waiting | JobStatus::Running)
         }) {
-            return Err(format!("이미 다운로드 중입니다: {title}"));
+            return Err(format!(
+                "이미 다운로드 중입니다: {title} — 완료되면 자동으로 재생합니다. 잠시만 기다려주세요."
+            ));
         }
         let ytdlp = converter::ytdlp_path("")
             .ok_or_else(|| "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string())?;
@@ -1433,7 +2056,7 @@ impl YtMp3App {
         let cancel = Arc::new(Mutex::new(false));
         self.cancel_flags.insert(id, cancel.clone());
         if autoplay {
-            self.agent_autoplay_job = Some(id);
+            self.agent_autoplay_jobs.insert(id);
         }
 
         let url = url.to_string();
@@ -1451,33 +2074,121 @@ impl YtMp3App {
         Ok(id)
     }
 
+    /// Resolve a step to one song, in a fixed order every action shares:
+    /// explicit path -> earlier result -> library -> running download -> YouTube.
+    fn resolve_track(
+        &self,
+        step: &providers::AgentStep,
+        context: &HashMap<String, Vec<(String, String)>>,
+    ) -> Resolved {
+        let query = step.query.trim();
+
+        if !step.path.is_empty() {
+            let title = step
+                .path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&step.path)
+                .to_string();
+            return Resolved::Local { path: step.path.clone(), title };
+        }
+
+        if let Some((target, title)) = context_item(context, &step.from, step.index, query) {
+            return self.classify_target(target, title, query);
+        }
+
+        if query.is_empty() {
+            return Resolved::NotFound("재생할 곡을 찾지 못했습니다.".to_string());
+        }
+        if let Some(found) = self.local_or_downloading(query, "") {
+            return found;
+        }
+        let Some(ytdlp) = converter::ytdlp_path("") else {
+            return Resolved::NotFound(
+                "yt-dlp 를 찾을 수 없습니다. 설정에서 설치해주세요.".to_string(),
+            );
+        };
+        let candidates = converter::search_youtube(&ytdlp, query, 3);
+        match pick_best_match(&candidates, query, step.kind_hint) {
+            Some((title, url)) => self.classify_target(url, title, query),
+            None => Resolved::NotFound(format!("YouTube에서 '{query}'를 찾지 못했습니다.")),
+        }
+    }
+
+    /// A found target: a local path stays local, a URL is checked against
+    /// the library and the running downloads before it is downloaded.
+    fn classify_target(&self, target: String, title: String, query: &str) -> Resolved {
+        if !target.starts_with("http") {
+            return Resolved::Local { path: target, title };
+        }
+        let wanted = if title.trim().is_empty() { query } else { title.as_str() };
+        if let Some(found) = self.local_or_downloading(wanted, &target) {
+            return found;
+        }
+        Resolved::Remote { url: target, title }
+    }
+
+    /// The song as a library file or a download already in progress.
+    fn local_or_downloading(&self, wanted: &str, url: &str) -> Option<Resolved> {
+        let active: Vec<(usize, &str, &str)> = self
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.status, JobStatus::Waiting | JobStatus::Running))
+            .map(|job| (job.id, job.url.as_str(), job.title.as_str()))
+            .collect();
+        find_local_or_downloading(&self.tracks, &active, wanted, url)
+    }
+
+    /// Fill in the title a model left out, from the user's own request.
+    fn fill_missing_title(&self, step: &mut providers::AgentStep) -> Result<(), String> {
+        if !step.query.trim().is_empty() || !step.from.is_empty() || !step.path.is_empty() {
+            return Ok(());
+        }
+        match empty_play_title(&self.ai_tab.last_prompt) {
+            EmptyPlay::Title(title) => {
+                step.query = title;
+                Ok(())
+            }
+            _ => Err("어떤 곡인지 알 수 없었어요. 곡 이름을 다시 말해주세요.".to_string()),
+        }
+    }
+
     /// Download the item a step refers to.
     fn agent_download(
         &mut self,
         step: &providers::AgentStep,
         context: &mut HashMap<String, Vec<(String, String)>>,
     ) -> String {
-        let (target, title) = match self.agent_resolve(step, context) {
-            Ok(found) => found,
-            Err(e) => return e,
-        };
-
-        if !target.starts_with("http") {
-            if step.autoplay {
-                return self.play_local_agent_file(&target, &title);
-            }
-            return format!("이미 라이브러리에 있습니다: {title}");
+        let mut step = step.clone();
+        if let Err(e) = self.fill_missing_title(&mut step) {
+            return e;
         }
-
-        match self.enqueue_agent_download(&target, &title, step, step.autoplay) {
-            Ok(_) => {
+        match self.resolve_track(&step, context) {
+            Resolved::Local { path, title } => {
                 if step.autoplay {
-                    format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
+                    self.play_local_agent_file(&path, &title)
                 } else {
-                    format!("다운로드 시작: {title}")
+                    format!("이미 라이브러리에 있습니다: {title}")
                 }
             }
-            Err(e) => e,
+            Resolved::Downloading { job_id, title } => {
+                if step.autoplay {
+                    self.agent_autoplay_jobs.insert(job_id);
+                    format!("'{title}' 이미 다운로드 중이에요. 끝나면 재생합니다.")
+                } else {
+                    format!("이미 다운로드 중입니다: {title}")
+                }
+            }
+            Resolved::Remote { url, title } => {
+                match self.enqueue_agent_download(&url, &title, &step, step.autoplay) {
+                    Ok(_) if step.autoplay => {
+                        format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
+                    }
+                    Ok(_) => format!("다운로드 시작: {title}"),
+                    Err(e) => e,
+                }
+            }
+            Resolved::NotFound(e) => e,
         }
     }
 
@@ -1499,35 +2210,43 @@ impl YtMp3App {
             "재생 중인",
             "방금 그 곡",
         ];
-        let wants_current = self_reference
-            .iter()
-            .any(|word| step.query.contains(word))
-            || (step.query.is_empty() && step.from.is_empty() && step.path.is_empty());
+        let mut step = step.clone();
+        let empty = step.query.trim().is_empty() && step.from.is_empty() && step.path.is_empty();
+        let mut wants_current = self_reference.iter().any(|word| step.query.contains(word));
+        if empty {
+            // The model left out the title: take it from this request
+            // ("TURN ON THE RADIO 틀어줘"), never silently replay the current song.
+            match empty_play_title(&self.ai_tab.last_prompt) {
+                EmptyPlay::Title(title) => step.query = title,
+                EmptyPlay::Current => wants_current = true,
+                EmptyPlay::Unknown => {
+                    return "어떤 곡을 틀지 알 수 없었어요. 곡 이름을 다시 말해주세요.".to_string();
+                }
+            }
+        }
         if wants_current {
             let current = self.player.current_path().to_string();
-            if !current.is_empty() {
-                let title = current
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&current)
-                    .to_string();
-                return self.play_local_agent_file(&current, &title);
+            if current.is_empty() {
+                return "재생 중인 곡이 없습니다. 먼저 곡을 골라주세요.".to_string();
             }
-            return "재생 중인 곡이 없습니다. 먼저 곡을 골라주세요.".to_string();
+            let title = current.rsplit(['\\', '/']).next().unwrap_or(&current).to_string();
+            return self.play_local_agent_file(&current, &title);
         }
 
-        let (target, title) = match self.agent_resolve(step, context) {
-            Ok(found) => found,
-            Err(e) => return e,
-        };
-
-        if target.starts_with("http") {
-            return match self.enqueue_agent_download(&target, &title, step, true) {
-                Ok(_) => format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다."),
-                Err(e) => e,
-            };
+        match self.resolve_track(&step, context) {
+            Resolved::Local { path, title } => self.play_local_agent_file(&path, &title),
+            Resolved::Downloading { job_id, title } => {
+                self.agent_autoplay_jobs.insert(job_id);
+                format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
+            }
+            Resolved::Remote { url, title } => {
+                match self.enqueue_agent_download(&url, &title, &step, true) {
+                    Ok(_) => format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다."),
+                    Err(e) => e,
+                }
+            }
+            Resolved::NotFound(e) => e,
         }
-        self.play_local_agent_file(&target, &title)
     }
 
     fn play_local_agent_file(&mut self, path: &str, title: &str) -> String {
@@ -1551,34 +2270,43 @@ impl YtMp3App {
         step: &providers::AgentStep,
         context: &mut HashMap<String, Vec<(String, String)>>,
     ) -> String {
-        let (target, title) = match self.agent_resolve(step, context) {
-            Ok(found) => found,
-            Err(e) => return e,
-        };
-
-        if target.starts_with("http") {
-            return match self.enqueue_agent_download(&target, &title, step, false) {
-                Ok(id) => {
-                    self.agent_queue_jobs.insert(id, title.clone());
-                    format!("'{title}' 다운로드가 끝나면 큐에 추가합니다.")
-                }
-                Err(e) => e,
-            };
+        let mut step = step.clone();
+        if let Err(e) = self.fill_missing_title(&mut step) {
+            return e;
         }
+        match self.resolve_track(&step, context) {
+            Resolved::Local { path, title } => self.queue_local_track(&path, &title),
+            Resolved::Downloading { job_id, title } => {
+                self.agent_queue_jobs.insert(job_id, title.clone());
+                format!("'{title}' 다운로드가 끝나면 큐에 추가합니다.")
+            }
+            Resolved::Remote { url, title } => {
+                match self.enqueue_agent_download(&url, &title, &step, false) {
+                    Ok(id) => {
+                        self.agent_queue_jobs.insert(id, title.clone());
+                        format!("'{title}' 다운로드가 끝나면 큐에 추가합니다.")
+                    }
+                    Err(e) => e,
+                }
+            }
+            Resolved::NotFound(e) => e,
+        }
+    }
 
-        if self.player_tab.queue.iter().any(|track| track.path == target) {
-            return "이미 큐에 있습니다.".to_string();
+    fn queue_local_track(&mut self, path: &str, title: &str) -> String {
+        if self.player_tab.queue.iter().any(|track| track.path == path) {
+            return format!("이미 큐에 있습니다: {title}");
         }
         let track = self
             .tracks
             .iter()
-            .find(|track| track.path == target)
+            .find(|track| track.path == path)
             .cloned()
             .unwrap_or_else(|| crate::library::Track {
-                id: target.clone(),
-                path: target.clone(),
-                file_name: title.clone(),
-                title: title.clone(),
+                id: path.to_string(),
+                path: path.to_string(),
+                file_name: title.to_string(),
+                title: title.to_string(),
                 artist: String::new(),
                 album: String::new(),
                 ext: "mp3".into(),
@@ -1586,6 +2314,10 @@ impl YtMp3App {
                 modified_at: 0,
             });
         self.player_tab.queue.push(track);
+        if self.player_tab.auto_dj {
+            // Auto DJ plays it right after the current song.
+            self.up_next.push_back(path.to_string());
+        }
         format!("큐에 추가: {title}")
     }
 
@@ -1629,6 +2361,37 @@ impl YtMp3App {
                 top_artists.join(", ")
             }
         )
+    }
+
+    /// Find a library track whose title/file name matches `wanted`.
+    fn find_library_track_for(&self, wanted: &str) -> Option<crate::library::Track> {
+        match_library_track(&self.tracks, wanted).cloned()
+    }
+
+    /// Kick off a background fetch of the YouTube thumbnail for `path` (if any).
+    fn request_thumbnail(&mut self, path: &str) {
+        if path.is_empty() || self.thumbnail_requested.contains(path) {
+            return;
+        }
+        let Some(vid) = self.video_ids.get(path).cloned() else {
+            return;
+        };
+        self.thumbnail_requested.insert(path.to_string());
+        let url = format!("https://img.youtube.com/vi/{vid}/mqdefault.jpg");
+        let tx = self.worker_tx.clone();
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build();
+            if let Ok(client) = client {
+                if let Ok(resp) = client.get(&url).send() {
+                    if let Ok(bytes) = resp.bytes() {
+                        let _ = tx.send(WorkerMessage::Thumbnail(path, bytes.to_vec()));
+                    }
+                }
+            }
+        });
     }
 
     /// A short description of what is playing right now.
@@ -1682,6 +2445,8 @@ impl YtMp3App {
     }
 
     /// Apply the clean-up plan (tags, names, folders, duplicates).
+    ///
+    /// Runs in a background thread so a large library never freezes the UI.
     fn apply_library_plan(&mut self) {
         let plans = std::mem::take(&mut self.ai_tab.pending_tidy);
         if plans.is_empty() {
@@ -1689,42 +2454,19 @@ impl YtMp3App {
         }
         let Some(ffmpeg) = converter::ffmpeg_path(&self.settings.ffmpeg_path) else {
             self.show_toast("ffmpeg 이 없어 태그를 쓸 수 없습니다.", true);
+            self.ai_tab.pending_tidy = plans;
             return;
         };
 
+        self.ai_tab.busy = true;
+        self.ai_tab.status = "파일을 정리하는 중...".into();
         let root = PathBuf::from(self.settings.audio_root());
-        let results = library_ops::apply_plan(&ffmpeg, &root, &plans);
-
-        let mut lines: Vec<String> = Vec::new();
-        let mut changed = 0;
-        for result in results {
-            let name = result
-                .target
-                .as_ref()
-                .and_then(|target| target.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or(&result.label)
-                .to_string();
-            if let Some(error) = result.error {
-                lines.push(format!("· {} — {error}", result.label));
-                continue;
-            }
-            changed += 1;
-            if result.duplicate {
-                lines.push(format!("· {} — 중복이라 '_중복' 폴더로 옮김", result.label));
-            } else {
-                lines.push(format!("· {} → {name}", result.label));
-            }
-        }
-
-        self.ai_tab.messages.push(ChatMessage::assistant(format!(
-            "{}개 파일을 정리했습니다.\n{}",
-            changed,
-            lines.join("\n")
-        )));
-        self.ai_tab.status = format!("{changed}개 파일 정리 완료");
-        self.reload_library();
-        self.show_toast(&format!("{changed}개 파일 정리 완료"), false);
+        let id = self.next_request_id();
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let results = library_ops::apply_plan(&ffmpeg, &root, &plans);
+            let _ = tx.send(WorkerMessage::LibraryApplied(id, results));
+        });
     }
 
     /// Ask the assistant to build a play queue out of the library.
@@ -1841,8 +2583,246 @@ impl YtMp3App {
         }
     }
 
+    /// Ask the assistant for songs that fit the radio, find them on YouTube
+    /// (in the background) and come back with `RadioPicks`.
+    /// `play_now`: play the first pick; otherwise only get the next one ready.
+    fn start_radio_pick(&mut self, play_now: bool) {
+        if self.radio_busy {
+            return;
+        }
+        // The next song is already ready (or downloading).
+        if !play_now && (!self.radio_ready.is_empty() || !self.radio_prefetch_jobs.is_empty()) {
+            return;
+        }
+        let Some(radio) = self.radio.clone() else {
+            return;
+        };
+        let Some(mut account) = self.active_ai_account() else {
+            if play_now {
+                self.play_auto_dj_fallback();
+            }
+            return;
+        };
+        let Some(kind) = ProviderKind::from_slug(&account.kind) else {
+            if play_now {
+                self.play_auto_dj_fallback();
+            }
+            return;
+        };
+        if account.kind == "gemini" {
+            account.model = providers::gemini::DEFAULT_MODEL.to_string();
+        }
+        let Some(ytdlp) = converter::ytdlp_path("") else {
+            self.ai_tab.messages.push(ChatMessage::assistant(
+                "yt-dlp 가 없어 새 곡을 찾을 수 없습니다. 설정에서 설치해주세요.".to_string(),
+            ));
+            if play_now {
+                self.play_auto_dj_fallback();
+            }
+            return;
+        };
+
+        // Do not suggest what was just played or already picked.
+        let mut avoid: Vec<String> = self
+            .recent_plays
+            .iter()
+            .rev()
+            .take(15)
+            .filter_map(|path| self.tracks.iter().find(|track| &track.path == path))
+            .map(|track| {
+                if track.title.is_empty() {
+                    track.file_name.clone()
+                } else {
+                    track.title.clone()
+                }
+            })
+            .collect();
+        avoid.extend(self.radio_labels.iter().rev().take(20).cloned());
+        if radio.prefer_new {
+            // "새로운 곡": nothing the user already owns.
+            avoid.extend(
+                self.tracks
+                    .iter()
+                    .take(40)
+                    .map(|track| if track.title.is_empty() { track.file_name.clone() } else { track.title.clone() }),
+            );
+        }
+        let request = radio.recommend_request(&avoid, 4);
+
+        self.radio_busy = true;
+        if play_now {
+            self.player_tab.status = format!("📻 {} — 다음 곡을 찾는 중...", radio.describe());
+        }
+        let generation = self.radio_gen;
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let mut picks: Vec<(String, String, String)> = Vec::new();
+            if let Ok((items, _, _)) = providers::plan_items(kind, &account, &request) {
+                for item in items {
+                    if picks.len() >= 3 {
+                        break;
+                    }
+                    let query = item.search_query();
+                    if query.trim().is_empty() {
+                        continue;
+                    }
+                    let candidates = converter::search_youtube(&ytdlp, &query, 3);
+                    if let Some((title, url)) =
+                        pick_best_match(&candidates, &item.title, providers::PlanKind::Music)
+                    {
+                        picks.push((item.label(), title, url));
+                    }
+                }
+            }
+            let _ = tx.send(WorkerMessage::RadioPicks { generation, play_now, picks });
+        });
+    }
+
+    /// The radio found songs: play one now and/or get the next one ready.
+    fn on_radio_picks(&mut self, play_now: bool, picks: Vec<(String, String, String)>) {
+        self.radio_busy = false;
+        if !self.player_tab.auto_dj {
+            return;
+        }
+        let Some(radio) = self.radio.clone() else {
+            return;
+        };
+        let blocked = self.auto_dj_blocked_paths();
+        let mut want_play = play_now;
+        let mut want_prefetch = self.radio_ready.is_empty() && self.radio_prefetch_jobs.is_empty();
+
+        for (label, title, url) in picks {
+            if !want_play && !want_prefetch {
+                break;
+            }
+            let names = [normalize_title(&label), normalize_title(&title)];
+            if names
+                .iter()
+                .any(|name| !name.is_empty() && self.radio.as_ref().is_some_and(|r| r.picked.contains(name)))
+            {
+                continue;
+            }
+            let found = self
+                .local_or_downloading(&title, &url)
+                .unwrap_or(Resolved::Remote { url: url.clone(), title: title.clone() });
+            if let Resolved::Local { path, .. } = &found {
+                // Just played, or "새로운 곡" and the user already has it.
+                if blocked.contains(path)
+                    || (radio.prefer_new && radio.source == RadioSource::Youtube)
+                {
+                    continue;
+                }
+            }
+            if let Some(radio) = self.radio.as_mut() {
+                radio.picked.extend(names.into_iter().filter(|name| !name.is_empty()));
+            }
+            self.radio_labels.push(label.clone());
+
+            if want_play {
+                want_play = false;
+                let note = match found {
+                    Resolved::Local { path, title } => self.play_local_agent_file(&path, &title),
+                    Resolved::Downloading { job_id, .. } => {
+                        self.agent_autoplay_jobs.insert(job_id);
+                        format!("'{label}' 다운로드 중... 끝나면 재생합니다.")
+                    }
+                    Resolved::Remote { url, title } => {
+                        match self.enqueue_agent_download(&url, &title, &providers::AgentStep::default(), true) {
+                            Ok(_) => format!("'{label}' 다운로드 중... 끝나면 재생합니다."),
+                            Err(e) => e,
+                        }
+                    }
+                    Resolved::NotFound(e) => e,
+                };
+                self.ai_tab
+                    .messages
+                    .push(ChatMessage::assistant(format!("📻 {}: {note}", radio.describe())));
+            } else {
+                want_prefetch = false;
+                match found {
+                    Resolved::Local { path, .. } => self.radio_ready.push_back(path),
+                    Resolved::Downloading { job_id, .. } => {
+                        self.radio_prefetch_jobs.insert(job_id);
+                    }
+                    Resolved::Remote { url, title } => {
+                        if let Ok(id) = self.enqueue_agent_download(
+                            &url,
+                            &title,
+                            &providers::AgentStep::default(),
+                            false,
+                        ) {
+                            self.radio_prefetch_jobs.insert(id);
+                        }
+                    }
+                    Resolved::NotFound(_) => {}
+                }
+            }
+        }
+
+        if want_play {
+            // Nothing new came back (offline, quota): keep the music going.
+            self.ai_tab.messages.push(ChatMessage::assistant(
+                "📻 새 곡을 찾지 못해 라이브러리에서 다음 곡을 틀어요.".to_string(),
+            ));
+            self.play_auto_dj_fallback();
+        }
+    }
+
     /// Let the assistant pick the next song (auto DJ).
     fn start_auto_dj(&mut self) {
+        // 1. Songs the user asked for next come first.
+        while let Some(path) = self.up_next.pop_front() {
+            if !std::path::Path::new(&path).exists() {
+                continue;
+            }
+            let title = self
+                .tracks
+                .iter()
+                .find(|track| track.path == path)
+                .map(|track| {
+                    if track.title.is_empty() {
+                        track.file_name.clone()
+                    } else {
+                        track.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string());
+            let note = self.play_local_agent_file(&path, &title);
+            self.player_tab.status = note;
+            if self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs())
+                && self.up_next.is_empty()
+            {
+                self.start_radio_pick(false);
+            }
+            return;
+        }
+        // 2. Radio: a song that is already downloaded plays at once; one that
+        //    is still downloading plays when it is ready.
+        if self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs()) {
+            while let Some(path) = self.radio_ready.pop_front() {
+                if !std::path::Path::new(&path).exists() {
+                    continue;
+                }
+                let title = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                let note = self.play_local_agent_file(&path, &title);
+                self.ai_tab.messages.push(ChatMessage::assistant(format!("📻 {note}")));
+                self.start_radio_pick(false);
+                return;
+            }
+            if let Some(id) = self.radio_prefetch_jobs.iter().next().copied() {
+                self.radio_prefetch_jobs.remove(&id);
+                self.agent_autoplay_jobs.insert(id);
+                self.player_tab.status = "📻 다음 곡 다운로드가 끝나면 재생합니다.".into();
+                return;
+            }
+            self.start_radio_pick(true);
+            return;
+        }
+        self.start_library_dj();
+    }
+
+    /// Library auto DJ: the assistant picks the next song from the library.
+    fn start_library_dj(&mut self) {
         // Auto DJ runs in its own thread: a chat request must not stop the
         // music. Without this the DJ would silently stop when the user is
         // talking to the assistant.
@@ -1916,11 +2896,15 @@ impl YtMp3App {
         let request = format!(
             "지금 마지막으로 들은 곡은 \"{last_title}\" 입니다. \
              최근에 들은 곡: {}. 이 곡들은 다시 고르지 마세요. \
-             이 흐름에 이어서 듣기 좋은 곡을 1곡만 골라주세요.",
+             이 흐름에 이어서 듣기 좋은 곡을 1곡만 골라주세요.{}",
             if recent_titles.is_empty() {
                 "없음".to_string()
             } else {
                 recent_titles.join(", ")
+            },
+            match &self.radio {
+                Some(radio) => format!(" 사용자가 원하는 조건: {}.", radio.describe()),
+                None => String::new(),
             }
         );
 
@@ -2126,6 +3110,184 @@ impl YtMp3App {
 #[cfg(test)]
 mod tests {
     use super::{blocked_recent_paths, remember_recent_play};
+    use super::{
+        context_item, empty_play_title, find_local_or_downloading, match_library_track, EmptyPlay,
+        Resolved,
+    };
+    use std::collections::HashMap;
+
+    fn dj_step(genre: &str, prefer_new: bool, source: &str) -> crate::providers::AgentStep {
+        crate::providers::AgentStep {
+            kind: crate::providers::AgentStepKind::AutoDj,
+            enabled: true,
+            genre: genre.into(),
+            prefer_new,
+            source: source.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_jpop_radio_with_new_songs_fetches_from_youtube() {
+        let radio = super::RadioSession::from_step(&dj_step("J-POP", true, "")).unwrap();
+        assert_eq!(radio.source, super::RadioSource::Youtube);
+        assert!(radio.fetches_new_songs());
+        assert_eq!(radio.describe(), "J-POP · 새로운 곡");
+        let request = radio.recommend_request(&["轍～Wadachi～".to_string()], 4);
+        assert!(request.contains("J-POP"));
+        assert!(request.contains("4곡"));
+        assert!(request.contains("轍～Wadachi～"), "already played songs are excluded");
+    }
+
+    #[test]
+    fn radio_source_follows_the_request() {
+        use super::{RadioSession, RadioSource};
+        // A plain "auto DJ on" keeps the library DJ.
+        assert!(RadioSession::from_step(&dj_step("", false, "")).is_none());
+        // A genre without "new songs": library or YouTube, whatever fits.
+        assert_eq!(
+            RadioSession::from_step(&dj_step("발라드", false, "")).unwrap().source,
+            RadioSource::Mixed
+        );
+        // "내 음악에서만" wins over everything else.
+        let radio = RadioSession::from_step(&dj_step("J-POP", true, "library")).unwrap();
+        assert_eq!(radio.source, RadioSource::Library);
+        assert!(!radio.fetches_new_songs());
+    }
+
+    #[test]
+    fn a_named_song_never_falls_back_to_the_last_result() {
+        let mut context = HashMap::new();
+        context.insert(
+            "last".to_string(),
+            vec![("https://youtu.be/wadachi".to_string(), "Wadachi".to_string())],
+        );
+        // play{query:"TURN ON THE RADIO"} must search for that song.
+        assert!(context_item(&context, "", 0, "TURN ON THE RADIO").is_none());
+        // A step without a title may use the last result.
+        assert_eq!(context_item(&context, "", 0, "").unwrap().1, "Wadachi");
+        // An explicit reference always wins.
+        context.insert(
+            "r1".to_string(),
+            vec![
+                ("u0".to_string(), "first".to_string()),
+                ("u1".to_string(), "second".to_string()),
+            ],
+        );
+        assert_eq!(context_item(&context, "r1", 1, "anything").unwrap().1, "second");
+        assert_eq!(context_item(&context, "r1", 9, "").unwrap().1, "second");
+    }
+
+    #[test]
+    fn resolving_prefers_the_library_then_a_running_download() {
+        let tracks = library();
+        let jobs = [(7, "https://youtu.be/radio", "SPYAIR - TURN ON THE RADIO")];
+
+        // In the library: play the file, never download. A Korean spelling
+        // ("와다치") is matched via the YouTube title the search returns.
+        assert!(matches!(
+            find_local_or_downloading(&tracks, &jobs, "Wadachi", ""),
+            Some(Resolved::Local { .. })
+        ));
+        assert!(matches!(
+            find_local_or_downloading(
+                &tracks,
+                &jobs,
+                "SPYAIR 『轍～Wadachi～』Music Video（1/8公開映画『銀魂 THE FINAL』主題歌）",
+                "https://youtu.be/wadachi"
+            ),
+            Some(Resolved::Local { .. })
+        ));
+        // Already downloading (same URL, or the title matches): reuse the job.
+        assert!(matches!(
+            find_local_or_downloading(&tracks, &jobs, "anything", "https://youtu.be/radio"),
+            Some(Resolved::Downloading { job_id: 7, .. })
+        ));
+        assert!(matches!(
+            find_local_or_downloading(&tracks, &jobs, "TURN ON THE RADIO", ""),
+            Some(Resolved::Downloading { job_id: 7, .. })
+        ));
+        // Neither: the caller searches YouTube.
+        assert!(find_local_or_downloading(&tracks, &jobs, "Pretender", "").is_none());
+    }
+
+    fn track(file_name: &str, title: &str, artist: &str) -> crate::library::Track {
+        crate::library::Track {
+            id: file_name.into(),
+            path: format!("C:/music/{file_name}"),
+            file_name: file_name.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            ext: "mp3".into(),
+            size: 0,
+            modified_at: 0,
+        }
+    }
+
+    fn library() -> Vec<crate::library::Track> {
+        vec![
+            track(
+                "SPYAIR 『轍～Wadachi～』Music Video（1/8公開映画『銀魂 THE FINAL』主題歌）.mp3",
+                "轍～Wadachi～",
+                "SPYAIR",
+            ),
+            track("달의하루 『염라』 MV.mp3", "", ""),
+            track("Leina - 선잠.mp3", "", ""),
+        ]
+    }
+
+    #[test]
+    fn a_different_upload_of_a_local_song_is_found() {
+        let tracks = vec![track(
+            "날 격렬하게 연주해줘🎸 Leina - 선잠(utatane) [가사발음한글 자막해석].mp3",
+            "",
+            "",
+        )];
+        assert!(match_library_track(&tracks, "Leina『うたたね - utatane』MV").is_some());
+    }
+
+    #[test]
+    fn a_song_name_in_the_request_is_reported() {
+        let tracks = library();
+        let hits = super::library_hits(&tracks, "선잠으로 노래 바꿔줘");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("선잠"));
+        assert!(super::library_hits(&tracks, "비오는날 듣기 좋은 JPOP 틀어줘").is_empty());
+        assert!(super::wants_play_now("더 좋은 노래 틀어줘"));
+        assert!(!super::wants_play_now("고마워"));
+    }
+
+    #[test]
+    fn a_shared_artist_is_not_the_same_song() {
+        let tracks = library();
+        assert!(match_library_track(&tracks, "SPYAIR - TURN ON THE RADIO (Official Video)").is_none());
+        assert!(match_library_track(&tracks, "TURN ON THE LADIO").is_none());
+    }
+
+    #[test]
+    fn finds_songs_already_in_the_library() {
+        let tracks = library();
+        let found = |q: &str| match_library_track(&tracks, q).map(|t| t.file_name.clone());
+        assert!(found("SPYAIR 『轍～Wadachi～』Music Video（1/8公開映画『銀魂 THE FINAL』主題歌）").unwrap().contains("Wadachi"));
+        assert!(found("Wadachi").unwrap().contains("Wadachi"));
+        assert!(found("염라").unwrap().contains("염라"));
+        assert!(found("날 격렬하게 연주해줘: Leina - 선잠(utatane) [가사/발음/한글 자막/해석]").unwrap().contains("선잠"));
+    }
+
+    #[test]
+    fn an_empty_play_takes_the_title_from_the_request() {
+        assert_eq!(
+            empty_play_title("TURN ON THE LADIO 틀어줘"),
+            EmptyPlay::Title("TURN ON LADIO".into())
+        );
+        assert_eq!(empty_play_title("틀어줘"), EmptyPlay::Current);
+        assert_eq!(empty_play_title("다시 틀어줘"), EmptyPlay::Current);
+        assert_eq!(
+            empty_play_title("ai 자동 재생켜줘 그리고 이 노래 다음에 와다치 틀어줘"),
+            EmptyPlay::Unknown
+        );
+    }
 
     /// Full AI flow: search YouTube, let the provider pick a song, download it.
     ///
@@ -2580,6 +3742,7 @@ mod tests {
             "프리텐더 받고 틀어줘",
             summary,
             now_playing,
+            "",
         )
         .expect("the assistant did not plan anything");
         println!("reply: {reply}");
@@ -2601,6 +3764,7 @@ mod tests {
             "기분 꿀꿀한데 신나는 노래 틀어줘 그리고 자동 추천으로 계속 틀어줘",
             summary,
             now_playing,
+            "",
         )
         .expect("the assistant did not plan anything");
         println!("reply: {reply}");
@@ -2621,6 +3785,7 @@ mod tests {
             "캐치캐치 받아줘",
             summary,
             now_playing,
+            "",
         )
         .expect("the assistant did not plan anything");
         println!("reply: {reply}");
@@ -2639,6 +3804,7 @@ mod tests {
             "프리텐더 받으라고",
             summary,
             now_playing,
+            "",
         )
         .expect("the assistant did not plan anything");
         println!("reply: {reply}");
@@ -2697,6 +3863,7 @@ mod tests {
                 prompt,
                 summary,
                 now_playing,
+                "",
             )
             .expect("the assistant did not plan anything");
             println!("\n[{prompt}]");
@@ -2886,6 +4053,11 @@ impl eframe::App for YtMp3App {
         // Remember what actually played so auto DJ can avoid repeats.
         self.track_play_history();
         self.poll_workers();
+        // Fetch the YouTube thumbnail of whatever is playing right now.
+        let current = self.player.current_path().to_string();
+        if !current.is_empty() {
+            self.request_thumbnail(&current);
+        }
         self.poll_login();
         self.refresh_expiring_tokens();
 
@@ -2925,7 +4097,12 @@ impl eframe::App for YtMp3App {
                 .show(ctx, |ui| {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("YT MP3").heading());
+                        ui.label(
+                            egui::RichText::new("YT MP3")
+                                .heading()
+                                .color(ui::common::accent())
+                                .strong(),
+                        );
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -3026,6 +4203,8 @@ impl eframe::App for YtMp3App {
                     state: &mut self.player_tab,
                     queue,
                     on_open_folder: &self.settings.audio_root(),
+                    thumbnail_bytes: Some(&self.thumbnail_bytes),
+                    thumbnail_textures: Some(&mut self.thumbnail_textures),
                 };
                 view.show(ui);
             }
@@ -3097,6 +4276,8 @@ impl eframe::App for YtMp3App {
                         models.first().map(|m| m.id.clone()).unwrap_or_default();
                 }
                 let download_activity = self.chat_download_activity();
+                let now_playing_text = self.now_playing_text();
+                let current_path = self.player.current_path().to_string();
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
@@ -3104,6 +4285,10 @@ impl eframe::App for YtMp3App {
                     usage_by_account: &self.usage_by_account,
                     active_provider,
                     download_activity,
+                    now_playing: now_playing_text,
+                    current_path,
+                    thumbnail_bytes: &self.thumbnail_bytes,
+                    thumbnail_textures: &mut self.thumbnail_textures,
                 };
                 for action in view.show(ui) {
                     match action {
@@ -3181,6 +4366,8 @@ impl eframe::App for YtMp3App {
                     update_state: &self.update_state,
                     models_by_account: &self.models_by_account,
                     usage_by_account: &self.usage_by_account,
+                    tool_status: &self.tool_status,
+                    installing: self.installing_tool.as_deref(),
                 };
                 for action in view.show(ui) {
                     match action {
@@ -3252,6 +4439,7 @@ impl eframe::App for YtMp3App {
                                 self.reload_library();
                             }
                         }
+                        SettingsAction::InstallTool(what) => self.install_tool(what),
                     }
                 }
             }
@@ -3293,6 +4481,8 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             // Register a CJK capable font so Korean text renders correctly.
             fonts::setup(&cc.egui_ctx);
+            // Modern dark theme.
+            ui::common::apply_theme(&cc.egui_ctx);
 
             let app = YtMp3App::new(settings.clone()).map_err(|e| {
                 let error: Box<dyn std::error::Error + Send + Sync> =

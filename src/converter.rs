@@ -279,11 +279,13 @@ pub fn search_youtube(ytdlp: &Path, query: &str, limit: usize) -> Vec<(String, S
 /// Filter out playlist / compilation uploads.
 pub fn is_playlist(title: &str) -> bool {
     let lower = title.to_lowercase();
-    const KEYWORDS: [&str; 12] = [
+    const KEYWORDS: [&str; 16] = [
         "playlist",
         "playlists",
+        "플레이리스트",
         "모음",
         "모음집",
+        "메들리",
         "best of",
         "top tracks",
         "all songs",
@@ -292,6 +294,8 @@ pub fn is_playlist(title: &str) -> bool {
         "collection",
         "compilation",
         "모든 노래",
+        "mix ",
+        "mixmix",
     ];
     KEYWORDS.iter().any(|k| lower.contains(k))
 }
@@ -325,6 +329,8 @@ pub fn run_job(
         "--progress".into(),
         "--no-part".into(),
         "--no-playlist".into(),
+        "--print".into(),
+        "after_move:filepath".into(),
         "--output".into(),
         template.to_string_lossy().to_string(),
         url.to_string(),
@@ -380,11 +386,20 @@ pub fn run_job(
     // YouTube sometimes answers with HTTP 403 for a stale media URL; a
     // second attempt fetches a fresh one.
     let mut attempt = 0;
+    let mut printed_path = String::new();
+    let mut args = args.clone();
     loop {
         attempt += 1;
         match run_ytdlp(&args, ytdlp, &tx, &cancel, id) {
-            Ok(()) => {
-                let file = find_latest_output(&save_path);
+            Ok(path) => {
+                if !path.is_empty() {
+                    printed_path = path;
+                }
+                let file = if !printed_path.is_empty() {
+                    printed_path.clone()
+                } else {
+                    find_latest_output(&save_path)
+                };
                 let _ = tx.send(QueueEvent {
                     id,
                     status: JobStatus::Done,
@@ -407,6 +422,27 @@ pub fn run_job(
                 break;
             }
             Err(DownloadFailure::Error(message)) => {
+                let lower_msg = message.to_lowercase();
+                // Older yt-dlp builds may not understand `--print after_move:...`.
+                // Drop that option and retry instead of failing the whole job.
+                if (lower_msg.contains("print")
+                    || lower_msg.contains("after_move")
+                    || lower_msg.contains("unrecognized"))
+                    && args.iter().any(|a| a == "--print")
+                {
+                    let mut new_args = Vec::new();
+                    let mut i = 0;
+                    while i < args.len() {
+                        if args[i] == "--print" {
+                            i += 2;
+                            continue;
+                        }
+                        new_args.push(args[i].clone());
+                        i += 1;
+                    }
+                    args = new_args;
+                    continue;
+                }
                 let retryable = message.contains("403")
                     || message.contains("Errno")
                     || message.contains("Unable to download")
@@ -443,13 +479,15 @@ enum DownloadFailure {
 }
 
 /// Run yt-dlp once and report the progress through the queue.
+///
+/// Returns the final file path printed by `--print after_move:filepath` (if any).
 fn run_ytdlp(
     args: &[String],
     ytdlp: &Path,
     tx: &Sender<QueueEvent>,
     cancel: &Arc<Mutex<bool>>,
     id: usize,
-) -> Result<(), DownloadFailure> {
+) -> Result<String, DownloadFailure> {
     let child = hidden_command(ytdlp)
         .args(args)
         // Ask yt-dlp for UTF-8 so Korean titles survive the pipe.
@@ -484,11 +522,35 @@ fn run_ytdlp(
         })
     });
 
+    // Collect the file path printed by `--print after_move:filepath`. It is
+    // the only stdout line that is not a bracketed status/progress message.
+    let mut printed_path = String::new();
     if let Some(stdout) = child.stdout.take() {
         for line in read_lines_lossy(stdout) {
             if *cancel.lock().unwrap() {
                 let _ = child.kill();
                 return Err(DownloadFailure::Cancelled);
+            }
+            let trimmed = line.trim();
+            // Only treat a line as the printed file path when it actually
+            // looks like one. yt-dlp may also emit warnings or info lines that
+            // do not start with '[' and those must not overwrite the path.
+            let looks_like_path = !trimmed.is_empty()
+                && !trimmed.starts_with('[')
+                && (trimmed.contains('\\') || trimmed.contains('/'))
+                && trimmed
+                    .rsplit('.')
+                    .next()
+                    .map(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "aac"
+                                | "mp4" | "mkv" | "webm"
+                        )
+                    })
+                    .unwrap_or(false);
+            if looks_like_path {
+                printed_path = trimmed.to_string();
             }
             // Only real progress lines may update the bar. Metadata lines
             // (e.g. "[youtube] Extracting URL") must not reset it to 0%.
@@ -511,7 +573,7 @@ fn run_ytdlp(
     }
 
     if matches!(status, Ok(s) if s.success()) {
-        return Ok(());
+        return Ok(printed_path);
     }
 
     let details = stderr.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
@@ -583,7 +645,7 @@ fn extract_error(stderr: &str) -> String {
     message
 }
 
-fn find_latest_output(dir: &Path) -> String {
+pub fn find_latest_output(dir: &Path) -> String {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return String::new();
     };

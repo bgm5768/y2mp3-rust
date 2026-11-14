@@ -271,7 +271,8 @@ pub fn pick_song(
     let prompt = format!(
         "다음은 YouTube 검색 결과 목록입니다.\n{listing}\n\n\
          키워드: \"{keyword}\"\n\n\
-         이 중 노래 한 곡(플레이리스트/모음집 제외)을 고르고, \
+         이 중 키워드와 제목이 가장 정확히 일치하는 노래 한 곡(플레이리스트/모음집/다른 곡 제외)을 고르고, \
+          제목이 키워드와 다른 곡(예: '심장이 아파' 요청에 '심장이 없어')은 절대 고르지 마세요. \
          반드시 소수점 없이 JSON만 출력하세요: {{\"index\": 숫자}}"
     );
 
@@ -807,6 +808,8 @@ pub fn plan_items(
          - 노래/곡 요청이면 type을 \"music\", 영상(MV, 브이log, 동영상, 영상) 요청이면 \"video\"로 정하세요.\n\
          - 같은 곡이나 같은 영상을 두 번 넣지 마세요.\n\
          - 실제로 존재하는 제목과 가수(영상은 채널명)를 쓰세요.\n\
+          - 검색어(query)에는 사용자가 말한 이름과 단어를 그대로 사용하세요. '레이나'를 '박정현'으로 바꾸는 등 임의로 해석/번역하지 마세요.\n\
+          - 라이브러리에 없는 곡은 YouTube에서 검색하세요. 리액션/반응/뉴스 영상은 제외하세요.\n\
          - 검색에 쓸 검색어(query)를 함께 적어주세요.\n\
          - 반드시 소수점 없이 JSON만 출력하세요:\n\
          {{\"items\":[{{\"query\":\"검색어\",\"title\":\"제목\",\"artist\":\"가수 또는 채널\",\"type\":\"music\"}}]}}"
@@ -987,6 +990,16 @@ pub struct AgentStep {
     pub indices: Vec<usize>,
     /// Direct path to a file (used by play/queue).
     pub path: String,
+    /// Auto DJ / radio: genre to stay in ("J-POP").
+    pub genre: String,
+    /// Auto DJ / radio: mood ("잔잔한", "신나는").
+    pub mood: String,
+    /// Auto DJ / radio: artists to lean on.
+    pub artists: String,
+    /// Auto DJ / radio: find songs the user has not heard yet.
+    pub prefer_new: bool,
+    /// Auto DJ / radio: "library", "youtube" or "mixed".
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1036,7 +1049,9 @@ impl AgentStepKind {
                 Some(AgentStepKind::QueueAdd)
             }
             "queue_clear" | "clear_queue" => Some(AgentStepKind::QueueClear),
-            "auto_dj" | "autodj" | "auto" => Some(AgentStepKind::AutoDj),
+            "auto_dj" | "autodj" | "auto" | "start_radio" | "radio" | "stop_radio" => {
+                Some(AgentStepKind::AutoDj)
+            }
             "search_library" | "library_search" | "search" | "find" => {
                 Some(AgentStepKind::SearchLibrary)
             }
@@ -1055,6 +1070,7 @@ pub fn plan_agent(
     request: &str,
     library_summary: &str,
     now_playing: &str,
+    history: &str,
 ) -> Result<(Vec<AgentStep>, String, UsageInfo, String), String> {
     let request = request.trim();
     if request.is_empty() {
@@ -1066,7 +1082,11 @@ pub fn plan_agent(
 
 사용자 요청: "{request}"
 라이브러리: {library_summary}
+(위에 "요청에 나온 라이브러리 곡"이 있으면, 사용자가 그 곡 이름을 말한 것입니다.
+ 분위기·장르로 해석하지 말고 play의 query에 그 곡 제목을 그대로 넣으세요.)
 지금 재생 중: {now_playing}
+최근 대화:
+{history}
 
 도구:
 - search_youtube: {{"type":"search_youtube","query":"곡 제목이나 검색어","limit":3,"id":"r1"}}
@@ -1078,7 +1098,9 @@ pub fn plan_agent(
 - volume:         {{"type":"volume","value":0.8}}
 - queue_add:      {{"type":"queue_add","from":"r1","index":0}}
 - queue_clear
-- auto_dj:        {{"type":"auto_dj","enabled":true}}
+- auto_dj:        {{"type":"auto_dj","enabled":true,"genre":"J-POP","mood":"","artists":"","prefer_new":true,"source":"youtube"}}
+                  (자동 DJ/라디오. genre·mood·artists는 사용자가 말한 조건, prefer_new는 "새로운 곡/안 들어본 곡",
+                   source는 "library"(내 음악만) / "youtube"(새 곡 찾기) / "mixed". 끄기는 {{"type":"auto_dj","enabled":false}})
 - tidy:           {{"type":"tidy"}}
 - queue_build:    {{"type":"queue_build"}}
 - now_playing / library_summary
@@ -1088,8 +1110,12 @@ pub fn plan_agent(
 2. "받고 틀어줘" 는 search_youtube -> download 에 "autoplay": true 를 넣으세요. 다운로드가 끝나면 앱이 자동 재생합니다.
 3. "틀어줘 / 재생해" 는 play 입니다. 라이브러리에 없으면 play의 query만 넣으세요. 앱이 검색->다운로드->재생을 처리합니다.
 4. "라이브러리 / 내 음악 / 가지고 있는 곡" 이면 search_library -> play (from 사용).
-5. "기분 / 분위기" 요청은 search_library에 분위기 문장을 넣고 play + auto_dj on.
-6. "계속 / 자동 추천 / 알아서" 는 auto_dj on.
+5. "기분 / 분위기" 요청은 search_library에 분위기 문장을 넣고 play + auto_dj on (mood에 분위기).
+6. "계속 / 자동 재생 / 자동 추천 / 알아서" 는 auto_dj on. 장르·분위기·가수 조건은 auto_dj의 genre/mood/artists에 넣으세요.
+   이때 문장 전체를 검색어로 쓰는 search/play/download 단계는 만들지 마세요. 첫 곡은 앱이 직접 고릅니다.
+   예) "JPOP 위주로 계속 새로운 노래 찾아서 틀어줘" -> [{{"type":"auto_dj","enabled":true,"genre":"J-POP","prefer_new":true,"source":"youtube"}}]
+   예) "자동 재생 켜고 이 노래 다음에 와다치 틀어줘" -> [auto_dj on, {{"type":"queue_add","query":"와다치"}}]
+   "다음에 / 이 노래 끝나면" 은 play가 아니라 queue_add 입니다.
 7. 검색 결과를 이어 쓸 때는 search 단계의 "id"와 같은 값을 download/play의 "from"에 넣으세요.
 8. 인사나 질문("뭐 들어?", "지금 뭐야?")이면 actions는 빈 배열, 질문이면 now_playing만.
 9. "2곡 / 5개"처럼 여러 곡을 받을 때는 download 단계를 여러 개 만들고 "index"를 0,1,2...로 다르게 하세요.
@@ -1159,9 +1185,10 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         "틀어", "재생", "플레이", "들려", "play", "노래", "음악",
     ]);
     // An explicit play command ("틀어줘") as opposed to just mentioning a song.
-    let wants_play_verb = has(&["틀어", "재생", "플레이", "들려", "play"]);
-    let wants_tidy = !tidy_negated && has(&["정리", "태그", "중복", "rename", "tidy"]);
     let looks_like_question = has(&["?", "뭐", "누구", "어떻", "알려", "언제", "왜", "무슨"]);
+    let wants_play_verb = has(&["틀어", "재생", "플레이", "들려", "play"])
+        && !(looks_like_question && !lower.contains("줘") && !lower.contains("해줘"));
+    let wants_tidy = !tidy_negated && has(&["정리", "태그", "중복", "rename", "tidy"]);
     let looks_like_greeting = has(&["안녕", "하이", "hello", "hi ", "고마워", "ㅋㅋ", "반가"]);
     let looks_like_control = has(&[
         "볼륨", "소리", "음량", "일시정지", "멈춰", "정지", "다음", "이전", "스킵",
@@ -1179,6 +1206,12 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         "자동 dj",
         "자동디제이",
         "끊기지",
+        "자동 재생",
+        "자동재생",
+        "라디오",
+        "계속 새로",
+        "새로운 노래",
+        "새로운 곡",
     ]);
     let wants_library = has(&[
         "라이브러리",
@@ -1197,9 +1230,41 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
 
     let title = extract_title(request);
 
+    // Auto DJ / radio picks its own songs. The whole sentence ("오늘은 JPOP
+    // 위주로 ...") is a description of the radio, never a song title.
+    let radio_on = !download_negated
+        && (wants_auto
+            || steps
+                .iter()
+                .any(|step| step.kind == AgentStepKind::AutoDj && step.enabled));
+
     // A new song request must not stop at a library search.
     if wants_download && !wants_library {
         steps.retain(|step| step.kind != AgentStepKind::SearchLibrary);
+    }
+
+    // A specific song request (not "mood" or "library") should not reuse a
+    // random library match.
+    if wants_play
+        && !wants_library
+        && !mood
+        && !title.is_empty()
+    {
+        steps.retain(|step| match step.kind {
+            AgentStepKind::SearchLibrary => false,
+            AgentStepKind::Play => !step.query.trim().is_empty() || !step.path.is_empty(),
+            _ => true,
+        });
+    }
+
+    // A question must never turn into a download.
+    if looks_like_question && !wants_download {
+        steps.retain(|step| {
+            !matches!(
+                step.kind,
+                AgentStepKind::Download | AgentStepKind::SearchYoutube
+            )
+        });
     }
 
     if wants_download {
@@ -1238,7 +1303,26 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 steps.insert(play_idx, download);
             }
             (None, None) => {
-                let id = ensure_search(steps, AgentStepKind::SearchYoutube, &title, "r1");
+                let existing_id = steps
+                    .iter()
+                    .find(|step| step.kind == AgentStepKind::SearchYoutube)
+                    .map(|step| {
+                        if step.id.is_empty() {
+                            "r1".to_string()
+                        } else {
+                            step.id.clone()
+                        }
+                    });
+                let id = match existing_id {
+                    Some(id) => id,
+                    None => ensure_search(steps, AgentStepKind::SearchYoutube, &title, "r1"),
+                };
+                if let Some(step) = steps
+                    .iter_mut()
+                    .find(|step| step.kind == AgentStepKind::SearchYoutube && step.id.is_empty())
+                {
+                    step.id = id.clone();
+                }
                 steps.push(AgentStep {
                     kind: AgentStepKind::Download,
                     from: id,
@@ -1254,6 +1338,9 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             }
         }
     } else if wants_play
+        // Radio picks its own songs; only a mood / library request still
+        // starts from a library search ("기분 꿀꿀한데 ... 계속 틀어줘").
+        && (!radio_on || mood || wants_library)
         && (wants_play_verb
             || (!looks_like_question && !looks_like_greeting && !looks_like_control))
         && !(wants_tidy && !wants_play_verb)
@@ -1298,6 +1385,26 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 } else {
                     title.clone()
                 },
+                ..Default::default()
+            });
+        }
+    }
+
+    // "다른 노래 틀어" = play a different song than the current one.
+    let wants_different = has(&["다른", "another", "else"]);
+    if wants_different && wants_play {
+        steps.retain(|step| {
+            !matches!(
+                step.kind,
+                AgentStepKind::Download
+                    | AgentStepKind::SearchYoutube
+                    | AgentStepKind::SearchLibrary
+                    | AgentStepKind::Play
+            )
+        });
+        if !steps.iter().any(|s| s.kind == AgentStepKind::Next) {
+            steps.push(AgentStep {
+                kind: AgentStepKind::Next,
                 ..Default::default()
             });
         }
@@ -1425,7 +1532,12 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 | AgentStepKind::Queue
         )
     });
+    if radio_on {
+        tune_radio(request, &title, mood || wants_library, steps);
+    }
+
     if !has_action
+        && !radio_on
         && !wants_download
         && !wants_play
         && !wants_auto
@@ -1445,6 +1557,55 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             kind_hint: PlanKind::Music,
             ..Default::default()
         });
+    }
+}
+
+/// Radio requests: drop steps that search for the whole sentence and fill in
+/// the genre / "new songs" settings the model left out.
+fn tune_radio(request: &str, title: &str, keep_library: bool, steps: &mut Vec<AgentStep>) {
+    let sentence = |query: &str| {
+        let q: String = query.chars().filter(|c| c.is_alphanumeric()).collect();
+        let t: String = title.chars().filter(|c| c.is_alphanumeric()).collect();
+        let r: String = request.chars().filter(|c| c.is_alphanumeric()).collect();
+        // The request itself, or words that describe a radio rather than
+        // name a song ("JPOP 위주로 계속 새로운 노래").
+        const DESCRIBES_RADIO: &[&str] = &[
+            "위주", "계속", "새로운", "자동", "추천", "알아서", "듣고싶", "듣고 싶", "라디오",
+            "아무거나", "장르",
+        ];
+        !q.is_empty()
+            && (q == t || q == r || DESCRIBES_RADIO.iter().any(|word| query.contains(word)))
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    steps.retain(|step| {
+        let bogus = match step.kind {
+            AgentStepKind::SearchLibrary => !keep_library && sentence(&step.query),
+            AgentStepKind::SearchYoutube | AgentStepKind::Play | AgentStepKind::Download => {
+                sentence(&step.query)
+            }
+            _ => false,
+        };
+        if bogus && !step.id.is_empty() {
+            dropped.push(step.id.clone());
+        }
+        !bogus
+    });
+    steps.retain(|step| step.from.is_empty() || !dropped.contains(&step.from));
+
+    let hints = radio_hints(request);
+    let has_dj = steps.iter().any(|step| step.kind == AgentStepKind::AutoDj);
+    if !has_dj {
+        steps.push(AgentStep {
+            kind: AgentStepKind::AutoDj,
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    for step in steps.iter_mut().filter(|step| step.kind == AgentStepKind::AutoDj && step.enabled) {
+        if step.genre.is_empty() {
+            step.genre = hints.genre.clone();
+        }
+        step.prefer_new |= hints.prefer_new;
     }
 }
 
@@ -1557,7 +1718,7 @@ fn replace_ignore_case(text: &str, needle: &str, replacement: &str) -> String {
     result
 }
 
-fn trim_particle(token: &str) -> &str {
+pub fn trim_particle(token: &str) -> &str {
     const SUFFIXES: &[&str] = &[
         "으로", "에서", "부터", "까지", "를", "을", "은", "는", "이", "가", "도", "만",
         "로", "에", "의",
@@ -1641,7 +1802,11 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
             .get("seconds")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0) as f32,
-        enabled: value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        // An auto_dj step without "enabled" means "turn it on".
+        enabled: value
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(kind == AgentStepKind::AutoDj),
         mode: value
             .get("mode")
             .and_then(|v| v.as_str())
@@ -1657,8 +1822,26 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
                     .collect()
             })
             .unwrap_or_default(),
+        genre: str_field(value, "genre"),
+        mood: str_field(value, "mood"),
+        artists: match value.get("artists") {
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => str_field(value, "artists"),
+        },
+        prefer_new: value
+            .get("prefer_new")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        source: str_field(value, "source").to_ascii_lowercase(),
         ..Default::default()
     };
+    if value.get("type").and_then(|v| v.as_str()) == Some("stop_radio") {
+        step.enabled = false;
+    }
     if step.value == 0.0 {
         if let Some(value) = value.get("value").and_then(|v| v.as_f64()) {
             step.value = value as f32;
@@ -1670,6 +1853,49 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
         }
     }
     Some(step)
+}
+
+fn str_field(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Radio settings read from the request itself, for when the model leaves
+/// them out ("오늘은 JPOP 위주로 ... 계속 새로운 노래").
+#[derive(Debug, Default, PartialEq)]
+pub struct RadioHints {
+    pub genre: String,
+    pub prefer_new: bool,
+}
+
+pub fn radio_hints(request: &str) -> RadioHints {
+    let lower = request.to_lowercase().replace(['-', ' '], "");
+    const GENRES: &[(&[&str], &str)] = &[
+        (&["jpop", "제이팝", "일본노래", "일본음악", "일본곡"], "J-POP"),
+        (&["kpop", "케이팝", "아이돌"], "K-POP"),
+        (&["시티팝", "citypop"], "시티팝"),
+        (&["애니", "anime", "애니송"], "애니메이션 OST"),
+        (&["발라드", "ballad"], "발라드"),
+        (&["힙합", "랩", "hiphop"], "힙합"),
+        (&["록", "락", "rock", "밴드"], "록"),
+        (&["재즈", "jazz"], "재즈"),
+        (&["lofi", "로파이"], "lo-fi"),
+        (&["edm", "일렉"], "EDM"),
+        (&["팝송", "pop"], "팝"),
+    ];
+    let genre = GENRES
+        .iter()
+        .find(|(words, _)| words.iter().any(|word| lower.contains(word)))
+        .map(|(_, genre)| genre.to_string())
+        .unwrap_or_default();
+    let prefer_new = ["새로운", "새노래", "새곡", "신곡", "안들어본", "처음듣는", "새로찾", "찾아서"]
+        .iter()
+        .any(|word| lower.contains(word));
+    RadioHints { genre, prefer_new }
 }
 
 fn extract_index(text: &str) -> Option<usize> {
@@ -1830,6 +2056,76 @@ mod tests {
         assert_eq!(steps[1].kind, AgentStepKind::Download);
         assert_eq!(steps[1].from, "r1");
         assert!(steps[1].autoplay);
+    }
+
+    #[test]
+    fn a_radio_request_never_searches_the_whole_sentence() {
+        let request = "노래 자동 재생해줘. 오늘은 JPOP 위주로 듣고싶은데 계속 새로운 노래 찾아서 재생해";
+        // What Flash-Lite answered: auto_dj on, nothing else.
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::AutoDj,
+            enabled: true,
+            ..Default::default()
+        }];
+        apply_intent_fallback(request, &mut steps);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].kind, AgentStepKind::AutoDj);
+        assert_eq!(steps[0].genre, "J-POP");
+        assert!(steps[0].prefer_new);
+
+        // A model that also searched for the sentence: that search is dropped.
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "오늘은 JPOP 위주로 듣고싶은데 계속 새로운 노래 찾아서".into(),
+                id: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                from: "r1".into(),
+                autoplay: true,
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback(request, &mut steps);
+        assert!(steps.iter().all(|step| step.kind == AgentStepKind::AutoDj), "{steps:?}");
+    }
+
+    #[test]
+    fn a_radio_request_keeps_a_named_song() {
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::AutoDj,
+                enabled: true,
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::QueueAdd,
+                query: "와다치".into(),
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback("ai 자동 재생켜줘 그리고 이 노래 다음에 와다치 틀어줘", &mut steps);
+        assert!(steps
+            .iter()
+            .any(|step| step.kind == AgentStepKind::QueueAdd && step.query == "와다치"));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+    }
+
+    #[test]
+    fn parses_radio_settings() {
+        let (steps, _) = parse_agent(
+            r#"{"actions":[{"type":"auto_dj","genre":"J-POP","artists":["YOASOBI","Aimer"],"prefer_new":true,"source":"YouTube"}],"reply":""}"#,
+        );
+        assert!(steps[0].enabled, "auto_dj without enabled means on");
+        assert_eq!(steps[0].genre, "J-POP");
+        assert_eq!(steps[0].artists, "YOASOBI, Aimer");
+        assert_eq!(steps[0].source, "youtube");
+        let (steps, _) = parse_agent(r#"{"actions":[{"type":"stop_radio"}],"reply":""}"#);
+        assert!(!steps[0].enabled);
+        assert_eq!(radio_hints("오늘은 제이팝 위주로").genre, "J-POP");
+        assert_eq!(radio_hints("아무거나 틀어줘"), RadioHints::default());
     }
 
     #[test]

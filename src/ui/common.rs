@@ -1,9 +1,9 @@
 //! Shared UI helpers.
 
-use egui::{Color32, Response, RichText, Ui, Vec2};
+use egui::{Color32, Response, RichText, Stroke, Style, Ui, Vec2, Visuals};
 
 pub fn accent() -> Color32 {
-    Color32::from_rgb(88, 141, 255)
+    Color32::from_rgb(255, 50, 65)
 }
 
 pub fn ok_color() -> Color32 {
@@ -65,4 +65,55 @@ pub fn fixed_clickable_label(
 /// Width of the remaining space, never smaller than `min`.
 pub fn remaining_width(ui: &Ui, reserve: f32, min: f32) -> f32 {
     (ui.available_width() - reserve).max(min)
+}
+
+/// Apply a modern dark theme to the whole app.
+pub fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = Visuals::dark();
+    // Palette (YouTube Music inspired): near-black with red accent.
+    visuals.window_fill = Color32::from_rgb(15, 15, 15);
+    visuals.panel_fill = Color32::from_rgb(24, 24, 24);
+    visuals.faint_bg_color = Color32::from_rgb(32, 32, 32);
+    visuals.extreme_bg_color = Color32::from_rgb(10, 10, 10);
+    visuals.code_bg_color = Color32::from_rgb(32, 32, 32);
+    visuals.warn_fg_color = warn_color();
+    visuals.error_fg_color = err_color();
+    visuals.hyperlink_color = accent();
+    visuals.override_text_color = Some(Color32::from_rgb(192, 202, 245));
+
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(36, 40, 59);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(192, 202, 245));
+    visuals.widgets.noninteractive.rounding = 6.0.into();
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 36, 36);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(169, 177, 214));
+    visuals.widgets.inactive.rounding = 6.0.into();
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 45, 45);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(255, 255, 255));
+    visuals.widgets.hovered.rounding = 6.0.into();
+    visuals.widgets.active.bg_fill = accent();
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(255, 255, 255));
+    visuals.widgets.active.rounding = 6.0.into();
+    visuals.widgets.open.bg_fill = Color32::from_rgb(52, 59, 88);
+    visuals.widgets.open.rounding = 6.0.into();
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 50, 65, 60);
+    visuals.selection.stroke = Stroke::new(1.0, accent());
+    visuals.window_rounding = 10.0.into();
+    visuals.menu_rounding = 8.0.into();
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 4.0),
+        blur: 16.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(80),
+    };
+
+    ctx.set_visuals(visuals);
+
+    // Spacing / typography.
+    let mut style: Style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.window_margin = 12.0.into();
+    style.spacing.indent = 16.0;
+    ctx.set_style(style);
 }
