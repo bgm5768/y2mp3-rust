@@ -49,6 +49,8 @@ pub enum SettingsAction {
     PickFolder(bool),
     /// Install / update `yt-dlp` or `ffmpeg`.
     InstallTool(&'static str),
+    /// Toggle YouTube streaming playback.
+    SetStreamMode(bool),
 }
 
 pub struct SettingsTabView<'a> {
@@ -58,6 +60,7 @@ pub struct SettingsTabView<'a> {
     pub music_path: &'a mut String,
     pub video_path: &'a mut String,
     pub auto_update: &'a mut bool,
+    pub stream_mode: bool,
     pub update_state: &'a UpdateState,
     pub models_by_account: &'a [(String, Vec<crate::providers::ModelInfo>)],
     pub usage_by_account: &'a [(String, String)],
@@ -74,6 +77,8 @@ impl SettingsTabView<'_> {
 
         self.show_accounts(ui, &mut actions);
         ui.separator();
+        self.show_playback(ui, &mut actions);
+        ui.separator();
         self.show_folders(ui, &mut actions);
         ui.separator();
         self.show_download_tools(ui, &mut actions);
@@ -81,6 +86,48 @@ impl SettingsTabView<'_> {
         self.show_update(ui, &mut actions);
 
         actions
+    }
+
+    /// Download-and-play vs. direct YouTube streaming.
+    fn show_playback(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        ui.label(RichText::new("재생 방식").strong());
+        ui.add_space(4.0);
+        if ui
+            .radio(
+                self.stream_mode,
+                "YouTube 바로 재생 (스트리밍 · 광고 없음)",
+            )
+            .clicked()
+        {
+            actions.push(SettingsAction::SetStreamMode(true));
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "곡을 저장하지 않고 YouTube 오디오를 바로 재생합니다. YouTube 웹 플레이어를 거치지 않아 광고가 재생되지 않습니다.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        if ui
+            .radio(self.stream_mode == false, "다운로드 후 재생 (라이브러리에 저장)")
+            .clicked()
+        {
+            actions.push(SettingsAction::SetStreamMode(false));
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "다운로드 모드는 곡을 MP3로 저장해 라이브러리와 오프라인 재생에 사용합니다.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            )
+            .wrap(),
+        );
     }
 
     /// One card per account — never breaks, no matter how long the text is.

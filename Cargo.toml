@@ -1,8 +1,8 @@
 [package]
-name = "y2mp3-rust"
+name = "muser"
 version = "0.1.0"
 edition = "2021"
-description = "YT MP3 Converter (Rust / egui) - light and fast desktop audio player + downloader"
+description = "muser - AI music player, YouTube streamer and downloader (Rust / egui)"
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow"] }

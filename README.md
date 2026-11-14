@@ -1,6 +1,6 @@
-# YT MP3 (Rust)
+# muser
 
-기존 Neutralinojs 버전(`y2mp3-neu`)을 Rust + egui로 재구현한 경량·고속 데스크톱 앱입니다.
+YouTube Music 스타일의 AI 음악 플레이어입니다. 예전 Neutralinojs 버전(`y2mp3-neu`)을 Rust + egui로 재구현했습니다.
 
 ## 왜 Rust인가?
 
@@ -15,7 +15,7 @@
 - **Chat (Home)**: AI DJ와 대화하는 기본 화면. 곡 찾기·다운로드·재생·정리까지 문장으로 요청
 - **Player**: 재생 컨트롤, 라이브러리 트리, 재생 큐
 - **Downloader**: URL을 MP3/동영상으로 변환하고 작업 큐 확인
-- **Settings**: AI 계정, 저장 폴더, 업데이트
+- **Settings**: AI 계정, 재생 방식, 저장 폴더, 다운로드 도구, 업데이트
 - 앱을 켜면 **Home**이 먼저 열립니다
 
 ### 🎵 플레이어
@@ -28,6 +28,14 @@
 - 검색(제목 · 파일명 · 폴더 경로), 제목순 / 최신순 정렬
 - **재생 컨트롤은 하단 고정 패널**에 있어 창이 작아도 항상 보입니다
 - **AI 자동 DJ**: 곡이 끝나면 AI가 다음 곡을 고르는 모드 (최근 5곡은 다시 고르지 않음)
+
+### ▶ YouTube 바로 재생 (스트리밍)
+- **Settings → 재생 방식 → YouTube 바로 재생**을 켜면 곡을 다운로드하지 않고 즉시 재생합니다
+- `yt-dlp`가 오디오 스트림 주소를 찾고 `ffmpeg`가 바로 디코딩하므로 **파일이 저장되지 않습니다**
+- YouTube 웹 플레이어를 거치지 않아 **광고 없이** 노래가 바로 시작됩니다
+- 라이브러리에 이미 있는 곡은 다운로드 대신 로컬 파일로 재생합니다
+- 채팅과 플레이어에 `YouTube 스트리밍 · 광고 없음` 표시가 나타납니다
+- 끄면 기존처럼 MP3로 다운로드한 뒤 재생하고 라이브러리에 보관합니다
 
 ### 🤖 AI가 음악 플레이어를 컨트롤 (살아있는 DJ)
 **프롬프트 한 줄로 플레이어 전체를 제어합니다.**
@@ -129,7 +137,7 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 cargo build --release
 ```
 
-산출물: `target/release/y2mp3-rust.exe`
+산출물: `target/release/muser.exe`
 
 ### 실행
 
@@ -148,12 +156,12 @@ cargo run --release
 
 | 도구 | 용도 | 미설치 시 |
 | --- | --- | --- |
-| `yt-dlp` | YouTube 등 다운로드 | `Downloader` 화면의 `yt-dlp 설치` 버튼으로 바로 설치 |
-| `ffmpeg` | MP3 변환 · 영상 병합 | 원본 오디오/영상으로 저장 (`Downloader` 화면에서 설치 가능) |
+| `yt-dlp` | YouTube 다운로드 · 스트리밍 주소 추출 | `Settings` 화면의 `yt-dlp 설치` 버튼으로 바로 설치 |
+| `ffmpeg` | MP3 변환 · 영상 병합 · 스트리밍 디코딩 | 원본 오디오/영상으로 저장 (`Settings` 화면에서 설치 가능) |
 
 ### 자동 설치 (설치 권한 불필요)
 
-`Downloader` 화면 상단의 **다운로드 도구** 영역에 상태가 표시됩니다.
+`Settings` 화면의 **다운로드 도구** 영역에 상태가 표시됩니다.
 
 - `yt-dlp 없음` → `yt-dlp 설치` 버튼 클릭
   - GitHub 배포판 `yt-dlp.exe` 를 앱 폴더의 `bin` 에 내려받습니다
@@ -161,9 +169,10 @@ cargo run --release
 - `ffmpeg 없음` → `ffmpeg 설치` 버튼 클릭
   - 정적 빌드(gyan.dev)를 내려받아 `ffmpeg.exe` / `ffprobe.exe` 를 `bin` 에 배치
 
-설치 위치는 `exe` 옆 `bin` → `resources/bin` → `%LOCALAPPDATA%\y2mp3-rust\bin`
+설치 위치는 `exe` 옆 `bin` → `resources/bin` → `%LOCALAPPDATA%\muser\bin`
 순서로 탐색하며, `PATH` 에 설치된 것보다 **앱 폴더의 사본을 우선**합니다
-(오래된 `yt-dlp` 가 YouTube 403 을 일으키는 것을 막기 위함).
+(오래된 `yt-dlp` 가 YouTube 403 을 일으키는 것을 막기 위함). 예전 이름으로 설치한
+`%LOCALAPPDATA%\y2mp3-rust\bin` 도 계속 인식합니다.
 
 다운로드 실패 시에는 큐에 `yt-dlp` 가 출력한 **원인 메시지**가 그대로 표시됩니다.
 
@@ -172,7 +181,8 @@ cargo run --release
 1. Settings 화면 → `Gemini 로그인` / `Codex 로그인` / `Claude 로그인`
 2. 브라우저가 자동으로 열립니다. 평소 쓰는 계정으로 로그인
 3. 완료되면 표에 `로그인됨` 으로 표시되고 사용량·모델 선택이 활성화됩니다
-4. 토큰은 `%APPDATA%\y2mp3-rust\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다
+4. 토큰은 `%APPDATA%\muser\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다
+   (업그레이드 시 `%APPDATA%\y2mp3-rust\settings.json` 을 자동으로 읽어옵니다)
 
 **로그인한 제공자가 곧 자동으로 사용됩니다.** 방금 로그인한 계정이 기본 계정으로
 지정되고 AI DJ(채팅)가 그 계정을 그대로 사용합니다.
@@ -269,8 +279,8 @@ egui 기본 폰트는 라틴 문자만 지원해서 한글이 깨져 보입니�
 ## 화면 바로가기
 
 ```bash
-Y2MP3_TAB=home cargo run --release        # home | player | downloader | settings
-Y2MP3_TAB=downloader cargo run --release
+MUSER_TAB=home cargo run --release        # home | player | downloader | settings
+MUSER_TAB=downloader cargo run --release
 ```
 
 - `home` (기본): AI 채팅
@@ -281,7 +291,7 @@ Y2MP3_TAB=downloader cargo run --release
 ## 프로젝트 구조
 
 ```text
-y2mp3-rust/
+muser/
 ├── Cargo.toml
 └── src/
     ├── main.rs              # 앱 부트스트랩, 화면 라우팅, 백그라운드 워커 폴링
@@ -309,4 +319,4 @@ y2mp3-rust/
 ## 자동 업데이트
 
 `updater.rs` 가 GitHub Releases 를 주기적으로 확인하고, 새 버전이 있으면 실행 파일을 교체합니다.
-릴리스 자산 이름이 `y2mp3-rust.exe` 와 동일하면 자동 교체되고, `.exe` / `.zip` 도 지원합니다.
+릴리스 자산 이름이 `muser.exe` 와 동일하면 자동 교체되고, `.exe` / `.zip` 도 지원합니다.

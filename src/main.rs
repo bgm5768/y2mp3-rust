@@ -1,4 +1,4 @@
-//! YT MP3 (Rust) - light and fast desktop player / downloader.
+//! muser - AI music player and YouTube streamer (Rust / egui).
 
 // Hide the console window on Windows release builds (no CMD popping up).
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
@@ -451,11 +451,31 @@ fn blocked_recent_paths(recent: &[String], current: &str, window: usize) -> Vec<
     blocked
 }
 
-/// The YouTube video id of a watch URL.
-fn video_id(url: &str) -> String {    if let Some((_, query)) = url.split_once('?') {
+/// The YouTube video id of a watch/short link.
+fn video_id(url: &str) -> String {
+    let from_query = |query: &str| -> String {
         for pair in query.split('&') {
             if let Some(value) = pair.strip_prefix("v=") {
                 return value.to_string();
+            }
+        }
+        String::new()
+    };
+    if let Some((_, query)) = url.split_once('?') {
+        let id = from_query(query);
+        if !id.is_empty() {
+            return id;
+        }
+    }
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/v/"] {
+        if let Some(rest) = url.split(marker).nth(1) {
+            let id = rest
+                .split(['?', '&', '/'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() {
+                return id;
             }
         }
     }
@@ -489,7 +509,7 @@ fn pick_best_match(
     fallback
 }
 
-struct YtMp3App {
+struct MuserApp {
     tab: Tab,
     settings: Settings,
     player: Player,
@@ -526,6 +546,11 @@ struct YtMp3App {
     radio_busy: bool,
     /// Downloads of the radio's next song (played when the current one ends).
     radio_prefetch_jobs: std::collections::HashSet<usize>,
+    /// Radio songs (title, URL) ready to stream next.
+    radio_stream_ready: std::collections::VecDeque<(String, String)>,
+    /// The current song ended while the radio was still picking: play the
+    /// next pick as soon as it arrives.
+    radio_waiting: bool,
     /// Songs the user asked for "next" ("이 노래 다음에 X"): auto DJ plays
     /// these before picking anything itself.
     up_next: std::collections::VecDeque<String>,
@@ -553,7 +578,7 @@ struct YtMp3App {
     toast: Option<(String, bool, Instant)>,
 }
 
-impl YtMp3App {
+impl MuserApp {
     fn new(settings: Settings) -> Result<Self, String> {
         let player = Player::new()?;
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
@@ -561,10 +586,13 @@ impl YtMp3App {
         let tree = library::build_tree(&settings.audio_root(), &tracks);
 
         // Allows starting on a specific tab (useful for testing / shortcuts).
-        let tab = match std::env::var("Y2MP3_TAB").as_deref() {
-            Ok("player") => Tab::Player,
-            Ok("convert") | Ok("downloader") | Ok("downloads") => Tab::Downloader,
-            Ok("settings") => Tab::Settings,
+        let tab_env = std::env::var("MUSER_TAB")
+            .or_else(|_| std::env::var("Y2MP3_TAB"))
+            .unwrap_or_default();
+        let tab = match tab_env.as_str() {
+            "player" => Tab::Player,
+            "convert" | "downloader" | "downloads" => Tab::Downloader,
+            "settings" => Tab::Settings,
             // "ai", "home", "chat", "download" and anything else start on Home.
             _ => Tab::Home,
         };
@@ -605,6 +633,8 @@ impl YtMp3App {
             radio_labels: Vec::new(),
             radio_busy: false,
             radio_prefetch_jobs: std::collections::HashSet::new(),
+            radio_stream_ready: std::collections::VecDeque::new(),
+            radio_waiting: false,
             up_next: std::collections::VecDeque::new(),
             radio_ready: std::collections::VecDeque::new(),
             radio_gen: 0,
@@ -1581,6 +1611,15 @@ impl YtMp3App {
                 active_downloads.join(" · ")
             );
         }
+        now_playing = format!(
+            "{}\n재생 방식: {}",
+            now_playing,
+            if self.settings.stream_mode {
+                "YouTube 바로 재생 (다운로드하지 않고 스트리밍, 광고 없음)"
+            } else {
+                "다운로드 후 재생"
+            }
+        );
         // Carry the recent conversation so follow-ups like "다운받아서 틀어줘"
         // can resolve what the user is referring to. Keep a wider window (30)
         // plus a rolling topic memory so older context survives the slide.
@@ -1742,6 +1781,8 @@ impl YtMp3App {
                         });
                         self.radio_ready.clear();
                         self.radio_prefetch_jobs.clear();
+                        self.radio_stream_ready.clear();
+                        self.radio_waiting = false;
                         self.radio_gen += 1;
                         self.radio_busy = false;
                     }
@@ -2180,6 +2221,9 @@ impl YtMp3App {
                 }
             }
             Resolved::Remote { url, title } => {
+                if step.autoplay && self.should_stream_request() {
+                    return self.play_stream_agent(&url, &title);
+                }
                 match self.enqueue_agent_download(&url, &title, &step, step.autoplay) {
                     Ok(_) if step.autoplay => {
                         format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
@@ -2240,9 +2284,13 @@ impl YtMp3App {
                 format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다.")
             }
             Resolved::Remote { url, title } => {
-                match self.enqueue_agent_download(&url, &title, &step, true) {
-                    Ok(_) => format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다."),
-                    Err(e) => e,
+                if self.should_stream_request() {
+                    self.play_stream_agent(&url, &title)
+                } else {
+                    match self.enqueue_agent_download(&url, &title, &step, true) {
+                        Ok(_) => format!("'{title}' 다운로드 중... 끝나면 자동으로 재생합니다."),
+                        Err(e) => e,
+                    }
                 }
             }
             Resolved::NotFound(e) => e,
@@ -2261,6 +2309,42 @@ impl YtMp3App {
                 note
             }
             Err(e) => format!("재생할 수 없습니다: {e}"),
+        }
+    }
+
+    /// True when the user explicitly asked to save/download a file, in which
+    /// case streaming mode must not take over.
+    fn explicit_download_requested(&self) -> bool {
+        let prompt = self.ai_tab.last_prompt.to_lowercase();
+        prompt.contains("다운")
+            || prompt.contains("저장")
+            || prompt.contains("소장")
+            || prompt.contains("download")
+    }
+
+    fn should_stream(&self) -> bool {
+        self.settings.stream_mode
+    }
+
+    /// Streaming for a direct chat request, unless the user asked to save it.
+    fn should_stream_request(&self) -> bool {
+        self.should_stream() && !self.explicit_download_requested()
+    }
+
+    /// Play a YouTube song immediately, without writing it to disk.
+    fn play_stream_agent(&mut self, url: &str, title: &str) -> String {
+        let video = video_id(url);
+        if !video.is_empty() {
+            self.video_ids.insert(url.to_string(), video);
+        }
+        match self.player.play_stream(url, title) {
+            Ok(()) => {
+                let note = format!("▶ 스트리밍: {title}");
+                self.player_tab.status = note.clone();
+                self.ai_tab.status = note.clone();
+                note
+            }
+            Err(e) => format!("스트리밍할 수 없습니다: {e}"),
         }
     }
 
@@ -2373,6 +2457,14 @@ impl YtMp3App {
         if path.is_empty() || self.thumbnail_requested.contains(path) {
             return;
         }
+        // Streamed songs have a YouTube URL instead of a library path.
+        if path.starts_with("http") {
+            let vid = video_id(path);
+            if vid.is_empty() {
+                return;
+            }
+            self.video_ids.insert(path.to_string(), vid);
+        }
         let Some(vid) = self.video_ids.get(path).cloned() else {
             return;
         };
@@ -2400,8 +2492,13 @@ impl YtMp3App {
             return "재생 중인 곡 없음".to_string();
         }
         format!(
-            "{} ({})",
-            self.player.current_path().rsplit('\\').next().unwrap_or(""),
+            "{}{} ({})",
+            self.player.display_title(),
+            if self.player.is_stream() {
+                " · YouTube 스트리밍"
+            } else {
+                ""
+            },
             if self.player.is_playing() { "재생 중" } else { "정지" }
         )
     }
@@ -2591,7 +2688,11 @@ impl YtMp3App {
             return;
         }
         // The next song is already ready (or downloading).
-        if !play_now && (!self.radio_ready.is_empty() || !self.radio_prefetch_jobs.is_empty()) {
+        if !play_now
+            && (!self.radio_ready.is_empty()
+                || !self.radio_prefetch_jobs.is_empty()
+                || !self.radio_stream_ready.is_empty())
+        {
             return;
         }
         let Some(radio) = self.radio.clone() else {
@@ -2682,14 +2783,18 @@ impl YtMp3App {
     fn on_radio_picks(&mut self, play_now: bool, picks: Vec<(String, String, String)>) {
         self.radio_busy = false;
         if !self.player_tab.auto_dj {
+            self.radio_waiting = false;
             return;
         }
         let Some(radio) = self.radio.clone() else {
             return;
         };
         let blocked = self.auto_dj_blocked_paths();
-        let mut want_play = play_now;
-        let mut want_prefetch = self.radio_ready.is_empty() && self.radio_prefetch_jobs.is_empty();
+        let mut want_play = play_now || self.radio_waiting;
+        self.radio_waiting = false;
+        let mut want_prefetch = self.radio_ready.is_empty()
+            && self.radio_prefetch_jobs.is_empty()
+            && self.radio_stream_ready.is_empty();
 
         for (label, title, url) in picks {
             if !want_play && !want_prefetch {
@@ -2727,9 +2832,18 @@ impl YtMp3App {
                         format!("'{label}' 다운로드 중... 끝나면 재생합니다.")
                     }
                     Resolved::Remote { url, title } => {
-                        match self.enqueue_agent_download(&url, &title, &providers::AgentStep::default(), true) {
-                            Ok(_) => format!("'{label}' 다운로드 중... 끝나면 재생합니다."),
-                            Err(e) => e,
+                        if self.should_stream() {
+                            self.play_stream_agent(&url, &title)
+                        } else {
+                            match self.enqueue_agent_download(
+                                &url,
+                                &title,
+                                &providers::AgentStep::default(),
+                                true,
+                            ) {
+                                Ok(_) => format!("'{label}' 다운로드 중... 끝나면 재생합니다."),
+                                Err(e) => e,
+                            }
                         }
                     }
                     Resolved::NotFound(e) => e,
@@ -2745,7 +2859,9 @@ impl YtMp3App {
                         self.radio_prefetch_jobs.insert(job_id);
                     }
                     Resolved::Remote { url, title } => {
-                        if let Ok(id) = self.enqueue_agent_download(
+                        if self.should_stream() {
+                            self.radio_stream_ready.push_back((title, url));
+                        } else if let Ok(id) = self.enqueue_agent_download(
                             &url,
                             &title,
                             &providers::AgentStep::default(),
@@ -2799,6 +2915,15 @@ impl YtMp3App {
         // 2. Radio: a song that is already downloaded plays at once; one that
         //    is still downloading plays when it is ready.
         if self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs()) {
+            // Streaming mode: the next YouTube song is already picked.
+            if let Some((title, url)) = self.radio_stream_ready.pop_front() {
+                let note = self.play_stream_agent(&url, &title);
+                self.ai_tab
+                    .messages
+                    .push(ChatMessage::assistant(format!("📻 {note}")));
+                self.start_radio_pick(false);
+                return;
+            }
             while let Some(path) = self.radio_ready.pop_front() {
                 if !std::path::Path::new(&path).exists() {
                     continue;
@@ -2815,7 +2940,12 @@ impl YtMp3App {
                 self.player_tab.status = "📻 다음 곡 다운로드가 끝나면 재생합니다.".into();
                 return;
             }
-            self.start_radio_pick(true);
+            if self.radio_busy {
+                // A pick is already on its way; play it when it arrives.
+                self.radio_waiting = true;
+            } else {
+                self.start_radio_pick(true);
+            }
             return;
         }
         self.start_library_dj();
@@ -3094,6 +3224,22 @@ impl YtMp3App {
         let _ = self.settings.save();
     }
 
+    /// Switch between YouTube streaming and download-then-play.
+    fn set_stream_mode(&mut self, enabled: bool) {
+        self.settings.stream_mode = enabled;
+        self.radio_stream_ready.clear();
+        self.radio_waiting = false;
+        self.save();
+        self.show_toast(
+            if enabled {
+                "YouTube 바로 재생 모드를 켰습니다. 다운로드 없이 광고 없이 재생합니다."
+            } else {
+                "다운로드 후 재생 모드로 바꿨습니다."
+            },
+            false,
+        );
+    }
+
     /// Download the new release and replace the running executable.
     fn apply_update(&mut self) {
         let Some(asset) = self.update_state.asset.clone() else {
@@ -3125,6 +3271,23 @@ mod tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn youtube_video_ids_are_parsed_from_common_links() {
+        assert_eq!(
+            super::video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            super::video_id("https://youtu.be/dQw4w9WgXcQ?t=10"),
+            "dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            super::video_id("https://www.youtube.com/shorts/abc123"),
+            "abc123"
+        );
+        assert_eq!(super::video_id("not a url"), "");
     }
 
     #[test]
@@ -3324,7 +3487,7 @@ mod tests {
                 .expect("the provider did not pick a song");
         println!("picked: {url}");
 
-        let dir = std::env::temp_dir().join("y2mp3-ai-download-test");
+        let dir = std::env::temp_dir().join("muser-ai-download-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let options = crate::converter::JobOptions {
@@ -3497,7 +3660,7 @@ mod tests {
         let (title, url) = candidates.first().cloned().unwrap();
         println!("downloading video: {title} -> {url}");
 
-        let dir = std::env::temp_dir().join("y2mp3-video-test");
+        let dir = std::env::temp_dir().join("muser-video-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let options = crate::converter::JobOptions {
@@ -3579,7 +3742,7 @@ mod tests {
         let ffmpeg = crate::converter::ffmpeg_path("").expect("ffmpeg not found");
 
         // A small library with two copies of the same song.
-        let dir = std::env::temp_dir().join("y2mp3-tidy-test");
+        let dir = std::env::temp_dir().join("muser-tidy-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, freq) in [
@@ -4013,7 +4176,7 @@ mod tests {
         assert!(usage.resets_at.is_some());
     }
 }
-fn models_len(app: &YtMp3App, id: &str) -> usize {
+fn models_len(app: &MuserApp, id: &str) -> usize {
     app.models_by_account
         .iter()
         .find(|(uid, _)| uid == id)
@@ -4047,9 +4210,15 @@ fn format_usage(info: &providers::UsageInfo) -> String {
     }
 }
 
-impl eframe::App for YtMp3App {
+impl eframe::App for MuserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.tick();
+        if let Some(error) = self.player.take_stream_error() {
+            self.player.stop();
+            self.show_toast(&error, true);
+            self.ai_tab.status = error.clone();
+            self.ai_tab.messages.push(ChatMessage::assistant(error));
+        }
         // Remember what actually played so auto DJ can avoid repeats.
         self.track_play_history();
         self.poll_workers();
@@ -4098,7 +4267,7 @@ impl eframe::App for YtMp3App {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("YT MP3")
+                            egui::RichText::new("muser")
                                 .heading()
                                 .color(ui::common::accent())
                                 .strong(),
@@ -4278,6 +4447,7 @@ impl eframe::App for YtMp3App {
                 let download_activity = self.chat_download_activity();
                 let now_playing_text = self.now_playing_text();
                 let current_path = self.player.current_path().to_string();
+                let streaming = self.player.is_stream();
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
@@ -4287,6 +4457,7 @@ impl eframe::App for YtMp3App {
                     download_activity,
                     now_playing: now_playing_text,
                     current_path,
+                    streaming,
                     thumbnail_bytes: &self.thumbnail_bytes,
                     thumbnail_textures: &mut self.thumbnail_textures,
                 };
@@ -4363,6 +4534,7 @@ impl eframe::App for YtMp3App {
                     music_path: &mut self.settings.music_path,
                     video_path: &mut self.settings.video_path,
                     auto_update: &mut self.settings.auto_update_enabled,
+                    stream_mode: self.settings.stream_mode,
                     update_state: &self.update_state,
                     models_by_account: &self.models_by_account,
                     usage_by_account: &self.usage_by_account,
@@ -4440,6 +4612,7 @@ impl eframe::App for YtMp3App {
                             }
                         }
                         SettingsAction::InstallTool(what) => self.install_tool(what),
+                        SettingsAction::SetStreamMode(enabled) => self.set_stream_mode(enabled),
                     }
                 }
             }
@@ -4476,7 +4649,7 @@ fn main() -> eframe::Result<()> {
     options.viewport = options.viewport.with_min_inner_size([880.0, 600.0]);
 
     eframe::run_native(
-        "YT MP3",
+        "muser",
         options,
         Box::new(move |cc| {
             // Register a CJK capable font so Korean text renders correctly.
@@ -4484,7 +4657,7 @@ fn main() -> eframe::Result<()> {
             // Modern dark theme.
             ui::common::apply_theme(&cc.egui_ctx);
 
-            let app = YtMp3App::new(settings.clone()).map_err(|e| {
+            let app = MuserApp::new(settings.clone()).map_err(|e| {
                 let error: Box<dyn std::error::Error + Send + Sync> =
                     Box::new(std::io::Error::other(e));
                 error

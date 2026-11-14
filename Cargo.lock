@@ -2220,6 +2220,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "muser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "eframe",
+ "egui",
+ "id3",
+ "image",
+ "open",
+ "rand 0.8.8",
+ "reqwest",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "sha2",
+ "urlencoding",
+ "walkdir",
+]
+
+[[package]]
 name = "ndk"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4846,28 +4868,6 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "y2mp3-rust"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "dirs",
- "eframe",
- "egui",
- "id3",
- "image",
- "open",
- "rand 0.8.8",
- "reqwest",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "sha2",
- "urlencoding",
- "walkdir",
-]
 
 [[package]]
 name = "y4m"

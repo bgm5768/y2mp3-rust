@@ -129,23 +129,28 @@ impl PlayerTabView<'_> {
         if current_path.is_empty() {
             return;
         }
+        let streaming = self.player.is_stream();
         let track = self.tracks.iter().find(|t| t.path == current_path).cloned();
-        let title = track
-            .as_ref()
-            .map(|t| {
-                if t.title.is_empty() {
-                    t.file_name.clone()
-                } else {
-                    t.title.clone()
-                }
-            })
-            .unwrap_or_else(|| {
-                current_path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or(&current_path)
-                    .to_string()
-            });
+        let title = if streaming {
+            self.player.display_title()
+        } else {
+            track
+                .as_ref()
+                .map(|t| {
+                    if t.title.is_empty() {
+                        t.file_name.clone()
+                    } else {
+                        t.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    current_path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(&current_path)
+                        .to_string()
+                })
+        };
         let artist = track.as_ref().map(|t| t.artist.clone()).unwrap_or_default();
         let album = track.as_ref().map(|t| t.album.clone()).unwrap_or_default();
 
@@ -201,16 +206,29 @@ impl PlayerTabView<'_> {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&title).strong().size(16.0));
-                        if !artist.is_empty() {
-                            ui.label(RichText::new(&artist).color(egui::Color32::GRAY));
-                        }
-                        if !album.is_empty() {
-                            ui.label(RichText::new(&album).small().color(egui::Color32::GRAY));
+                        if streaming {
+                            ui.label(
+                                RichText::new("YouTube 스트리밍 · 광고 없음")
+                                    .color(crate::ui::common::accent()),
+                            );
+                        } else {
+                            if !artist.is_empty() {
+                                ui.label(RichText::new(&artist).color(egui::Color32::GRAY));
+                            }
+                            if !album.is_empty() {
+                                ui.label(RichText::new(&album).small().color(egui::Color32::GRAY));
+                            }
                         }
                         ui.label(
                             RichText::new(format!(
                                 "{} · {}",
-                                self.player.is_playing().then(|| "재생 중").unwrap_or("정지"),
+                                if streaming {
+                                    "실시간"
+                                } else if self.player.is_playing() {
+                                    "재생 중"
+                                } else {
+                                    "정지"
+                                },
                                 crate::player::format_time(self.player.duration())
                             ))
                             .small()
@@ -345,6 +363,7 @@ impl PlayerTabView<'_> {
     fn show_controls(&mut self, ui: &mut egui::Ui) {
         let position = self.player.position();
         let duration = self.player.duration();
+        let streaming = self.player.is_stream();
         let mut seek = if duration.as_secs_f32() > 0.0 {
             position.as_secs_f32() / duration.as_secs_f32()
         } else {
@@ -370,7 +389,13 @@ impl PlayerTabView<'_> {
             }
 
             ui.label(format_time(position));
-            if ui
+            if streaming {
+                ui.add(
+                    egui::ProgressBar::new(seek)
+                        .desired_width(seek_width(ui))
+                        .show_percentage(),
+                );
+            } else if ui
                 .add(egui::Slider::new(&mut seek, 0.0..=1.0).show_value(false))
                 .drag_stopped()
             {

@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn moves_and_renames_files() {
-        let dir = std::env::temp_dir().join("y2mp3-library-ops-test");
+        let dir = std::env::temp_dir().join("muser-library-ops-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("original.mp3");

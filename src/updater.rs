@@ -69,7 +69,7 @@ pub fn is_newer(a: &str, b: &str) -> bool {
 /// Fetch the latest release information.
 pub fn fetch_latest() -> Result<(String, String, Vec<Asset>), String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("y2mp3-rust-updater")
+        .user_agent("muser-updater")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
@@ -99,7 +99,7 @@ pub fn pick_asset(assets: &[Asset]) -> Option<&Asset> {
     let exe_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "y2mp3-rust.exe".into());
+        .unwrap_or_else(|| "muser.exe".into());
 
     assets
         .iter()
@@ -111,7 +111,7 @@ pub fn pick_asset(assets: &[Asset]) -> Option<&Asset> {
 /// Download an asset next to the current executable.
 pub fn download_asset(asset: &Asset) -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("y2mp3-rust-updater")
+        .user_agent("muser-updater")
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;

@@ -774,7 +774,7 @@ mod tests {
         let ytdlp = ytdlp_path("").expect("yt-dlp not found");
         let ffmpeg = ffmpeg_path("");
 
-        let dir = std::env::temp_dir().join("y2mp3-download-test");
+        let dir = std::env::temp_dir().join("muser-download-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

@@ -103,17 +103,11 @@ pub struct AiTabView<'a> {
     /// What is playing right now (shown in the chat).
     pub now_playing: String,
     pub current_path: String,
+    /// The current track is a live YouTube stream.
+    pub streaming: bool,
     pub thumbnail_bytes: &'a std::collections::HashMap<String, Vec<u8>>,
     pub thumbnail_textures: &'a mut std::collections::HashMap<String, egui::TextureHandle>,
 }
-
-/// Example requests shown when the conversation is still empty.
-const EXAMPLES: [&str; 4] = [
-    "조용한 카페 분위기로 계속 틀어줘",
-    "J-POP 노래중 스파이에어 은혼 노래 중복안되게 받아줘.",
-    "현재 유튜브에서 가장 핫한 트렌드한 영상 받아줘",
-    "내 음악 파일 이름이랑 태그 정리하고 장르별로 분류해줘",
-];
 
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
@@ -193,14 +187,153 @@ impl AiTabView<'_> {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("지금 재생 중").small().color(egui::Color32::GRAY));
                             ui.add(egui::Label::new(RichText::new(&self.now_playing).strong()).truncate());
+                            if self.streaming {
+                                ui.label(
+                                    RichText::new("YouTube 스트리밍 · 광고 없음")
+                                        .small()
+                                        .color(crate::ui::common::accent()),
+                                );
+                            }
                         });
                     });
                 });
             ui.add_space(2.0);
         }
 
-        // Top bar: account, model and the usage button.
+        // Reserve space for the input area + bottom account bar.
+        let input_height = 200.0;
+        let chat_height = (ui.available_height() - input_height).max(80.0);
+
+        // The conversation fills the upper part of the screen.
+        egui::ScrollArea::vertical()
+            .id_salt("ai-chat")
+            .auto_shrink([false, false])
+            .max_height(chat_height)
+            .show(ui, |ui| {
+                if self.state.messages.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("무엇을 들려드릴까요?").heading());
+                } else {
+                    for message in self.state.messages.clone() {
+                        match message.role {
+                            ChatRole::User => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("▶ {}", message.text)).strong(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ChatRole::Assistant => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("AI · {}", message.text))
+                                            .color(egui::Color32::GRAY),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+            });
+
+        ui.add_space(4.0);
+
+        // Input box (Enter sends, Shift+Enter makes a new line).
+        let mut send = false;
+        let output = egui::TextEdit::multiline(&mut self.state.prompt_input)
+            .hint_text("무엇을 해드릴까요? (Enter 로 전송)")
+            .desired_rows(2)
+            .desired_width(ui.available_width())
+            .show(ui);
+
+        let enter = output
+            .response
+            .ctx
+            .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        if enter {
+            // egui already inserted the line break - take it away again.
+            if self.state.prompt_input.ends_with('\n') {
+                self.state.prompt_input.pop();
+            }
+            if self.state.prompt_input.ends_with('\r') {
+                self.state.prompt_input.pop();
+            }
+            send = true;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if self.state.busy {
+                if ui.button("취소").clicked() {
+                    actions.push(AiAction::Cancel);
+                }
+            } else if ui
+                .add_enabled(
+                    !self.state.prompt_input.trim().is_empty(),
+                    egui::Button::new("보내기"),
+                )
+                .clicked()
+            {
+                send = true;
+            }
+        });
+
+        if send {
+            let prompt = self.state.prompt_input.trim().to_string();
+            if !prompt.is_empty() {
+                self.state.prompt_input.clear();
+                actions.push(AiAction::Send(prompt));
+            }
+        }
+
+        // Status + usage in one line.
+        let usage = self
+            .usage_by_account
+            .iter()
+            .find(|(id, _)| *id == self.state.selected_account)
+            .map(|(_, text)| {
+                let mut short = text.replace("요청별 토큰만 집계됩니다", "");
+                short = short.replace(" · ", " ");
+                short.trim().to_string()
+            });
+        ui.add(
+            egui::Label::new(RichText::new(self.state.status.clone()).small()).wrap(),
+        );
+        if let Some(usage) = usage {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("사용량 · {usage}"))
+                        .small()
+                        .color(egui::Color32::GRAY),
+                )
+                .wrap(),
+            );
+        }
+
+        // A clean-up plan waits for the user's confirmation.
+        if !self.state.pending_tidy.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "정리 계획 {}개 준비됨",
+                        self.state.pending_tidy.len()
+                    ))
+                    .small(),
+                );
+                if ui.button("정리 적용").clicked() {
+                    actions.push(AiAction::ApplyTidy);
+                }
+                if ui.button("취소").clicked() {
+                    self.state.pending_tidy.clear();
+                }
+            });
+        }
+
+        // Account/model picker as a bottom bar.
         if !self.accounts.is_empty() {
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("AI").strong());
                 egui::ComboBox::from_id_salt("ai-account")
@@ -246,159 +379,9 @@ impl AiTabView<'_> {
                     actions.push(AiAction::RefreshUsage);
                 }
             });
-            ui.separator();
-        }
-
-        // The conversation fills the screen; only the input area is reserved.
-        let input_height = 118.0;
-        let chat_height = (ui.available_height() - input_height).max(80.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("ai-chat")
-            .auto_shrink([false, false])
-            .max_height(chat_height)
-            .show(ui, |ui| {
-                if self.state.messages.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("무엇을 들려드릴까요?").heading());
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("곡 이름, 분위기, 다운로드, 파일 정리까지 문장으로 말해보세요.")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("이렇게 말해보세요")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                    for example in EXAMPLES {
-                        let response = ui.add(
-                            egui::Label::new(RichText::new(format!("· {example}")).small())
-                                .wrap(),
-                        );
-                        if response.clicked() {
-                            self.state.prompt_input = example.to_string();
-                        }
-                        response.on_hover_text("클릭하면 입력창에 복사됩니다");
-                    }
-                } else {
-                    for message in self.state.messages.clone() {
-                        match message.role {
-                            ChatRole::User => {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("▶ {}", message.text)).strong(),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ChatRole::Assistant => {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("AI · {}", message.text))
-                                            .color(egui::Color32::GRAY),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
-                        ui.add_space(2.0);
-                    }
-                }
-            });
-
-        // Input box (Enter sends, Shift+Enter makes a new line).
-        ui.add_space(4.0);
-        let mut send = false;
-        let output = egui::TextEdit::multiline(&mut self.state.prompt_input)
-            .hint_text("무엇을 해드릴까요? (Enter 로 전송)")
-            .desired_rows(2)
-            .desired_width(ui.available_width())
-            .show(ui);
-
-        let enter = output
-            .response
-            .ctx
-            .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-        if enter {
-            // egui already inserted the line break - take it away again.
-            if self.state.prompt_input.ends_with('\n') {
-                self.state.prompt_input.pop();
-            }
-            if self.state.prompt_input.ends_with('\r') {
-                self.state.prompt_input.pop();
-            }
-            send = true;
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if self.state.busy {
-                if ui.button("취소").clicked() {
-                    actions.push(AiAction::Cancel);
-                }
-            } else {
-                if ui
-                    .add_enabled(
-                        !self.state.prompt_input.trim().is_empty(),
-                        egui::Button::new("보내기"),
-                    )
-                    .clicked()
-                {
-                    send = true;
-                }
-            }
-        });
-
-        if send {
-            let prompt = self.state.prompt_input.trim().to_string();
-            if !prompt.is_empty() {
-                self.state.prompt_input.clear();
-                actions.push(AiAction::Send(prompt));
-            }
-        }
-
-        // Status + usage in one line.
-        let usage = self
-            .usage_by_account
-            .iter()
-            .find(|(id, _)| *id == self.state.selected_account)
-            .map(|(_, text)| {
-                let mut short = text.replace("요청별 토큰만 집계됩니다", "");
-                short = short.replace(" · ", " ");
-                short.trim().to_string()
-            });
-        ui.add(
-            egui::Label::new(RichText::new(self.state.status.clone()).small()).wrap(),
-        );
-        if let Some(usage) = usage {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("사용량 · {usage}"))
-                        .small()
-                        .color(egui::Color32::GRAY),
-                )
-                .wrap(),
-            );
-        }
-
-        // A clean-up plan waits for the user's confirmation.
-        if !self.state.pending_tidy.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("정리 계획 {}개 준비됨", self.state.pending_tidy.len()))
-                        .small(),
-                );
-                if ui.button("정리 적용").clicked() {
-                    actions.push(AiAction::ApplyTidy);
-                }
-                if ui.button("취소").clicked() {
-                    self.state.pending_tidy.clear();
-                }
-            });
         }
 
         actions
     }
+
 }

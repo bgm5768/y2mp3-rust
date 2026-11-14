@@ -82,6 +82,8 @@ pub struct Settings {
     pub auto_update_enabled: bool,
     pub last_update_check_at: u64,
     pub applied_update_version: String,
+    /// Play YouTube songs directly instead of downloading them first.
+    pub stream_mode: bool,
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub accounts: Vec<ProviderAccount>,
@@ -108,6 +110,7 @@ impl Default for Settings {
             auto_update_enabled: true,
             last_update_check_at: 0,
             applied_update_version: String::new(),
+            stream_mode: true,
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
             accounts: Vec::new(),
@@ -130,12 +133,23 @@ impl Settings {
         let base = dirs::config_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
+        base.join("muser").join("settings.json")
+    }
+
+    /// Settings of the old app name (kept so an upgrade keeps accounts and
+    /// library paths).
+    fn legacy_config_path() -> PathBuf {
+        let base = dirs::config_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
         base.join("y2mp3-rust").join("settings.json")
     }
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        let Ok(raw) = fs::read_to_string(path) else {
+        let raw = fs::read_to_string(&path)
+            .or_else(|_| fs::read_to_string(Self::legacy_config_path()));
+        let Ok(raw) = raw else {
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
@@ -222,5 +236,25 @@ impl Settings {
             .iter()
             .filter(|a| a.kind == kind)
             .collect::<Vec<_>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn old_settings_enable_streaming_by_default() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.stream_mode);
+    }
+
+    #[test]
+    fn download_mode_survives_a_round_trip() {
+        let mut settings = Settings::default();
+        settings.stream_mode = false;
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.stream_mode);
     }
 }

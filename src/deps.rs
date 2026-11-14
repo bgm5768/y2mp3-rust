@@ -30,6 +30,8 @@ pub fn tool_dirs() -> Vec<PathBuf> {
     }
 
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(&local).join("muser").join("bin"));
+        // Keep using tools installed by the old app name.
         dirs.push(PathBuf::from(local).join("y2mp3-rust").join("bin"));
     }
 
@@ -44,7 +46,7 @@ pub fn tool_dir() -> PathBuf {
         }
     }
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    PathBuf::from(local).join("y2mp3-rust").join("bin")
+    PathBuf::from(local).join("muser").join("bin")
 }
 
 fn is_writable(dir: &Path) -> bool {
@@ -199,10 +201,10 @@ pub fn install_ffmpeg() -> Result<String, String> {
     let dir = tool_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("폴더를 만들 수 없습니다: {e}"))?;
 
-    let temp = std::env::temp_dir().join(format!("y2mp3-ffmpeg-{}.zip", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("muser-ffmpeg-{}.zip", std::process::id()));
     download(FFMPEG_URL, &temp)?;
 
-    let extract_dir = std::env::temp_dir().join(format!("y2mp3-ffmpeg-{}", std::process::id()));
+    let extract_dir = std::env::temp_dir().join(format!("muser-ffmpeg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&extract_dir);
     std::fs::create_dir_all(&extract_dir).map_err(|e| format!("압축 해제 실패: {e}"))?;
 
