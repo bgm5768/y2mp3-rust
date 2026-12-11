@@ -285,6 +285,54 @@ pub fn contents(path: &str) -> FolderContents {
     result
 }
 
+/// Rename a song file. `new_stem` is the name without the extension; the
+/// extension is kept. Returns the new path.
+pub fn rename_file(path: &str, new_stem: &str) -> Result<String, String> {
+    let stem = validate_name(new_stem)?;
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err("파일을 찾을 수 없어요.".into());
+    }
+    let dir = file.parent().ok_or("파일을 찾을 수 없어요.")?;
+    let name = match file.extension() {
+        Some(ext) => format!("{stem}.{}", ext.to_string_lossy()),
+        None => stem,
+    };
+    let target = dir.join(&name);
+    let same_file = same_path(&target.to_string_lossy(), path);
+    if target.exists() && !same_file {
+        return Err(format!("'{name}' 파일이 이미 있어요."));
+    }
+    if same_file && target.file_name() == file.file_name() {
+        return Ok(path.to_string());
+    }
+    std::fs::rename(file, &target).map_err(|e| format!("이름을 바꾸지 못했어요: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Send songs to the Recycle Bin. Returns (sent, failed with the reason).
+pub fn trash_files(paths: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut sent = Vec::new();
+    let mut failed = Vec::new();
+    for path in paths {
+        if !library::is_audio(Path::new(path)) {
+            failed.push((path.clone(), "음악 파일이 아니에요.".to_string()));
+            continue;
+        }
+        // A fresh thread sets up Windows' COM for itself, so the Recycle Bin
+        // call never clashes with how the window's thread set it up.
+        let owned = path.clone();
+        let result = std::thread::spawn(move || trash::delete(&owned).map_err(|e| e.to_string()))
+            .join()
+            .unwrap_or_else(|_| Err("휴지통으로 보내지 못했어요.".to_string()));
+        match result {
+            Ok(()) => sent.push(path.clone()),
+            Err(e) => failed.push((path.clone(), e)),
+        }
+    }
+    (sent, failed)
+}
+
 /// Remove a folder. Its songs (also those in sub folders) move to the parent
 /// folder first. A folder that holds any other file is not touched.
 /// Returns the songs that were moved.
@@ -527,6 +575,20 @@ mod tests {
         assert!(delete_folder(&keep.to_string_lossy()).is_err());
         assert!(keep.join("three.mp3").exists(), "nothing moves when refused");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn songs_are_renamed_but_keep_their_type() {
+        let root = temp_dir("rename-file");
+        let song = root.join("old.mp3");
+        touch(&song);
+        touch(&root.join("taken.mp3"));
+        let new_path = rename_file(&song.to_string_lossy(), " 가수 - 제목 ").unwrap();
+        assert!(new_path.ends_with("가수 - 제목.mp3"));
+        assert!(!song.exists());
+        assert!(rename_file(&new_path, "taken").is_err());
+        assert!(rename_file(&new_path, "a/b").is_err());
+        assert_eq!(rename_file(&new_path, "가수 - 제목").unwrap(), new_path);
     }
 
     #[test]

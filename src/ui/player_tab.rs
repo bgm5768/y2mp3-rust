@@ -36,6 +36,8 @@ pub enum FolderDialog {
     Move { paths: Vec<String>, target: Option<String> },
     Delete { path: String, songs: usize },
     Split { path: String, plan: Vec<(String, String)> },
+    RenameTrack { path: String, name: String },
+    DeleteTracks { paths: Vec<String> },
 }
 
 /// What the tab wants the app to do.
@@ -48,6 +50,8 @@ pub enum PlayerAction {
     SplitByArtist { path: String, plan: Vec<(String, String)> },
     OpenFolder(String),
     RevealFile(String),
+    RenameTrack { path: String, name: String },
+    DeleteTracks { paths: Vec<String> },
 }
 
 pub struct PlayerTabState {
@@ -70,6 +74,10 @@ pub struct PlayerTabState {
     pub folder_queue: Option<(String, Vec<String>)>,
     pub dialog: Option<FolderDialog>,
     pub dialog_error: String,
+    /// Put the cursor in the search box on the next frame (Ctrl+F).
+    pub focus_search: bool,
+    /// Songs already heard in shuffle mode (so shuffle doesn't repeat).
+    pub shuffle_history: Vec<String>,
 }
 
 impl Default for PlayerTabState {
@@ -87,11 +95,23 @@ impl Default for PlayerTabState {
             folder_queue: None,
             dialog: None,
             dialog_error: String::new(),
+            focus_search: false,
+            shuffle_history: Vec::new(),
         }
     }
 }
 
 impl PlayerTabState {
+    /// Drop songs that no longer exist from the queue and the selection.
+    pub fn forget_paths(&mut self, gone: &[String]) {
+        let is_gone = |p: &str| gone.iter().any(|g| folders::same_path(g, p));
+        self.checked.retain(|p| !is_gone(p));
+        self.queue.retain(|t| !is_gone(&t.path));
+        if let Some((_, paths)) = &mut self.folder_queue {
+            paths.retain(|p| !is_gone(p));
+        }
+    }
+
     /// Rewrite remembered paths after files or folders moved.
     pub fn remap_paths(&mut self, map: &dyn Fn(&str) -> String) {
         if !self.scope.is_empty() {
@@ -585,12 +605,20 @@ impl PlayerTabView<'_> {
         // ---- search + sort ---------------------------------------------
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 190.0).clamp(120.0, 420.0);
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.state.search)
-                    .hint_text("🔍  제목, 가수, 파일명 검색")
+                    .hint_text("🔍  제목, 가수, 파일명 검색  (Ctrl+F)")
                     .desired_width(width)
                     .margin(vec2(10.0, 6.0)),
             );
+            if self.state.focus_search {
+                self.state.focus_search = false;
+                search.request_focus();
+            }
+            if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.state.search.clear();
+                search.surrender_focus();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .selectable_label(!self.state.sort_by_title, "최신순")
@@ -653,6 +681,15 @@ impl PlayerTabView<'_> {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("선택 해제").clicked() {
                                 self.state.checked.clear();
+                            }
+                            if ui
+                                .button(RichText::new("🗑 지우기").color(common::err_color()))
+                                .on_hover_text("고른 곡을 휴지통으로 보내요")
+                                .clicked()
+                            {
+                                let paths = self.state.checked.iter().cloned().collect();
+                                self.state.dialog_error.clear();
+                                self.state.dialog = Some(FolderDialog::DeleteTracks { paths });
                             }
                             if ui
                                 .add(
@@ -924,8 +961,34 @@ impl PlayerTabView<'_> {
             self.open_move(paths);
             ui.close_menu();
         }
+        if ui.button("✏  이름 바꾸기").clicked() {
+            self.state.dialog_error.clear();
+            let stem = std::path::Path::new(&track.file_name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| track.file_name.clone());
+            self.state.dialog = Some(FolderDialog::RenameTrack {
+                path: track.path.clone(),
+                name: stem,
+            });
+            ui.close_menu();
+        }
         if ui.button("📂  탐색기에서 보기").clicked() {
             actions.push(PlayerAction::RevealFile(track.path.clone()));
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .button(RichText::new("🗑  휴지통으로 보내기").color(common::err_color()))
+            .clicked()
+        {
+            let paths = if self.state.checked.contains(&track.path) {
+                self.state.checked.iter().cloned().collect()
+            } else {
+                vec![track.path.clone()]
+            };
+            self.state.dialog_error.clear();
+            self.state.dialog = Some(FolderDialog::DeleteTracks { paths });
             ui.close_menu();
         }
     }
@@ -1182,6 +1245,20 @@ impl PlayerTabView<'_> {
             ui.separator();
             ui.checkbox(&mut self.state.auto_dj, "AI 자동 DJ")
                 .on_hover_text("곡이 끝나면 AI가 다음 곡을 골라요");
+            ui.separator();
+            ui.label(RichText::new("단축키").small().color(muted()));
+            for (key, what) in [
+                ("Space", "재생 / 일시정지"),
+                ("← →", "5초 뒤로 / 앞으로"),
+                ("Ctrl + ← →", "이전 곡 / 다음 곡"),
+                ("↑ ↓", "볼륨"),
+                ("Ctrl + F", "곡 검색"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(key).small().monospace());
+                    ui.label(RichText::new(what).small().color(muted()));
+                });
+            }
             if !self.state.queue.is_empty() {
                 ui.separator();
                 ui.label(RichText::new(self.queue_label()).small().color(muted()));
@@ -1305,23 +1382,68 @@ impl PlayerTabView<'_> {
     }
 
     pub fn play_next(&mut self) {
-        let queue = if self.state.queue.is_empty() {
+        if let Some(path) = self.next_path(true) {
+            self.play_path(&path);
+        }
+    }
+
+    /// True when the current song is the last one the queue would play
+    /// (in shuffle: every song has been heard).
+    pub fn at_end_of_queue(&self) -> bool {
+        let queue = self.active_queue();
+        let current = self.player.current_path();
+        if queue.is_empty() {
+            return true;
+        }
+        if self.player.order_mode() == OrderMode::Shuffle {
+            return !queue
+                .iter()
+                .any(|t| t.path != current && !self.state.shuffle_history.contains(&t.path));
+        }
+        queue.last().map(|t| t.path == current).unwrap_or(true)
+    }
+
+    fn active_queue(&self) -> &[Track] {
+        if self.state.queue.is_empty() {
             &self.queue
         } else {
             &self.state.queue
-        };
-        if queue.is_empty() {
-            return;
         }
-        let index = match queue
-            .iter()
-            .position(|t| t.path == self.player.current_path())
-        {
+    }
+
+    /// The song after the current one. `remember` records the current song
+    /// as heard (shuffle).
+    fn next_path(&mut self, remember: bool) -> Option<String> {
+        let current = self.player.current_path().to_string();
+        let queue: Vec<String> = self.active_queue().iter().map(|t| t.path.clone()).collect();
+        if queue.is_empty() {
+            return None;
+        }
+        if self.player.order_mode() == OrderMode::Shuffle && queue.len() > 1 {
+            use rand::seq::SliceRandom;
+            if remember && !current.is_empty() && !self.state.shuffle_history.contains(&current) {
+                self.state.shuffle_history.push(current.clone());
+            }
+            let history = &self.state.shuffle_history;
+            let mut fresh: Vec<&String> = queue
+                .iter()
+                .filter(|p| **p != current && !history.contains(p))
+                .collect();
+            if fresh.is_empty() {
+                // Everything was heard: start a new round.
+                self.state.shuffle_history.clear();
+                if !current.is_empty() {
+                    self.state.shuffle_history.push(current.clone());
+                }
+                fresh = queue.iter().filter(|p| **p != current).collect();
+            }
+            return fresh.choose(&mut rand::thread_rng()).map(|p| (*p).clone());
+        }
+        let index = match queue.iter().position(|p| *p == current) {
             Some(i) => (i + 1) % queue.len(),
             None => 0,
         };
-        let path = queue[index].path.clone();
-        self.play_path(&path);
+        Some(queue[index].clone())
     }
 
     pub fn play_previous(&mut self) {
@@ -1393,6 +1515,8 @@ impl PlayerTabView<'_> {
             FolderDialog::Move { .. } => ("폴더로 옮기기", "옮기기", false),
             FolderDialog::Delete { .. } => ("폴더 지우기", "폴더 지우기", true),
             FolderDialog::Split { .. } => ("가수별로 나누기", "나누기", false),
+            FolderDialog::RenameTrack { .. } => ("곡 이름 바꾸기", "바꾸기", false),
+            FolderDialog::DeleteTracks { .. } => ("휴지통으로 보내기", "휴지통으로", true),
         };
 
         let tree = self.tree;
@@ -1530,6 +1654,42 @@ impl PlayerTabView<'_> {
                             );
                         }
                     }
+                    FolderDialog::RenameTrack { path, name } => {
+                        let ext = std::path::Path::new(path.as_str())
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!(
+                                "파일 이름만 바뀌어요. 확장자(.{ext})는 그대로예요."
+                            ))
+                            .small()
+                            .color(muted()),
+                        );
+                        if name_field(ui, name) {
+                            submit = true;
+                        }
+                        ui.label(
+                            RichText::new("\"가수 - 제목\"으로 쓰면 가수별 나누기에 쓰여요.")
+                                .small()
+                                .color(muted()),
+                        );
+                    }
+                    FolderDialog::DeleteTracks { paths } => {
+                        if paths.len() == 1 {
+                            ui.label(format!(
+                                "\"{}\"을(를) 휴지통으로 보낼까요?",
+                                folders::base_name(&paths[0])
+                            ));
+                        } else {
+                            ui.label(format!("{}곡을 휴지통으로 보낼까요?", paths.len()));
+                        }
+                        ui.label(
+                            RichText::new("휴지통에서 다시 꺼낼 수 있어요.")
+                                .small()
+                                .color(muted()),
+                        );
+                    }
                 }
 
                 if !self.state.dialog_error.is_empty() {
@@ -1626,6 +1786,16 @@ impl PlayerTabView<'_> {
             FolderDialog::Split { path, plan } => Ok(PlayerAction::SplitByArtist {
                 path: path.clone(),
                 plan: plan.clone(),
+            }),
+            FolderDialog::RenameTrack { path, name } => {
+                let name = folders::validate_name(name)?;
+                Ok(PlayerAction::RenameTrack {
+                    path: path.clone(),
+                    name,
+                })
+            }
+            FolderDialog::DeleteTracks { paths } => Ok(PlayerAction::DeleteTracks {
+                paths: paths.clone(),
             }),
         }
     }
@@ -1937,6 +2107,28 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(folder_label(&tree, "C:\\M"), "음악 폴더");
         assert_eq!(folder_label(&tree, "C:\\M\\새 폴더"), "새 폴더");
+    }
+
+    #[test]
+    fn deleted_songs_leave_the_queue() {
+        let mut state = PlayerTabState::default();
+        let track = |p: &str| Track {
+            id: p.into(),
+            path: p.into(),
+            file_name: folders::base_name(p),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            ext: "mp3".into(),
+            size: 0,
+            modified_at: 0,
+        };
+        state.queue = vec![track("C:\\M\\a.mp3"), track("C:\\M\\b.mp3")];
+        state.checked.insert("C:\\M\\a.mp3".into());
+        state.forget_paths(&["c:\\m\\A.mp3".to_string()]);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].path, "C:\\M\\b.mp3");
+        assert!(state.checked.is_empty());
     }
 
     #[test]

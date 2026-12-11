@@ -115,6 +115,8 @@ pub struct Player {
     last_progress: std::time::Instant,
     /// Set when the current track ended.
     finished: bool,
+    /// Where a song loaded with `load_paused` should start once played.
+    pending_seek: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,18 +151,18 @@ impl Player {
             playing: false,
             volume: 0.9,
             order_mode: OrderMode::Normal,
-            repeat_mode: RepeatMode::StopCurrent,
+            repeat_mode: RepeatMode::PlayThrough,
             last_pos: Duration::ZERO,
             last_progress: std::time::Instant::now(),
             finished: false,
+            pending_seek: None,
         })
     }
 
     pub fn play_file(&mut self, path: &str) -> Result<(), String> {
-        let file = std::fs::File::open(Path::new(path)).map_err(|e| e.to_string())?;
-        let decoder = Decoder::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        let (decoder, duration) = open_source(path)?;
         self.stop_stream();
-        self.duration = decoder.total_duration().unwrap_or(Duration::ZERO);
+        self.duration = duration;
         self.sink.stop();
         self.sink.append(decoder);
         self.sink.set_volume(self.volume);
@@ -172,6 +174,7 @@ impl Player {
         self.finished = false;
         self.last_pos = Duration::ZERO;
         self.last_progress = std::time::Instant::now();
+        self.pending_seek = None;
         Ok(())
     }
 
@@ -373,6 +376,16 @@ impl Player {
     }
 
     pub fn play(&mut self) {
+        if let Some(position) = self.pending_seek.take() {
+            self.seek(position);
+            return;
+        }
+        // The song already ended (or was stopped): start it again.
+        if self.sink.empty() && !self.current_path.is_empty() && !self.is_stream() {
+            let path = self.current_path.clone();
+            let _ = self.play_file(&path);
+            return;
+        }
         self.sink.play();
         self.playing = true;
     }
@@ -382,8 +395,7 @@ impl Player {
             self.sink.pause();
             self.playing = false;
         } else {
-            self.sink.play();
-            self.playing = true;
+            self.play();
         }
     }
 
@@ -431,6 +443,45 @@ impl Player {
 
     pub fn is_playing(&self) -> bool {
         self.playing && !self.sink.empty()
+    }
+
+    /// Load a local song without starting it (used to restore the last song
+    /// when the app starts).
+    pub fn load_paused(&mut self, path: &str, position: Duration) -> Result<(), String> {
+        let (decoder, duration) = open_source(path)?;
+        self.stop_stream();
+        self.duration = duration;
+        // Paused before anything is queued, so not a sample is heard.
+        self.sink.stop();
+        self.sink.pause();
+        self.sink.append(decoder);
+        self.sink.set_volume(self.volume);
+        self.current_path = path.to_string();
+        self.stream_title.clear();
+        self.playing = false;
+        self.finished = false;
+        let resume = position > Duration::from_secs(1) && position < self.duration;
+        self.position = if resume { position } else { Duration::ZERO };
+        self.pending_seek = resume.then_some(position);
+        Ok(())
+    }
+
+    /// Move the playing position by `delta_secs` (negative = back).
+    pub fn seek_by(&mut self, delta_secs: f32) {
+        if self.current_path.is_empty() || self.is_stream() {
+            return;
+        }
+        let was_playing = self.playing;
+        let target = (self.position.as_secs_f32() + delta_secs).max(0.0);
+        let target = if self.duration > Duration::ZERO {
+            target.min((self.duration.as_secs_f32() - 0.5).max(0.0))
+        } else {
+            target
+        };
+        self.seek(Duration::from_secs_f32(target));
+        if !was_playing {
+            self.pause();
+        }
     }
 
     /// Close the local file that is playing so it can be moved.
@@ -519,6 +570,11 @@ impl Player {
             // A stream with an unknown duration: it ended once some audio
             // had actually been played.
             if self.is_stream() && elapsed > Duration::from_millis(500) {
+                self.finished = true;
+                return;
+            }
+            // A local file whose length could not be read.
+            if !self.is_stream() && !self.current_path.is_empty() {
                 self.finished = true;
                 return;
             }
@@ -651,4 +707,34 @@ mod tests {
         let samples: Vec<f32> = source.collect();
         assert_eq!(samples, vec![0.1, 0.2, 0.3, 0.4]);
     }
+}
+
+
+/// Open a local song for playing, with its length (zero when unknown).
+fn open_source(path: &str) -> Result<(Box<dyn Source<Item = i16> + Send>, Duration), String> {
+    if crate::audio_file::handles(path) {
+        match crate::audio_file::AudioFile::open(path) {
+            Ok(file) => {
+                let duration = file.total_duration().unwrap_or(Duration::ZERO);
+                return Ok((Box::new(file), duration));
+            }
+            // An odd MP3 can still play with rodio's decoder (no seeking).
+            Err(_) if path.to_lowercase().ends_with(".mp3") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let file = std::fs::File::open(Path::new(path)).map_err(|e| e.to_string())?;
+    let decoder = Decoder::new(std::io::BufReader::new(file)).map_err(|e| {
+        let ext = Path::new(path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if ext == "opus" {
+            "opus 파일은 아직 재생할 수 없어요. mp3나 m4a로 받아 주세요.".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
+    Ok((Box::new(decoder), duration))
 }

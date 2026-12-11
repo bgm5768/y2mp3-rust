@@ -7,6 +7,7 @@
 // provider endpoints, ...).
 #![allow(dead_code)]
 
+mod audio_file;
 mod converter;
 mod deps;
 mod folders;
@@ -600,6 +601,12 @@ struct MuserApp {
     /// File paths whose thumbnail has already been requested.
     thumbnail_requested: std::collections::HashSet<String>,
     toast: Option<(String, bool, Instant)>,
+    /// Fingerprint of the music folder at the last reload.
+    library_signature: (usize, usize, u64),
+    /// Was the window focused last frame (to notice changes made outside).
+    window_focused: bool,
+    /// Last time the settings were written while the app runs.
+    last_autosave: Instant,
 }
 
 impl MuserApp {
@@ -673,6 +680,9 @@ impl MuserApp {
             video_ids: HashMap::new(),
             thumbnail_bytes: HashMap::new(),
             thumbnail_textures: HashMap::new(),
+            library_signature: (0, 0, 0),
+            window_focused: true,
+            last_autosave: Instant::now(),
             thumbnail_requested: std::collections::HashSet::new(),
             toast: None,
         };
@@ -681,6 +691,8 @@ impl MuserApp {
         app.refresh_models();
         // The library root starts expanded.
         app.expand_root();
+        app.library_signature = library::signature(&app.settings.audio_root());
+        app.restore_session();
         // Fetch the quota of the default account in the background so the
         // settings tab shows it right away.
         if let Some(account) = app.settings.default_account().cloned() {
@@ -700,7 +712,216 @@ impl MuserApp {
             &self.tracks,
             &folders::list_dirs(&self.settings.audio_root()),
         );
+        self.library_signature = library::signature(&self.settings.audio_root());
         self.expand_root();
+    }
+
+    /// Bring back volume, play order, repeat, the last folder and the last
+    /// song (paused where it was) from the previous run.
+    fn restore_session(&mut self) {
+        self.player.set_volume(self.settings.volume);
+        if !self.settings.playback_modes_saved {
+            // The stored value is the old default, not a choice.
+            self.settings.order_mode = "normal".into();
+            self.settings.repeat_mode = "play-through".into();
+        }
+        self.player.set_order_mode(match self.settings.order_mode.as_str() {
+            "shuffle" => player::OrderMode::Shuffle,
+            _ => player::OrderMode::Normal,
+        });
+        self.player.set_repeat_mode(match self.settings.repeat_mode.as_str() {
+            "repeat-one" => player::RepeatMode::RepeatOne,
+            "play-through" => player::RepeatMode::PlayThrough,
+            "repeat-queue" => player::RepeatMode::RepeatQueue,
+            _ => player::RepeatMode::StopCurrent,
+        });
+        let folder = self.settings.last_folder.clone();
+        if !folder.is_empty() && std::path::Path::new(&folder).is_dir() {
+            self.player_tab.scope = folder;
+        }
+        let last = self.settings.last_track_path.clone();
+        if !last.is_empty()
+            && !last.starts_with("http")
+            && self.tracks.iter().any(|t| t.path == last)
+        {
+            let position = Duration::from_secs_f64(self.settings.last_position.max(0.0));
+            let _ = self.player.load_paused(&last, position);
+        }
+    }
+
+    /// Write what the next run should start from.
+    fn save_session(&mut self) {
+        self.settings.volume = self.player.volume();
+        let current = self.player.current_path().to_string();
+        if current.starts_with("http") {
+            self.settings.last_track_path.clear();
+            self.settings.last_position = 0.0;
+        } else {
+            self.settings.last_track_path = current;
+            self.settings.last_position = self.player.position().as_secs_f64();
+        }
+        self.settings.order_mode = match self.player.order_mode() {
+            player::OrderMode::Shuffle => "shuffle",
+            player::OrderMode::Normal => "normal",
+        }
+        .into();
+        self.settings.repeat_mode = match self.player.repeat_mode() {
+            player::RepeatMode::RepeatOne => "repeat-one",
+            player::RepeatMode::PlayThrough => "play-through",
+            player::RepeatMode::RepeatQueue => "repeat-queue",
+            player::RepeatMode::StopCurrent => "stop-current",
+        }
+        .into();
+        self.settings.last_folder = self.player_tab.scope.clone();
+        self.settings.playback_modes_saved = true;
+        self.settings.recent_plays = self.recent_plays.clone();
+        let _ = self.settings.save();
+    }
+
+    /// Keyboard shortcuts for the player (not while typing).
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.player_tab.dialog.is_some() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let ctrl_f = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+        if ctrl_f {
+            self.tab = Tab::Player;
+            self.player_tab.focus_search = true;
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right, prev, next, up, down) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Space),
+                i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+                i.consume_key(Modifiers::NONE, Key::ArrowRight),
+                i.consume_key(Modifiers::COMMAND, Key::ArrowLeft),
+                i.consume_key(Modifiers::COMMAND, Key::ArrowRight),
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+            )
+        });
+        if space {
+            if self.player.current_path().is_empty() {
+                self.step_queue(true);
+            } else {
+                self.player.toggle();
+            }
+        }
+        if left {
+            self.player.seek_by(-5.0);
+        }
+        if right {
+            self.player.seek_by(5.0);
+        }
+        if prev {
+            self.step_queue(false);
+        }
+        if next {
+            self.step_queue(true);
+        }
+        if up || down {
+            let delta = if up { 0.05 } else { -0.05 };
+            let volume = (self.player.volume() + delta).clamp(0.0, 1.0);
+            self.player.set_volume(volume);
+            self.show_toast(&format!("볼륨 {}%", (volume * 100.0).round()), false);
+        }
+    }
+
+    /// A song ended (auto DJ off): follow the repeat choice.
+    fn on_song_finished(&mut self) {
+        // Songs asked for "next" (by the assistant) come first.
+        while let Some(path) = self.up_next.pop_front() {
+            if !std::path::Path::new(&path).exists() {
+                continue;
+            }
+            if let Err(e) = self.player.play_file(&path) {
+                self.player_tab.status = format!("재생할 수 없습니다: {e}");
+                continue;
+            }
+            return;
+        }
+        let current = self.player.current_path().to_string();
+        if current.is_empty() || current.starts_with("http") {
+            return;
+        }
+        match self.player.repeat_mode() {
+            player::RepeatMode::StopCurrent => self.player.stop(),
+            player::RepeatMode::RepeatOne => {
+                if let Err(e) = self.player.play_file(&current) {
+                    self.player_tab.status = format!("재생할 수 없습니다: {e}");
+                }
+            }
+            player::RepeatMode::PlayThrough | player::RepeatMode::RepeatQueue => {
+                let wrap = self.player.repeat_mode() == player::RepeatMode::RepeatQueue;
+                let queue = if self.player_tab.queue.is_empty() {
+                    self.tracks.clone()
+                } else {
+                    self.player_tab.queue.clone()
+                };
+                let audio_root = self.settings.audio_root();
+                let mut view = PlayerTabView {
+                    tracks: &self.tracks,
+                    tree: &self.tree,
+                    player: &mut self.player,
+                    state: &mut self.player_tab,
+                    queue,
+                    on_open_folder: &audio_root,
+                    thumbnail_bytes: None,
+                    thumbnail_textures: None,
+                };
+                if !wrap && view.at_end_of_queue() {
+                    view.state.shuffle_history.clear();
+                    view.state.status = "재생 목록을 끝까지 들었어요.".into();
+                    view.player.stop();
+                    return;
+                }
+                view.play_next();
+            }
+        }
+    }
+
+    /// Next / previous song of the current queue.
+    fn step_queue(&mut self, forward: bool) {
+        let queue = if self.player_tab.queue.is_empty() {
+            self.tracks.clone()
+        } else {
+            self.player_tab.queue.clone()
+        };
+        let audio_root = self.settings.audio_root();
+        let mut view = PlayerTabView {
+            tracks: &self.tracks,
+            tree: &self.tree,
+            player: &mut self.player,
+            state: &mut self.player_tab,
+            queue,
+            on_open_folder: &audio_root,
+            thumbnail_bytes: None,
+            thumbnail_textures: None,
+        };
+        if forward {
+            view.play_next();
+        } else {
+            view.play_previous();
+        }
+    }
+
+    /// Reload the library when files changed outside the app (Explorer),
+    /// checked when the window gets the focus back.
+    fn refresh_if_changed(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        let regained = focused && !self.window_focused;
+        self.window_focused = focused;
+        if !regained {
+            return;
+        }
+        let signature = library::signature(&self.settings.audio_root());
+        if signature != self.library_signature {
+            self.reload_library();
+        }
     }
 
     /// Carry out a folder change asked for on the player tab.
@@ -817,6 +1038,57 @@ impl MuserApp {
                     message.push_str(&format!(" {}곡은 옮기지 못했어요: {}", report.failed.len(), report.failed[0].1));
                 }
                 self.show_toast(&message, error);
+            }
+            PlayerAction::RenameTrack { path, name } => {
+                let released = self.release_if_inside(&[path.clone()]);
+                match folders::rename_file(&path, &name) {
+                    Ok(new_path) => {
+                        let (old, new) = (path.clone(), new_path.clone());
+                        let map = move |p: &str| {
+                            if folders::same_path(p, &old) {
+                                new.clone()
+                            } else {
+                                p.to_string()
+                            }
+                        };
+                        self.player_tab.remap_paths(&map);
+                        self.resume_released(released, &map);
+                        self.reload_library();
+                        self.show_toast(&format!("곡 이름을 '{name}'(으)로 바꿨어요."), false);
+                    }
+                    Err(e) => {
+                        self.resume_released(released, &|p: &str| p.to_string());
+                        self.show_toast(&e, true);
+                    }
+                }
+            }
+            PlayerAction::DeleteTracks { paths } => {
+                let released = self.release_if_inside(&paths);
+                let (sent, failed) = folders::trash_files(&paths);
+                match released {
+                    Some((path, position, playing))
+                        if !sent.iter().any(|p| folders::same_path(p, &path)) =>
+                    {
+                        self.player.resume_file(&path, position, playing);
+                    }
+                    Some(_) => self.player.stop(),
+                    None => {}
+                }
+                self.player_tab.forget_paths(&sent);
+                self.reload_library();
+                if failed.is_empty() {
+                    self.show_toast(&format!("{}곡을 휴지통으로 보냈어요.", sent.len()), false);
+                } else {
+                    self.show_toast(
+                        &format!(
+                            "{}곡을 휴지통으로 보냈고, {}곡은 못 보냈어요: {}",
+                            sent.len(),
+                            failed.len(),
+                            failed[0].1
+                        ),
+                        true,
+                    );
+                }
             }
             PlayerAction::SplitByArtist { path, plan } => {
                 let sources: Vec<String> = plan.iter().map(|(p, _)| p.clone()).collect();
@@ -4422,6 +4694,14 @@ fn format_usage(info: &providers::UsageInfo) -> String {
 impl eframe::App for MuserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.tick();
+        self.handle_shortcuts(ctx);
+        self.refresh_if_changed(ctx);
+        // Save the session now and then, so a crash or a forced shutdown
+        // still starts at the right song next time.
+        if self.last_autosave.elapsed() > Duration::from_secs(30) {
+            self.last_autosave = Instant::now();
+            self.save_session();
+        }
         if let Some(error) = self.player.take_stream_error() {
             self.player.stop();
             self.show_toast(&error, true);
@@ -4440,8 +4720,12 @@ impl eframe::App for MuserApp {
         self.refresh_expiring_tokens();
 
         // Auto DJ: when the track ends the assistant picks the next one.
-        if self.player_tab.auto_dj && self.player.take_finished() {
-            self.start_auto_dj();
+        if self.player.take_finished() {
+            if self.player_tab.auto_dj {
+                self.start_auto_dj();
+            } else {
+                self.on_song_finished();
+            }
         }
 
         // Watchdog: a request that never answers must not block the app.
@@ -4911,10 +5195,7 @@ impl eframe::App for MuserApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.settings.volume = self.player.volume();
-        self.settings.last_track_path = self.player.current_path().to_string();
-        self.settings.recent_plays = self.recent_plays.clone();
-        let _ = self.settings.save();
+        self.save_session();
     }
 }
 

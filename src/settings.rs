@@ -77,6 +77,11 @@ pub struct Settings {
     pub repeat_mode: String,
     pub last_track_path: String,
     pub last_position: f64,
+    /// Folder open on the player tab when the app closed ("" = all songs).
+    pub last_folder: String,
+    /// Older versions never stored the play order / repeat choice, so their
+    /// saved value is only the old default. False until the app saves them.
+    pub playback_modes_saved: bool,
     /// Recently played tracks (oldest first). Auto DJ avoids the last few.
     pub recent_plays: Vec<String>,
     pub auto_update_enabled: bool,
@@ -103,9 +108,11 @@ impl Default for Settings {
             video_format: "mp4".into(),
             volume: 0.9,
             order_mode: "normal".into(),
-            repeat_mode: "stop-current".into(),
+            repeat_mode: "play-through".into(),
             last_track_path: String::new(),
             last_position: 0.0,
+            last_folder: String::new(),
+            playback_modes_saved: false,
             recent_plays: Vec::new(),
             auto_update_enabled: true,
             last_update_check_at: 0,

@@ -76,6 +76,44 @@ pub fn track_id(path: &Path) -> String {
 }
 
 /// Scan a directory recursively and return the flat track list.
+/// A cheap fingerprint of the music folder (folder count, song count,
+/// newest change). It changes when files are added, removed, renamed or
+/// moved outside the app, without reading any tags.
+pub fn signature(root: &str) -> (usize, usize, u64) {
+    let mut dirs = 0;
+    let mut songs = 0;
+    let mut newest = 0u64;
+    let mut names = 0u64;
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let is_dir = entry.file_type().is_dir();
+        if is_dir {
+            dirs += 1;
+        } else if entry.file_type().is_file() && is_audio(entry.path()) {
+            songs += 1;
+        } else {
+            continue;
+        }
+        // Renames keep the count, so the names count too.
+        for b in entry.path().to_string_lossy().bytes() {
+            names = names.wrapping_mul(31).wrapping_add(b as u64);
+        }
+        if let Some(secs) = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+        {
+            newest = newest.max(secs);
+        }
+    }
+    (dirs, songs, newest ^ names)
+}
+
 pub fn scan(root: &str) -> Vec<Track> {
     let root_path = PathBuf::from(root);
     if !root_path.exists() {
