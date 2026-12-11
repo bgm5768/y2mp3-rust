@@ -9,7 +9,8 @@
 //! File system changes are not made here: the tab returns [`PlayerAction`]s
 //! and the app carries them out, then reloads the library.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke,
@@ -22,6 +23,26 @@ use crate::player::{format_time, OrderMode, Player, RepeatMode};
 use crate::ui::common::{self, accent, muted, subtle};
 
 const TRACK_ROW_HEIGHT: f32 = 48.0;
+
+/// Lists that are not folders, shown above the folders.
+pub const SCOPE_FAVORITES: &str = "::favorites";
+pub const SCOPE_RECENT: &str = "::recent";
+pub const SCOPE_MOST: &str = "::most";
+/// How many songs the "recent" and "most played" lists show.
+const SMART_LIST_LEN: usize = 50;
+
+pub fn is_smart_scope(scope: &str) -> bool {
+    scope.starts_with("::")
+}
+
+fn smart_title(scope: &str) -> &'static str {
+    match scope {
+        SCOPE_FAVORITES => "즐겨찾기",
+        SCOPE_RECENT => "최근 들은 곡",
+        SCOPE_MOST => "많이 들은 곡",
+        _ => "전체 음악",
+    }
+}
 const FOLDER_ROW_HEIGHT: f32 = 30.0;
 
 /// Songs being dragged onto a folder.
@@ -52,6 +73,8 @@ pub enum PlayerAction {
     RevealFile(String),
     RenameTrack { path: String, name: String },
     DeleteTracks { paths: Vec<String> },
+    /// Files dropped from Explorer: copy them into the folder.
+    ImportFiles { paths: Vec<PathBuf>, target: String },
 }
 
 pub struct PlayerTabState {
@@ -78,6 +101,18 @@ pub struct PlayerTabState {
     pub focus_search: bool,
     /// Songs already heard in shuffle mode (so shuffle doesn't repeat).
     pub shuffle_history: Vec<String>,
+    /// Songs marked with ♥.
+    pub favorites: BTreeSet<String>,
+    /// How many times each song was played.
+    pub play_counts: HashMap<String, u32>,
+    /// Recently played songs, oldest first.
+    pub recent: Vec<String>,
+    /// Song lengths in seconds, when known.
+    pub lengths: HashMap<String, f64>,
+    /// Use the keyboard media keys.
+    pub media_keys: bool,
+    /// How many media keys the app got (0 = none).
+    pub media_keys_active: usize,
 }
 
 impl Default for PlayerTabState {
@@ -97,6 +132,12 @@ impl Default for PlayerTabState {
             dialog_error: String::new(),
             focus_search: false,
             shuffle_history: Vec::new(),
+            favorites: BTreeSet::new(),
+            play_counts: HashMap::new(),
+            recent: Vec::new(),
+            lengths: HashMap::new(),
+            media_keys: true,
+            media_keys_active: 0,
         }
     }
 }
@@ -106,19 +147,45 @@ impl PlayerTabState {
     pub fn forget_paths(&mut self, gone: &[String]) {
         let is_gone = |p: &str| gone.iter().any(|g| folders::same_path(g, p));
         self.checked.retain(|p| !is_gone(p));
+        self.favorites.retain(|p| !is_gone(p));
+        self.play_counts.retain(|p, _| !is_gone(p));
+        self.recent.retain(|p| !is_gone(p));
         self.queue.retain(|t| !is_gone(&t.path));
         if let Some((_, paths)) = &mut self.folder_queue {
             paths.retain(|p| !is_gone(p));
         }
     }
 
+    pub fn is_favorite(&self, path: &str) -> bool {
+        self.favorites.contains(path)
+    }
+
+    /// ♥ on / off. Returns the new value.
+    pub fn toggle_favorite(&mut self, path: &str) -> bool {
+        if self.favorites.remove(path) {
+            false
+        } else {
+            self.favorites.insert(path.to_string());
+            true
+        }
+    }
+
     /// Rewrite remembered paths after files or folders moved.
     pub fn remap_paths(&mut self, map: &dyn Fn(&str) -> String) {
-        if !self.scope.is_empty() {
+        if !self.scope.is_empty() && !is_smart_scope(&self.scope) {
             self.scope = map(&self.scope);
         }
         self.expanded = self.expanded.iter().map(|p| map(p)).collect();
         self.checked = self.checked.iter().map(|p| map(p)).collect();
+        self.favorites = self.favorites.iter().map(|p| map(p)).collect();
+        self.play_counts = self
+            .play_counts
+            .iter()
+            .map(|(p, n)| (map(p), *n))
+            .collect();
+        self.recent = self.recent.iter().map(|p| map(p)).collect();
+        let old_lengths = std::mem::take(&mut self.lengths);
+        self.lengths = old_lengths.into_iter().map(|(p, n)| (map(&p), n)).collect();
         for track in &mut self.queue {
             let new_path = map(&track.path);
             if new_path != track.path {
@@ -151,7 +218,10 @@ impl PlayerTabView<'_> {
         let mut actions = Vec::new();
 
         // A folder that no longer exists (deleted, renamed elsewhere).
-        if !self.state.scope.is_empty() && find_node(self.tree, &self.state.scope).is_none() {
+        if !self.state.scope.is_empty()
+            && !is_smart_scope(&self.state.scope)
+            && find_node(self.tree, &self.state.scope).is_none()
+        {
             self.state.scope.clear();
         }
         // Forget ticks on songs that are gone.
@@ -192,8 +262,63 @@ impl PlayerTabView<'_> {
             .show_inside(ui, |ui| self.show_library(ui, &mut actions));
 
         self.show_drag_preview(ui.ctx());
+        self.show_file_drop(ui.ctx(), &mut actions);
         self.show_dialog(ui.ctx(), &mut actions);
         actions
+    }
+
+    /// Songs or folders dragged in from Explorer are copied into the folder
+    /// being looked at.
+    fn show_file_drop(&mut self, ctx: &egui::Context, actions: &mut Vec<PlayerAction>) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let target = self.current_folder_path();
+        if !dropped.is_empty() {
+            actions.push(PlayerAction::ImportFiles {
+                paths: dropped,
+                target,
+            });
+            return;
+        }
+        if !hovering {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("file-drop"),
+        ));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+        let card = Rect::from_center_size(screen.center(), vec2(380.0, 120.0));
+        painter.rect_filled(card, 14.0, common::surface());
+        painter.rect_stroke(card, 14.0, Stroke::new(2.0_f32, accent()));
+        let name = if folders::same_path(&target, &self.tree.path) {
+            "내 음악".to_string()
+        } else {
+            folders::base_name(&target)
+        };
+        painter.text(
+            card.center() - vec2(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            format!("'{name}' 폴더로 복사해요"),
+            FontId::proportional(17.0),
+            common::text_strong(),
+        );
+        painter.text(
+            card.center() + vec2(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            "원래 파일은 그대로 남아요",
+            FontId::proportional(12.5),
+            muted(),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -231,6 +356,12 @@ impl PlayerTabView<'_> {
             .show(ui, |ui| {
                 let total = tree.count();
                 self.folder_row(ui, tree, 0, true, total, actions);
+                let favorites = self.smart_count(SCOPE_FAVORITES);
+                let recent = self.smart_count(SCOPE_RECENT);
+                let most = self.smart_count(SCOPE_MOST);
+                self.smart_row(ui, SCOPE_FAVORITES, "♥", favorites);
+                self.smart_row(ui, SCOPE_RECENT, "🕘", recent);
+                self.smart_row(ui, SCOPE_MOST, "🔥", most);
                 ui.add_space(4.0);
                 if tree.children.is_empty() {
                     ui.add_space(6.0);
@@ -260,6 +391,94 @@ impl PlayerTabView<'_> {
             }
             response.on_hover_text("탐색기에서 음악 폴더 열기");
         });
+    }
+
+    fn smart_count(&self, scope: &str) -> usize {
+        tracks_for_scope(self.tracks, self.state, scope).len()
+    }
+
+    /// One of the lists above the folders (♥, recent, most played).
+    fn smart_row(&mut self, ui: &mut Ui, scope: &str, icon: &str, count: usize) {
+        let width = ui.available_width();
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(width, FOLDER_ROW_HEIGHT), Sense::click());
+        let active = self.state.scope == scope;
+        // Songs dropped on ♥ become favorites.
+        let accepts_drop = scope == SCOPE_FAVORITES;
+        let hovering_drop =
+            accepts_drop && response.dnd_hover_payload::<DraggedSongs>().is_some();
+        if accepts_drop {
+            if let Some(payload) = response.dnd_release_payload::<DraggedSongs>() {
+                for path in payload.0.iter() {
+                    self.state.favorites.insert(path.clone());
+                }
+                self.state.status = format!("{}곡을 즐겨찾기에 넣었어요.", payload.0.len());
+            }
+        }
+        let bg = if hovering_drop {
+            Some(common::accent_soft())
+        } else if active {
+            Some(common::selected_fill())
+        } else if response.hovered() {
+            Some(common::hover_fill())
+        } else {
+            None
+        };
+        if let Some(bg) = bg {
+            ui.painter().rect_filled(rect, 7.0, bg);
+        }
+        if hovering_drop {
+            ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0_f32, accent()));
+        }
+        let icon_color = if scope == SCOPE_FAVORITES {
+            common::err_color()
+        } else if active {
+            accent()
+        } else {
+            subtle()
+        };
+        ui.painter().text(
+            pos2(rect.left() + 30.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(13.0),
+            icon_color,
+        );
+        let mut name = RichText::new(smart_title(scope)).size(13.5);
+        if active {
+            name = name.strong().color(common::text_strong());
+        }
+        let galley = egui::WidgetText::from(name).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (width - 90.0).max(20.0),
+            egui::TextStyle::Body,
+        );
+        let text_color = ui.visuals().text_color();
+        ui.painter().galley(
+            pos2(rect.left() + 44.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+        ui.painter().text(
+            pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{count}"),
+            FontId::proportional(11.5),
+            muted(),
+        );
+        if response.clicked() {
+            self.state.scope = scope.to_string();
+        }
+        if response.double_clicked() {
+            self.play_folder(scope);
+        }
+        let hint = match scope {
+            SCOPE_FAVORITES => "♥를 누른 곡 (곡을 끌어다 놓아도 돼요)",
+            SCOPE_RECENT => "최근에 들은 곡, 최신순",
+            _ => "많이 들은 곡, 많이 들은 순",
+        };
+        response.on_hover_text(hint);
     }
 
     fn folder_branch(
@@ -479,18 +698,16 @@ impl PlayerTabView<'_> {
 
     fn show_library(&mut self, ui: &mut Ui, actions: &mut Vec<PlayerAction>) {
         let scope = self.state.scope.clone();
+        let smart = is_smart_scope(&scope);
         let tree = self.tree;
         let tracks = self.tracks;
-        let node = if scope.is_empty() {
+        let node = if scope.is_empty() || smart {
             tree
         } else {
             find_node(tree, &scope).unwrap_or(tree)
         };
-        let all_in_scope: Vec<&Track> = tracks
-            .iter()
-            .filter(|t| scope.is_empty() || folders::is_inside(&t.path, &scope))
-            .collect();
-        let visible = self.visible_tracks(&all_in_scope);
+        let all_in_scope: Vec<&Track> = tracks_for_scope(tracks, self.state, &scope);
+        let visible = self.visible_tracks(&all_in_scope, &scope);
 
         // ---- breadcrumb ------------------------------------------------
         ui.horizontal_wrapped(|ui| {
@@ -504,7 +721,10 @@ impl PlayerTabView<'_> {
             {
                 self.state.scope.clear();
             }
-            if !scope.is_empty() {
+            if smart {
+                ui.label(RichText::new("›").small().color(muted()));
+                ui.label(RichText::new(smart_title(&scope)).small().color(muted()));
+            } else if !scope.is_empty() {
                 let relative = folders::relative_to(&tree.path, &scope);
                 let mut acc = tree.path.trim_end_matches('\\').to_string();
                 for part in relative.split('\\').filter(|p| !p.is_empty()) {
@@ -526,8 +746,8 @@ impl PlayerTabView<'_> {
 
         // ---- title + actions -------------------------------------------
         ui.horizontal(|ui| {
-            let title = if scope.is_empty() {
-                "전체 음악".to_string()
+            let title = if scope.is_empty() || smart {
+                smart_title(&scope).to_string()
             } else {
                 node.name.clone()
             };
@@ -538,23 +758,34 @@ impl PlayerTabView<'_> {
                         .strong()
                         .color(common::text_strong()),
                 );
-                let folders_count = node.children.len();
+                let folders_count = if smart { 0 } else { node.children.len() };
                 let mut summary = format!("{}곡", all_in_scope.len());
+                let total: f64 = all_in_scope
+                    .iter()
+                    .filter_map(|t| self.state.lengths.get(&t.path))
+                    .sum();
+                if total > 0.0 {
+                    summary.push_str(&format!(" · {}", crate::song_lengths::total_label(total)));
+                }
                 if folders_count > 0 {
                     summary.push_str(&format!(" · 폴더 {folders_count}개"));
                 }
                 ui.label(RichText::new(summary).small().color(muted()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let manage = ui.menu_button(RichText::new("⋯ 폴더 관리"), |ui| {
-                    let is_root = scope.is_empty();
-                    self.folder_menu(ui, &scope, is_root, actions);
-                });
-                manage
-                    .response
-                    .on_hover_text("새 폴더, 이름 바꾸기, 가수별 나누기, 지우기");
+                if !smart {
+                    let manage = ui.menu_button(RichText::new("⋯ 폴더 관리"), |ui| {
+                        let is_root = scope.is_empty();
+                        self.folder_menu(ui, &scope, is_root, actions);
+                    });
+                    manage
+                        .response
+                        .on_hover_text("새 폴더, 이름 바꾸기, 가수별 나누기, 지우기");
+                }
                 let label = if scope.is_empty() {
                     "▶  전체 재생"
+                } else if smart {
+                    "▶  재생"
                 } else {
                     "▶  이 폴더 재생"
                 };
@@ -571,7 +802,7 @@ impl PlayerTabView<'_> {
         });
 
         // ---- sub folder chips ------------------------------------------
-        if !node.children.is_empty() {
+        if !smart && !node.children.is_empty() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for child in &node.children {
@@ -619,7 +850,11 @@ impl PlayerTabView<'_> {
                 self.state.search.clear();
                 search.surrender_focus();
             }
+            let own_order = scope == SCOPE_RECENT || scope == SCOPE_MOST;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if own_order {
+                    return;
+                }
                 if ui
                     .selectable_label(!self.state.sort_by_title, "최신순")
                     .clicked()
@@ -691,6 +926,28 @@ impl PlayerTabView<'_> {
                                 self.state.dialog_error.clear();
                                 self.state.dialog = Some(FolderDialog::DeleteTracks { paths });
                             }
+                            let all_favorite = self
+                                .state
+                                .checked
+                                .iter()
+                                .all(|p| self.state.favorites.contains(p));
+                            let heart = if all_favorite { "♡ 즐겨찾기 빼기" } else { "♥ 즐겨찾기" };
+                            if ui.button(heart).clicked() {
+                                let checked: Vec<String> =
+                                    self.state.checked.iter().cloned().collect();
+                                for path in &checked {
+                                    if all_favorite {
+                                        self.state.favorites.remove(path);
+                                    } else {
+                                        self.state.favorites.insert(path.clone());
+                                    }
+                                }
+                                self.state.status = if all_favorite {
+                                    format!("{}곡을 즐겨찾기에서 뺐어요.", checked.len())
+                                } else {
+                                    format!("{}곡을 즐겨찾기에 넣었어요.", checked.len())
+                                };
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -716,7 +973,14 @@ impl PlayerTabView<'_> {
                 let (title, hint) = if !self.state.search.trim().is_empty() {
                     ("검색 결과가 없어요", "다른 검색어를 써 보세요.")
                 } else if tracks.is_empty() {
-                    ("아직 음악이 없어요", "다운로더나 AI 대화로 곡을 받아 보세요.")
+                    (
+                        "아직 음악이 없어요",
+                        "다운로더나 AI 대화로 받거나, 탐색기에서 곡을 끌어다 놓으세요.",
+                    )
+                } else if scope == SCOPE_FAVORITES {
+                    ("즐겨찾기가 비어 있어요", "곡 옆의 ♡를 누르면 여기 모여요.")
+                } else if smart {
+                    ("아직 들은 곡이 없어요", "곡을 들으면 여기 쌓여요.")
                 } else {
                     (
                         "이 폴더는 비어 있어요",
@@ -748,7 +1012,7 @@ impl PlayerTabView<'_> {
     }
 
     /// Songs of the current folder after search and sort.
-    fn visible_tracks<'t>(&self, in_scope: &[&'t Track]) -> Vec<&'t Track> {
+    fn visible_tracks<'t>(&self, in_scope: &[&'t Track], scope: &str) -> Vec<&'t Track> {
         let query = self.state.search.trim().to_lowercase();
         let mut list: Vec<&Track> = in_scope
             .iter()
@@ -760,7 +1024,9 @@ impl PlayerTabView<'_> {
                         .any(|v| v.to_lowercase().contains(&query))
             })
             .collect();
-        if self.state.sort_by_title {
+        if scope == SCOPE_RECENT || scope == SCOPE_MOST {
+            // These lists keep their own order.
+        } else if self.state.sort_by_title {
             list.sort_by_key(|t| display_title(t).to_lowercase());
         } else {
             list.sort_by(|a, b| {
@@ -873,6 +1139,51 @@ impl PlayerTabView<'_> {
         );
         ui.painter().galley(ext_pos, ext_galley, muted());
 
+        // Length, then the heart.
+        let mut left_edge = ext_pos.x;
+        if let Some(secs) = self.state.lengths.get(&track.path) {
+            let text = format_time(std::time::Duration::from_secs_f64(*secs));
+            let galley = egui::WidgetText::from(RichText::new(text).size(12.0).color(muted()))
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small);
+            let pos = pos2(
+                left_edge - 14.0 - galley.size().x,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            left_edge = pos.x;
+            ui.painter().galley(pos, galley, muted());
+        }
+        let favorite = self.state.is_favorite(&track.path);
+        let heart_rect = Rect::from_center_size(
+            pos2(left_edge - 20.0, rect.center().y),
+            vec2(26.0, 26.0),
+        );
+        let heart = ui.interact(heart_rect, response.id.with("heart"), Sense::click());
+        if favorite || response.hovered() || heart.hovered() {
+            let color = if favorite {
+                common::err_color()
+            } else if heart.hovered() {
+                common::text_strong()
+            } else {
+                muted()
+            };
+            ui.painter().text(
+                heart_rect.center(),
+                Align2::CENTER_CENTER,
+                if favorite { "♥" } else { "♡" },
+                FontId::proportional(15.0),
+                color,
+            );
+        }
+        if heart.clicked() {
+            self.state.toggle_favorite(&track.path);
+        }
+        let heart = heart.on_hover_text(if favorite {
+            "즐겨찾기에서 빼기"
+        } else {
+            "즐겨찾기에 넣기"
+        });
+        let ext_pos = pos2(heart.rect.left() - 2.0, ext_pos.y);
+
         // Title and the second line.
         let text_left = tile.right() + 12.0;
         let text_width = (ext_pos.x - text_left - 12.0).max(40.0);
@@ -896,6 +1207,11 @@ impl PlayerTabView<'_> {
         };
         if !folder.is_empty() && !in_this_folder {
             meta.push(format!("📁 {}", folder.replace('\\', " › ")));
+        }
+        if scope == SCOPE_MOST {
+            if let Some(n) = self.state.play_counts.get(&track.path) {
+                meta.push(format!("{n}번 들음"));
+            }
         }
         if meta.is_empty() {
             meta.push(track.file_name.clone());
@@ -950,6 +1266,14 @@ impl PlayerTabView<'_> {
             self.state.queue.push(track.clone());
             self.state.folder_queue = None;
             self.state.status = format!("재생 목록에 추가했어요: {}", display_title(track));
+            ui.close_menu();
+        }
+        let favorite = self.state.is_favorite(&track.path);
+        if ui
+            .button(if favorite { "♡  즐겨찾기에서 빼기" } else { "♥  즐겨찾기에 넣기" })
+            .clicked()
+        {
+            self.state.toggle_favorite(&track.path);
             ui.close_menu();
         }
         if ui.button("📁  폴더로 옮기기").clicked() {
@@ -1098,10 +1422,29 @@ impl PlayerTabView<'_> {
         ui.add_space(4.0);
         ui.vertical(|ui| {
             ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(RichText::new(title).strong().color(common::text_strong()))
-                    .truncate(),
-            );
+            ui.horizontal(|ui| {
+                if !streaming && track.is_some() {
+                    let favorite = self.state.is_favorite(&current_path);
+                    let heart = RichText::new(if favorite { "♥" } else { "♡" })
+                        .size(15.0)
+                        .color(if favorite { common::err_color() } else { muted() });
+                    if ui
+                        .add(egui::Button::new(heart).frame(false))
+                        .on_hover_text(if favorite {
+                            "즐겨찾기에서 빼기"
+                        } else {
+                            "즐겨찾기에 넣기"
+                        })
+                        .clicked()
+                    {
+                        self.state.toggle_favorite(&current_path);
+                    }
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(title).strong().color(common::text_strong()))
+                        .truncate(),
+                );
+            });
             let color = if streaming { accent() } else { muted() };
             ui.add(egui::Label::new(RichText::new(second).small().color(color)).truncate());
         });
@@ -1245,6 +1588,15 @@ impl PlayerTabView<'_> {
             ui.separator();
             ui.checkbox(&mut self.state.auto_dj, "AI 자동 DJ")
                 .on_hover_text("곡이 끝나면 AI가 다음 곡을 골라요");
+            ui.checkbox(&mut self.state.media_keys, "키보드 미디어 키 쓰기")
+                .on_hover_text("창이 뒤에 있어도 ⏯ ⏭ ⏮ 키로 조작해요");
+            if cfg!(windows) && self.state.media_keys && self.state.media_keys_active == 0 {
+                ui.label(
+                    RichText::new("다른 프로그램이 미디어 키를 쓰고 있어요")
+                        .small()
+                        .color(muted()),
+                );
+            }
             ui.separator();
             ui.label(RichText::new("단축키").small().color(muted()));
             for (key, what) in [
@@ -1253,6 +1605,7 @@ impl PlayerTabView<'_> {
                 ("Ctrl + ← →", "이전 곡 / 다음 곡"),
                 ("↑ ↓", "볼륨"),
                 ("Ctrl + F", "곡 검색"),
+                ("⏯ ⏭ ⏮", "키보드 미디어 키"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(key).small().monospace());
@@ -1312,15 +1665,11 @@ impl PlayerTabView<'_> {
 
     /// Play every song of a folder ("" = the whole library), in list order.
     pub fn play_folder(&mut self, scope: &str) {
-        let in_scope: Vec<&Track> = self
-            .tracks
-            .iter()
-            .filter(|t| scope.is_empty() || folders::is_inside(&t.path, scope))
-            .collect();
+        let in_scope: Vec<&Track> = tracks_for_scope(self.tracks, self.state, scope);
         // The whole folder plays, not just what the search shows.
         let saved_search = std::mem::take(&mut self.state.search);
         let ordered: Vec<Track> = self
-            .visible_tracks(&in_scope)
+            .visible_tracks(&in_scope, scope)
             .into_iter()
             .cloned()
             .collect();
@@ -1362,8 +1711,8 @@ impl PlayerTabView<'_> {
     }
 
     fn set_folder_queue(&mut self, scope: &str, tracks: &[Track]) {
-        let name = if scope.is_empty() {
-            "전체 음악".to_string()
+        let name = if scope.is_empty() || is_smart_scope(scope) {
+            smart_title(scope).to_string()
         } else {
             folders::base_name(scope)
         };
@@ -1471,8 +1820,8 @@ impl PlayerTabView<'_> {
     // Dialogs
     // ------------------------------------------------------------------
 
-    fn current_folder_path(&self) -> String {
-        if self.state.scope.is_empty() {
+    pub fn current_folder_path(&self) -> String {
+        if self.state.scope.is_empty() || is_smart_scope(&self.state.scope) {
             self.tree.path.clone()
         } else {
             self.state.scope.clone()
@@ -1841,6 +2190,50 @@ impl PlayerTabView<'_> {
 // Helpers
 // ----------------------------------------------------------------------
 
+/// The songs of a folder, or of one of the lists (♥, recent, most played).
+pub fn tracks_for_scope<'t>(
+    tracks: &'t [Track],
+    state: &PlayerTabState,
+    scope: &str,
+) -> Vec<&'t Track> {
+    let by_path = |path: &str| tracks.iter().find(|t| t.path == path);
+    match scope {
+        "" => tracks.iter().collect(),
+        SCOPE_FAVORITES => tracks
+            .iter()
+            .filter(|t| state.favorites.contains(&t.path))
+            .collect(),
+        SCOPE_RECENT => {
+            let mut seen = BTreeSet::new();
+            state
+                .recent
+                .iter()
+                .rev()
+                .filter(|p| seen.insert(p.as_str()))
+                .filter_map(|p| by_path(p))
+                .take(SMART_LIST_LEN)
+                .collect()
+        }
+        SCOPE_MOST => {
+            let mut counted: Vec<(&Track, u32)> = tracks
+                .iter()
+                .filter_map(|t| state.play_counts.get(&t.path).map(|n| (t, *n)))
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.title.cmp(&b.0.title)));
+            counted
+                .into_iter()
+                .take(SMART_LIST_LEN)
+                .map(|(t, _)| t)
+                .collect()
+        }
+        folder => tracks
+            .iter()
+            .filter(|t| folders::is_inside(&t.path, folder))
+            .collect(),
+    }
+}
+
 pub fn display_title(track: &Track) -> String {
     if track.title.trim().is_empty() {
         track.file_name.clone()
@@ -2107,6 +2500,46 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(folder_label(&tree, "C:\\M"), "음악 폴더");
         assert_eq!(folder_label(&tree, "C:\\M\\새 폴더"), "새 폴더");
+    }
+
+    #[test]
+    fn the_lists_above_the_folders() {
+        let song = |name: &str| Track {
+            path: format!("C:\\M\\{name}.mp3"),
+            title: name.into(),
+            ..Default::default()
+        };
+        let tracks = vec![song("a"), song("b"), song("c")];
+        let mut state = PlayerTabState::default();
+        state.toggle_favorite("C:\\M\\b.mp3");
+        state.recent = vec![
+            "C:\\M\\a.mp3".into(),
+            "C:\\M\\c.mp3".into(),
+            "C:\\M\\a.mp3".into(),
+            "C:\\M\\gone.mp3".into(),
+        ];
+        state.play_counts.insert("C:\\M\\c.mp3".into(), 5);
+        state.play_counts.insert("C:\\M\\a.mp3".into(), 2);
+
+        let titles = |scope: &str| -> Vec<String> {
+            tracks_for_scope(&tracks, &state, scope)
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        assert_eq!(titles(SCOPE_FAVORITES), ["b"]);
+        // Newest first, each song once, deleted songs left out.
+        assert_eq!(titles(SCOPE_RECENT), ["a", "c"]);
+        assert_eq!(titles(SCOPE_MOST), ["c", "a"]);
+
+        // A rename keeps the heart and the count.
+        state.remap_paths(&|p: &str| p.replace("b.mp3", "bb.mp3").replace("c.mp3", "cc.mp3"));
+        assert!(state.is_favorite("C:\\M\\bb.mp3"));
+        assert_eq!(state.play_counts.get("C:\\M\\cc.mp3"), Some(&5));
+        // A deleted song leaves every list.
+        state.forget_paths(&["C:\\M\\bb.mp3".to_string()]);
+        assert!(state.favorites.is_empty());
+        assert!(!state.toggle_favorite("x") || state.is_favorite("x"));
     }
 
     #[test]

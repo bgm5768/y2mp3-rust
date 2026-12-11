@@ -133,6 +133,78 @@ impl AudioFile {
     }
 }
 
+/// Length of a song from its header only (no decoding). Fast enough to run
+/// over a whole library in the background.
+pub fn probe_length(path: &str) -> Option<Duration> {
+    if handles(path) {
+        let file = std::fs::File::open(path).ok()?;
+        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let probed = symphonia::default::get_probe()
+            .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+            .ok()?;
+        let track = probed
+            .format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+        let params = &track.codec_params;
+        return params
+            .time_base
+            .zip(params.n_frames)
+            .map(|(base, frames)| time_to_duration(base.calc_time(frames)))
+            .filter(|d| !d.is_zero());
+    }
+    // wav / flac / ogg: rodio knows the length of these.
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = rodio::Decoder::new(std::io::BufReader::new(file)).ok()?;
+    decoder.total_duration().filter(|d| !d.is_zero())
+}
+
+/// The cover picture stored inside a song file (MP3 ID3 tag, M4A cover),
+/// as the raw image bytes.
+pub fn cover_art(path: &str) -> Option<Vec<u8>> {
+    if !handles(path) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut probed = symphonia::default::get_probe()
+        .format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
+        .ok()?;
+    // Tags read before the audio (ID3v2) live on the probe result, tags inside
+    // the container (MP4) on the reader.
+    let mut found = None;
+    if let Some(meta) = probed.metadata.get() {
+        if let Some(rev) = meta.current() {
+            found = pick_cover(rev.visuals());
+        }
+    }
+    if found.is_none() {
+        if let Some(rev) = probed.format.metadata().current() {
+            found = pick_cover(rev.visuals());
+        }
+    }
+    found
+}
+
+fn pick_cover(visuals: &[symphonia::core::meta::Visual]) -> Option<Vec<u8>> {
+    use symphonia::core::meta::StandardVisualKey;
+    visuals
+        .iter()
+        .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+        .or_else(|| visuals.first())
+        .map(|v| v.data.to_vec())
+        .filter(|d| !d.is_empty())
+}
+
 fn time_to_duration(time: Time) -> Duration {
     Duration::from_secs(time.seconds) + Duration::from_secs_f64(time.frac.clamp(0.0, 0.999_999))
 }
@@ -225,6 +297,19 @@ mod tests {
             let left = seconds_left(&mut file);
             assert!((left - (total - 1.5)).abs() < 0.05, "{name}: {left}");
         }
+    }
+
+    #[test]
+    fn covers_inside_song_files_are_found() {
+        let mp3 = cover_art(&fixture("cover.mp3")).expect("mp3 cover");
+        assert!(image::load_from_memory(&mp3).is_ok());
+        let m4a = cover_art(&fixture("cover.m4a")).expect("m4a cover");
+        assert!(image::load_from_memory(&m4a).is_ok());
+        // A song without a picture has none.
+        assert!(cover_art(&fixture("tone.mp3")).is_none());
+        // Lengths come from the header.
+        let length = probe_length(&fixture("tone.m4a")).unwrap().as_secs_f64();
+        assert!((length - 2.0).abs() < 0.1, "{length}");
     }
 
     #[test]

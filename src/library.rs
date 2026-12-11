@@ -10,9 +10,9 @@ use id3::TagLike;
 
 use serde::{Deserialize, Serialize};
 
-const AUDIO_EXTS: [&str; 7] = ["mp3", "m4a", "wav", "ogg", "opus", "aac", "flac"];
+pub const AUDIO_EXTS: [&str; 7] = ["mp3", "m4a", "wav", "ogg", "opus", "aac", "flac"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Track {
     pub id: String,
     pub path: String,

@@ -84,6 +84,12 @@ pub struct Settings {
     pub playback_modes_saved: bool,
     /// Recently played tracks (oldest first). Auto DJ avoids the last few.
     pub recent_plays: Vec<String>,
+    /// Songs marked with ♥.
+    pub favorites: Vec<String>,
+    /// How many times each song was played.
+    pub play_counts: BTreeMap<String, u32>,
+    /// Use the keyboard media keys (play/pause, next, previous).
+    pub media_keys: bool,
     pub auto_update_enabled: bool,
     pub last_update_check_at: u64,
     pub applied_update_version: String,
@@ -114,6 +120,9 @@ impl Default for Settings {
             last_folder: String::new(),
             playback_modes_saved: false,
             recent_plays: Vec::new(),
+            favorites: Vec::new(),
+            play_counts: BTreeMap::new(),
+            media_keys: true,
             auto_update_enabled: true,
             last_update_check_at: 0,
             applied_update_version: String::new(),

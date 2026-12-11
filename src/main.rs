@@ -14,9 +14,11 @@ mod folders;
 mod fonts;
 mod library_ops;
 mod library;
+mod media_keys;
 mod player;
 mod providers;
 mod settings;
+mod song_lengths;
 mod ui;
 mod updater;
 
@@ -607,6 +609,12 @@ struct MuserApp {
     window_focused: bool,
     /// Last time the settings were written while the app runs.
     last_autosave: Instant,
+    /// Song lengths for the list (read in the background).
+    song_lengths: song_lengths::SongLengths,
+    /// Keyboard media keys, while they are switched on.
+    media_keys: Option<media_keys::MediaKeys>,
+    /// The media key setting the keys were last set up for.
+    media_keys_for: Option<bool>,
 }
 
 impl MuserApp {
@@ -683,6 +691,9 @@ impl MuserApp {
             library_signature: (0, 0, 0),
             window_focused: true,
             last_autosave: Instant::now(),
+            song_lengths: song_lengths::SongLengths::load(),
+            media_keys: None,
+            media_keys_for: None,
             thumbnail_requested: std::collections::HashSet::new(),
             toast: None,
         };
@@ -714,6 +725,8 @@ impl MuserApp {
         );
         self.library_signature = library::signature(&self.settings.audio_root());
         self.expand_root();
+        self.song_lengths.request(&self.tracks);
+        self.player_tab.lengths = self.song_lengths.seconds.clone();
     }
 
     /// Bring back volume, play order, repeat, the last folder and the last
@@ -736,9 +749,20 @@ impl MuserApp {
             _ => player::RepeatMode::StopCurrent,
         });
         let folder = self.settings.last_folder.clone();
-        if !folder.is_empty() && std::path::Path::new(&folder).is_dir() {
+        if ui::player_tab::is_smart_scope(&folder)
+            || (!folder.is_empty() && std::path::Path::new(&folder).is_dir())
+        {
             self.player_tab.scope = folder;
         }
+        self.player_tab.favorites = self.settings.favorites.iter().cloned().collect();
+        self.player_tab.play_counts = self
+            .settings
+            .play_counts
+            .iter()
+            .map(|(p, n)| (p.clone(), *n))
+            .collect();
+        self.player_tab.recent = self.recent_plays.clone();
+        self.player_tab.media_keys = self.settings.media_keys;
         let last = self.settings.last_track_path.clone();
         if !last.is_empty()
             && !last.starts_with("http")
@@ -775,7 +799,46 @@ impl MuserApp {
         self.settings.last_folder = self.player_tab.scope.clone();
         self.settings.playback_modes_saved = true;
         self.settings.recent_plays = self.recent_plays.clone();
+        self.settings.favorites = self.player_tab.favorites.iter().cloned().collect();
+        self.settings.play_counts = self
+            .player_tab
+            .play_counts
+            .iter()
+            .map(|(p, n)| (p.clone(), *n))
+            .collect();
+        self.settings.media_keys = self.player_tab.media_keys;
         let _ = self.settings.save();
+        self.song_lengths.save(&self.tracks);
+    }
+
+    /// Switch the media keys on or off to match the setting.
+    fn sync_media_keys(&mut self, ctx: &egui::Context) {
+        let wanted = self.player_tab.media_keys;
+        if self.media_keys_for != Some(wanted) {
+            self.media_keys_for = Some(wanted);
+            // Dropping the old one gives the keys back to Windows.
+            self.media_keys = None;
+            if wanted {
+                self.media_keys = media_keys::start(ctx.clone());
+            }
+            self.player_tab.media_keys_active =
+                self.media_keys.as_ref().map(|k| k.registered).unwrap_or(0);
+        }
+        let presses = self.media_keys.as_ref().map(|k| k.poll()).unwrap_or_default();
+        for key in presses {
+            match key {
+                media_keys::MediaKey::PlayPause => {
+                    if self.player.current_path().is_empty() {
+                        self.step_queue(true);
+                    } else {
+                        self.player.toggle();
+                    }
+                }
+                media_keys::MediaKey::Next => self.step_queue(true),
+                media_keys::MediaKey::Previous => self.step_queue(false),
+                media_keys::MediaKey::Stop => self.player.pause(),
+            }
+        }
     }
 
     /// Keyboard shortcuts for the player (not while typing).
@@ -932,6 +995,34 @@ impl MuserApp {
             PlayerAction::Refresh => {
                 self.reload_library();
                 self.show_toast("음악 폴더를 다시 읽었어요.", false);
+            }
+            PlayerAction::ImportFiles { paths, target } => {
+                let report = folders::import_files(&paths, &target);
+                if !report.copied.is_empty() {
+                    self.reload_library();
+                }
+                let name = if folders::same_path(&target, &root) {
+                    "내 음악".to_string()
+                } else {
+                    folders::base_name(&target)
+                };
+                let mut message = if report.copied.is_empty() {
+                    "넣을 수 있는 곡이 없었어요.".to_string()
+                } else {
+                    format!("{}곡을 '{name}'에 넣었어요.", report.copied.len())
+                };
+                if report.skipped > 0 {
+                    message.push_str(&format!(" 곡이 아닌 파일 {}개는 건너뛰었어요.", report.skipped));
+                }
+                if let Some((file, error)) = report.failed.first() {
+                    message.push_str(&format!(
+                        " {}개는 복사하지 못했어요 ({}: {error}).",
+                        report.failed.len(),
+                        folders::base_name(file)
+                    ));
+                }
+                let error = report.copied.is_empty() || !report.failed.is_empty();
+                self.show_toast(&message, error);
             }
             PlayerAction::OpenFolder(path) => {
                 if let Err(e) = open::that(&path) {
@@ -2946,14 +3037,26 @@ impl MuserApp {
             }
             self.video_ids.insert(path.to_string(), vid);
         }
-        let Some(vid) = self.video_ids.get(path).cloned() else {
+        let vid = self.video_ids.get(path).cloned();
+        let local = !path.starts_with("http");
+        if vid.is_none() && !local {
             return;
-        };
+        }
         self.thumbnail_requested.insert(path.to_string());
-        let url = format!("https://img.youtube.com/vi/{vid}/mqdefault.jpg");
         let tx = self.worker_tx.clone();
         let path = path.to_string();
         std::thread::spawn(move || {
+            // The cover stored in the song file comes first (works offline).
+            if local {
+                if let Some(bytes) = audio_file::cover_art(&path) {
+                    let _ = tx.send(WorkerMessage::Thumbnail(path, bytes));
+                    return;
+                }
+            }
+            let Some(vid) = vid else {
+                return;
+            };
+            let url = format!("https://img.youtube.com/vi/{vid}/mqdefault.jpg");
             let client = reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build();
@@ -3088,8 +3191,11 @@ impl MuserApp {
 
     /// Remember a track that started playing (newest last, no duplicates).
     fn remember_play(&mut self, path: &str) {
-        // Keep enough history for the no-repeat window without growing forever.
-        remember_recent_play(&mut self.recent_plays, path, AUTO_DJ_NO_REPEAT * 6);
+        // Keep enough history for the no-repeat window and the "최근 들은 곡"
+        // list without growing forever. The tab's copy follows renames.
+        let keep = (AUTO_DJ_NO_REPEAT * 6).max(60);
+        remember_recent_play(&mut self.player_tab.recent, path, keep);
+        self.recent_plays = self.player_tab.recent.clone();
     }
 
     /// Record a track change. A track counts as played once it starts.
@@ -3104,6 +3210,9 @@ impl MuserApp {
         }
         if !current.is_empty() {
             self.remember_play(&current);
+            if !current.starts_with("http") {
+                *self.player_tab.play_counts.entry(current).or_insert(0) += 1;
+            }
         }
     }
 
@@ -4695,7 +4804,11 @@ impl eframe::App for MuserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.tick();
         self.handle_shortcuts(ctx);
+        self.sync_media_keys(ctx);
         self.refresh_if_changed(ctx);
+        for (path, secs) in self.song_lengths.poll() {
+            self.player_tab.lengths.insert(path, secs);
+        }
         // Save the session now and then, so a crash or a forced shutdown
         // still starts at the right song next time.
         if self.last_autosave.elapsed() > Duration::from_secs(30) {
@@ -5204,6 +5317,8 @@ fn main() -> eframe::Result<()> {
     let mut options = eframe::NativeOptions::default();
     options.viewport = options.viewport.clone().with_inner_size([1180.0, 760.0]);
     options.viewport = options.viewport.with_min_inner_size([900.0, 620.0]);
+    // Songs can be dragged in from Explorer.
+    options.viewport = options.viewport.with_drag_and_drop(true);
 
     eframe::run_native(
         "muser",

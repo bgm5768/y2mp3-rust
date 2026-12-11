@@ -253,6 +253,102 @@ pub fn move_files(paths: &[String], target_dir: &str) -> MoveReport {
     report
 }
 
+/// What happened when files were dropped into the app.
+#[derive(Debug, Default)]
+pub struct ImportReport {
+    pub copied: Vec<String>,
+    /// Not songs (pictures, documents...).
+    pub skipped: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+fn is_song_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| crate::library::AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Copy songs dropped from Explorer into `target_dir`. A dropped folder
+/// comes in as a folder of the same name, with its songs. The originals stay
+/// where they are.
+pub fn import_files(dropped: &[PathBuf], target_dir: &str) -> ImportReport {
+    let mut report = ImportReport::default();
+    let target = Path::new(target_dir);
+    if !target.is_dir() {
+        report
+            .failed
+            .push((target_dir.to_string(), "넣을 폴더를 찾을 수 없어요.".into()));
+        return report;
+    }
+    for source in dropped {
+        if source.is_dir() {
+            // Don't copy a folder into itself.
+            let source_text = source.to_string_lossy().to_string();
+            if is_inside(target_dir, &source_text) {
+                report
+                    .failed
+                    .push((source_text, "폴더를 자기 안으로 복사할 수는 없어요.".into()));
+                continue;
+            }
+            let songs: Vec<PathBuf> = walkdir::WalkDir::new(source)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file() && is_song_file(e.path()))
+                .map(|e| e.path().to_path_buf())
+                .collect();
+            if songs.is_empty() {
+                report.skipped += 1;
+                continue;
+            }
+            let name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "가져온 곡".into());
+            let folder = unique_path(target, &name);
+            if let Err(e) = std::fs::create_dir_all(&folder) {
+                report.failed.push((source_text, e.to_string()));
+                continue;
+            }
+            for song in songs {
+                let relative = song.strip_prefix(source).unwrap_or(&song);
+                let dir = relative
+                    .parent()
+                    .map(|p| folder.join(p))
+                    .unwrap_or_else(|| folder.clone());
+                copy_one(&song, &dir, &mut report);
+            }
+        } else if is_song_file(source) {
+            copy_one(source, target, &mut report);
+        } else {
+            report.skipped += 1;
+        }
+    }
+    report
+}
+
+fn copy_one(source: &Path, dir: &Path, report: &mut ImportReport) {
+    let source_text = source.to_string_lossy().to_string();
+    let Some(file_name) = source.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        report.failed.push((source_text, "파일 이름이 없어요.".into()));
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        report.failed.push((source_text, e.to_string()));
+        return;
+    }
+    // Already in this folder (dropped from the music folder itself).
+    if same_path(&parent_dir(&source_text), &dir.to_string_lossy()) {
+        report.skipped += 1;
+        return;
+    }
+    let target = unique_path(dir, &file_name);
+    match std::fs::copy(source, &target) {
+        Ok(_) => report.copied.push(target.to_string_lossy().to_string()),
+        Err(e) => report.failed.push((source_text, e.to_string())),
+    }
+}
+
 /// What a folder holds, below every level.
 #[derive(Debug, Default)]
 pub struct FolderContents {
@@ -618,5 +714,35 @@ mod tests {
         assert!(root.join("Zion.T").join("y.mp3").exists());
         assert!(unknown.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dropped_songs_and_folders_are_copied_in() {
+        let outside = temp_dir("drop-src");
+        let library = temp_dir("drop-lib");
+        let song = outside.join("a.mp3");
+        touch(&song);
+        let note = outside.join("readme.txt");
+        touch(&note);
+        let album = outside.join("Album");
+        std::fs::create_dir_all(album.join("CD2")).unwrap();
+        touch(&album.join("1.mp3"));
+        touch(&album.join("CD2").join("2.flac"));
+        touch(&album.join("cover.jpg"));
+        // Same name already in the library: a free name is used.
+        touch(&library.join("a.mp3"));
+
+        let report = import_files(&[song.clone(), note, album], &library.to_string_lossy());
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.copied.len(), 3);
+        assert!(library.join("a (2).mp3").exists());
+        assert!(library.join("Album").join("1.mp3").exists());
+        assert!(library.join("Album").join("CD2").join("2.flac").exists());
+        assert!(!library.join("Album").join("cover.jpg").exists());
+        // The originals stay.
+        assert!(song.exists());
+        std::fs::remove_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(&library).unwrap();
     }
 }

@@ -1714,6 +1714,7 @@ dependencies = [
  "symphonia",
  "trash",
  "walkdir",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
