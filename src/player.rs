@@ -433,6 +433,32 @@ impl Player {
         self.playing && !self.sink.empty()
     }
 
+    /// Close the local file that is playing so it can be moved.
+    /// Returns what is needed to pick the song up again.
+    pub fn release_file(&mut self) -> Option<(String, Duration, bool)> {
+        if self.current_path.is_empty() || self.is_stream() {
+            return None;
+        }
+        let saved = (self.current_path.clone(), self.position, self.playing);
+        self.sink.stop();
+        Some(saved)
+    }
+
+    /// Continue a song released with [`Player::release_file`], at its new path.
+    pub fn resume_file(&mut self, path: &str, position: Duration, playing: bool) {
+        if self.play_file(path).is_err() {
+            self.current_path = path.to_string();
+            self.playing = false;
+            return;
+        }
+        if position > Duration::ZERO {
+            self.seek(position);
+        }
+        if !playing {
+            self.pause();
+        }
+    }
+
     pub fn current_path(&self) -> &str {
         &self.current_path
     }

@@ -168,6 +168,12 @@ pub fn scan(root: &str) -> Vec<Track> {
 
 /// Build a directory tree from the flat track list.
 pub fn build_tree(root: &str, tracks: &[Track]) -> FolderNode {
+    build_tree_with_dirs(root, tracks, &[])
+}
+
+/// Same as [`build_tree`], but folders without songs (full paths in `dirs`)
+/// are part of the tree too, so a new empty folder shows up right away.
+pub fn build_tree_with_dirs(root: &str, tracks: &[Track], dirs: &[String]) -> FolderNode {
     let mut root_node = FolderNode {
         name: "전체 음악".into(),
         path: root.to_string(),
@@ -220,6 +226,26 @@ pub fn build_tree(root: &str, tracks: &[Track]) -> FolderNode {
                     children: Vec::new(),
                 });
             }
+        }
+    }
+
+    for dir in dirs {
+        // `relative_dir` takes a file path, so point at a file inside `dir`.
+        let relative = relative_dir(&format!("{}\\_", dir.trim_end_matches('\\')), &root_norm);
+        let mut current_path = String::new();
+        for part in relative.split('\\').filter(|p| !p.is_empty()) {
+            current_path = if current_path.is_empty() {
+                part.to_string()
+            } else {
+                format!("{current_path}\\{part}")
+            };
+            let full = format!("{root_norm}\\{current_path}");
+            index.entry(current_path.clone()).or_insert_with(|| FolderNode {
+                name: part.to_string(),
+                path: full,
+                tracks: Vec::new(),
+                children: Vec::new(),
+            });
         }
     }
 
@@ -407,6 +433,22 @@ mod tests {
         assert_eq!(tree.children[0].children.len(), 1);
         assert_eq!(tree.children[0].children[0].name, "EDM");
         assert_eq!(tree.children[0].children[0].tracks.len(), 1);
+    }
+
+    #[test]
+    fn empty_folders_are_part_of_the_tree() {
+        let root = "C:\\music";
+        let tracks = vec![fake_track("C:\\music\\JPOP\\song.mp3")];
+        let dirs = vec![
+            "C:\\music\\New".to_string(),
+            "C:\\music\\JPOP\\Empty".to_string(),
+        ];
+        let tree = build_tree_with_dirs(root, &tracks, &dirs);
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["JPOP", "New"]);
+        assert_eq!(tree.children[0].children[0].name, "Empty");
+        assert_eq!(tree.children[1].path, "C:\\music\\New");
+        assert_eq!(tree.count(), 1);
     }
 
     #[test]

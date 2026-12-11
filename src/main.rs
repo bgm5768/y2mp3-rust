@@ -9,6 +9,7 @@
 
 mod converter;
 mod deps;
+mod folders;
 mod fonts;
 mod library_ops;
 mod library;
@@ -606,7 +607,11 @@ impl MuserApp {
         let player = Player::new()?;
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
         let tracks = library::scan(&settings.audio_root());
-        let tree = library::build_tree(&settings.audio_root(), &tracks);
+        let tree = library::build_tree_with_dirs(
+            &settings.audio_root(),
+            &tracks,
+            &folders::list_dirs(&settings.audio_root()),
+        );
 
         // Allows starting on a specific tab (useful for testing / shortcuts).
         let tab_env = std::env::var("MUSER_TAB")
@@ -690,8 +695,175 @@ impl MuserApp {
 
     fn reload_library(&mut self) {
         self.tracks = library::scan(&self.settings.audio_root());
-        self.tree = library::build_tree(&self.settings.audio_root(), &self.tracks);
+        self.tree = library::build_tree_with_dirs(
+            &self.settings.audio_root(),
+            &self.tracks,
+            &folders::list_dirs(&self.settings.audio_root()),
+        );
         self.expand_root();
+    }
+
+    /// Carry out a folder change asked for on the player tab.
+    fn handle_player_action(&mut self, action: ui::player_tab::PlayerAction) {
+        use ui::player_tab::PlayerAction;
+        let root = self.settings.audio_root();
+        match action {
+            PlayerAction::Refresh => {
+                self.reload_library();
+                self.show_toast("음악 폴더를 다시 읽었어요.", false);
+            }
+            PlayerAction::OpenFolder(path) => {
+                if let Err(e) = open::that(&path) {
+                    self.show_toast(&format!("폴더를 열 수 없습니다: {e}"), true);
+                }
+            }
+            PlayerAction::RevealFile(path) => {
+                let parent = folders::parent_dir(&path);
+                if let Err(e) = open::that(&parent) {
+                    self.show_toast(&format!("폴더를 열 수 없습니다: {e}"), true);
+                }
+            }
+            PlayerAction::CreateFolder { parent, name } => {
+                match folders::create_folder(&parent, &name) {
+                    Ok(path) => {
+                        self.reload_library();
+                        if !self.player_tab.expanded.iter().any(|p| folders::same_path(p, &parent)) {
+                            self.player_tab.expanded.push(parent.clone());
+                        }
+                        // Songs ticked before "new folder" in the move dialog
+                        // go straight into the new folder.
+                        self.player_tab.scope = path;
+                        self.show_toast(&format!("'{name}' 폴더를 만들었어요."), false);
+                    }
+                    Err(e) => self.show_toast(&e, true),
+                }
+            }
+            PlayerAction::RenameFolder { path, name } => {
+                let released = self.release_if_inside(&[path.clone()]);
+                match folders::rename_folder(&path, &name) {
+                    Ok(new_path) => {
+                        let (old, new) = (path.clone(), new_path.clone());
+                        self.player_tab.remap_paths(&|p: &str| folders::remap(p, &old, &new));
+                        self.resume_released(released, &|p: &str| folders::remap(p, &old, &new));
+                        self.reload_library();
+                        self.show_toast(&format!("폴더 이름을 '{name}'(으)로 바꿨어요."), false);
+                    }
+                    Err(e) => {
+                        self.resume_released(released, &|p: &str| p.to_string());
+                        self.show_toast(&e, true);
+                    }
+                }
+            }
+            PlayerAction::DeleteFolder { path } => {
+                let released = self.release_if_inside(&[path.clone()]);
+                match folders::delete_folder(&path) {
+                    Ok(report) => {
+                        let moved = report.moved.clone();
+                        let map = move |p: &str| {
+                            moved
+                                .iter()
+                                .find(|(from, _)| folders::same_path(from, p))
+                                .map(|(_, to)| to.clone())
+                                .unwrap_or_else(|| p.to_string())
+                        };
+                        self.player_tab.remap_paths(&map);
+                        self.resume_released(released, &map);
+                        if folders::is_inside(&self.player_tab.scope, &path) {
+                            self.player_tab.scope = folders::parent_dir(&path);
+                            if folders::same_path(&self.player_tab.scope, &root) {
+                                self.player_tab.scope.clear();
+                            }
+                        }
+                        self.reload_library();
+                        let message = if report.moved.is_empty() {
+                            "폴더를 지웠어요.".to_string()
+                        } else {
+                            format!("폴더를 지우고 {}곡을 위 폴더로 옮겼어요.", report.moved.len())
+                        };
+                        self.show_toast(&message, false);
+                    }
+                    Err(e) => {
+                        self.resume_released(released, &|p: &str| p.to_string());
+                        self.show_toast(&e, true);
+                    }
+                }
+            }
+            PlayerAction::MoveTracks { paths, target } => {
+                let released = self.release_if_inside(&paths);
+                let report = folders::move_files(&paths, &target);
+                let moved = report.moved.clone();
+                let map = move |p: &str| {
+                    moved
+                        .iter()
+                        .find(|(from, _)| folders::same_path(from, p))
+                        .map(|(_, to)| to.clone())
+                        .unwrap_or_else(|| p.to_string())
+                };
+                self.player_tab.remap_paths(&map);
+                self.resume_released(released, &map);
+                self.player_tab.checked.clear();
+                self.reload_library();
+                let name = if folders::same_path(&target, &root) {
+                    "음악 폴더".to_string()
+                } else {
+                    folders::base_name(&target)
+                };
+                let mut message = format!("{}곡을 '{name}'(으)로 옮겼어요.", report.moved.len());
+                if report.skipped > 0 {
+                    message.push_str(&format!(" 이미 그 폴더에 있는 {}곡은 그대로 뒀어요.", report.skipped));
+                }
+                let error = !report.failed.is_empty();
+                if error {
+                    message.push_str(&format!(" {}곡은 옮기지 못했어요: {}", report.failed.len(), report.failed[0].1));
+                }
+                self.show_toast(&message, error);
+            }
+            PlayerAction::SplitByArtist { path, plan } => {
+                let sources: Vec<String> = plan.iter().map(|(p, _)| p.clone()).collect();
+                let released = self.release_if_inside(&sources);
+                let report = folders::apply_split(&path, &plan);
+                let moved = report.moved.clone();
+                let map = move |p: &str| {
+                    moved
+                        .iter()
+                        .find(|(from, _)| folders::same_path(from, p))
+                        .map(|(_, to)| to.clone())
+                        .unwrap_or_else(|| p.to_string())
+                };
+                self.player_tab.remap_paths(&map);
+                self.resume_released(released, &map);
+                if !self.player_tab.expanded.iter().any(|p| folders::same_path(p, &path)) {
+                    self.player_tab.expanded.push(path.clone());
+                }
+                self.reload_library();
+                let error = !report.failed.is_empty();
+                let mut message = format!("{}곡을 가수별 폴더로 나눴어요.", report.moved.len());
+                if error {
+                    message.push_str(&format!(" {}곡은 옮기지 못했어요.", report.failed.len()));
+                }
+                self.show_toast(&message, error);
+            }
+        }
+    }
+
+    /// Close the playing file when it is one of `paths` (or inside one of
+    /// them), so Windows lets it move.
+    fn release_if_inside(&mut self, paths: &[String]) -> Option<(String, Duration, bool)> {
+        let current = self.player.current_path().to_string();
+        if current.is_empty() || !paths.iter().any(|p| folders::is_inside(&current, p)) {
+            return None;
+        }
+        self.player.release_file()
+    }
+
+    fn resume_released(
+        &mut self,
+        released: Option<(String, Duration, bool)>,
+        map: &dyn Fn(&str) -> String,
+    ) {
+        if let Some((path, position, playing)) = released {
+            self.player.resume_file(&map(&path), position, playing);
+        }
     }
 
     /// Make sure the library root is expanded (the user can still collapse it).
@@ -752,6 +924,12 @@ impl MuserApp {
 
     /// Queue downloads where every item decides on its own (audio / video).
     fn start_job_list(&mut self, items: &[(String, JobMode)]) {
+        self.start_job_list_to(items, "");
+    }
+
+    /// Like [`Self::start_job_list`], saving MP3s in `folder` (relative to
+    /// the music folder, "" = the music folder itself).
+    fn start_job_list_to(&mut self, items: &[(String, JobMode)], folder: &str) {
         let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
             self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
             return;
@@ -760,6 +938,14 @@ impl MuserApp {
 
         for (url, mode) in items {
             let save_path = match mode {
+                JobMode::Audio if !folder.is_empty() => {
+                    let dir = std::path::Path::new(&self.settings.audio_root()).join(folder);
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        dir.to_string_lossy().to_string()
+                    } else {
+                        self.settings.audio_root()
+                    }
+                }
                 JobMode::Audio => self.settings.audio_root(),
                 JobMode::Video => self.settings.video_root(),
             };
@@ -4285,21 +4471,44 @@ impl eframe::App for MuserApp {
         if self.sidebar_open {
             egui::SidePanel::left("sidebar")
                 .resizable(false)
-                .exact_width(190.0)
+                .exact_width(196.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(12, 12, 16))
+                        .inner_margin(egui::Margin::symmetric(12.0, 14.0))
+                        .stroke(egui::Stroke::new(1.0_f32, common::line())),
+                )
                 .show(ctx, |ui| {
-                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("muser")
-                                .heading()
-                                .color(ui::common::accent())
-                                .strong(),
+                        let (logo, _) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                        ui.painter().rect_filled(logo, 9.0, common::accent());
+                        ui.painter().text(
+                            logo.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "♫",
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::WHITE,
                         );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                egui::RichText::new("muser")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(common::text_strong()),
+                            );
+                            ui.label(
+                                egui::RichText::new("AI 뮤직 플레이어")
+                                    .size(11.0)
+                                    .color(common::muted()),
+                            );
+                        });
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 if ui
-                                    .small_button("«")
+                                    .add(egui::Button::new("«").frame(false))
                                     .on_hover_text("사이드바 접기")
                                     .clicked()
                                 {
@@ -4308,50 +4517,66 @@ impl eframe::App for MuserApp {
                             },
                         );
                     });
-                    ui.label(
-                        egui::RichText::new("AI Music Player")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(18.0);
 
                     let items = [
-                        (Tab::Home, "Chat", "AI DJ와 대화 (Home)"),
-                        (Tab::Player, "Player", "플레이어와 라이브러리"),
-                        (Tab::Downloader, "Downloader", "MP3 · 동영상 변환과 작업 큐"),
-                        (Tab::Settings, "Settings", "계정과 앱 설정"),
+                        (Tab::Home, "💬", "AI 대화", "AI DJ와 대화하며 음악 찾기"),
+                        (Tab::Player, "🎵", "내 음악", "폴더별 라이브러리와 플레이어"),
+                        (Tab::Downloader, "⬇", "다운로드", "MP3 · 동영상 변환과 작업 목록"),
+                        (Tab::Settings, "⚙", "설정", "계정과 앱 설정"),
                     ];
-                    for (tab, label, hint) in items {
+                    for (tab, icon, label, hint) in items {
                         let selected = self.tab == tab;
-                        let text = if selected {
-                            egui::RichText::new(label).strong().size(15.0)
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 38.0),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_filled(rect, 9.0, common::selected_fill());
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(rect.left(), rect.top() + 9.0),
+                                    egui::vec2(3.0, rect.height() - 18.0),
+                                ),
+                                2.0,
+                                common::accent(),
+                            );
+                        } else if response.hovered() {
+                            ui.painter().rect_filled(rect, 9.0, common::hover_fill());
+                        }
+                        let color = if selected {
+                            common::text_strong()
                         } else {
-                            egui::RichText::new(label).size(15.0)
+                            common::subtle()
                         };
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.0],
-                                egui::SelectableLabel::new(selected, text),
-                            )
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 22.0, rect.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            icon,
+                            egui::FontId::proportional(15.0),
+                            color,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 42.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            egui::FontId::proportional(14.5),
+                            color,
+                        );
+                        if response.on_hover_text(hint).clicked() {
                             self.tab = tab;
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(3.0);
                     }
 
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(format!(
                                 "v{}",
                                 self.update_state.current_version
                             ))
                             .small()
-                            .color(egui::Color32::GRAY),
+                            .color(common::muted()),
                         );
                     });
                 });
@@ -4365,14 +4590,22 @@ impl eframe::App for MuserApp {
                     {
                         sidebar_toggle = Some(true);
                     }
-                    ui.heading(match self.tab {
-                        Tab::Home => "Home",
-                        Tab::Player => "Player",
-                        Tab::Downloader => "Downloader",
-                        Tab::Settings => "Settings",
-                    });
+                    ui.label(
+                        egui::RichText::new(match self.tab {
+                            Tab::Home => "AI 대화",
+                            Tab::Player => "내 음악",
+                            Tab::Downloader => "다운로드",
+                            Tab::Settings => "설정",
+                        })
+                        .size(16.0)
+                        .strong(),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!("v{}", self.update_state.current_version));
+                        ui.label(
+                            egui::RichText::new(format!("v{}", self.update_state.current_version))
+                                .small()
+                                .color(common::muted()),
+                        );
                     });
                 });
             });
@@ -4381,7 +4614,12 @@ impl eframe::App for MuserApp {
             self.sidebar_open = open;
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+        let central_frame = if self.tab == Tab::Player {
+            egui::Frame::central_panel(&ctx.style()).inner_margin(0.0)
+        } else {
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(18.0, 12.0))
+        };
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| match self.tab {
             Tab::Player => {
                 let queue = if self.player_tab.queue.is_empty() {
                     self.tracks.clone()
@@ -4398,12 +4636,15 @@ impl eframe::App for MuserApp {
                     thumbnail_bytes: Some(&self.thumbnail_bytes),
                     thumbnail_textures: Some(&mut self.thumbnail_textures),
                 };
-                view.show(ui);
+                let actions = view.show(ui);
+                for action in actions {
+                    self.handle_player_action(action);
+                }
             }
             Tab::Home => {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading("Home");
+                    ui.heading("AI 대화");
                     ui.label(
                         egui::RichText::new("AI DJ와 대화하듯 음악을 찾고, 받고, 틀어보세요.")
                             .small()
@@ -4509,7 +4750,7 @@ impl eframe::App for MuserApp {
             Tab::Downloader => {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading("Downloader");
+                    ui.heading("다운로드");
                     ui.label(
                         egui::RichText::new(
                             "URL을 붙여넣어 MP3 · 동영상으로 저장하고 작업 큐를 확인하세요.",
@@ -4528,10 +4769,22 @@ impl eframe::App for MuserApp {
                     deps_ready,
                     tool_status: &self.tool_status,
                     installing: self.installing_tool.as_deref(),
+                    folders: {
+                        let mut list = Vec::new();
+                        ui::player_tab::collect_folders(&self.tree, 0, &mut list);
+                        list.into_iter()
+                            .map(|(path, _, _)| folders::relative_to(&self.tree.path, &path))
+                            .collect()
+                    },
                 };
                 for action in view.show(ui) {
                     match action {
-                        ConvertAction::Convert(urls, mode) => self.start_jobs(&urls, mode),
+                        ConvertAction::Convert(urls, mode) => {
+                            let folder = self.convert_tab.target_folder.clone();
+                            let items: Vec<(String, JobMode)> =
+                                urls.iter().map(|url| (url.clone(), mode)).collect();
+                            self.start_job_list_to(&items, &folder);
+                        }
                         ConvertAction::Cancel(id) => {
                             self.chat_jobs.remove(&id);
                             if let Some(flag) = self.cancel_flags.get(&id) {
@@ -4668,8 +4921,8 @@ impl eframe::App for MuserApp {
 fn main() -> eframe::Result<()> {
     let settings = Settings::load();
     let mut options = eframe::NativeOptions::default();
-    options.viewport = options.viewport.clone().with_inner_size([1100.0, 720.0]);
-    options.viewport = options.viewport.with_min_inner_size([880.0, 600.0]);
+    options.viewport = options.viewport.clone().with_inner_size([1180.0, 760.0]);
+    options.viewport = options.viewport.with_min_inner_size([900.0, 620.0]);
 
     eframe::run_native(
         "muser",

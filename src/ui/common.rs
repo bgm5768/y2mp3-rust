@@ -3,19 +3,59 @@
 use egui::{Color32, Response, RichText, Stroke, Style, Ui, Vec2, Visuals};
 
 pub fn accent() -> Color32 {
-    Color32::from_rgb(255, 50, 65)
+    Color32::from_rgb(139, 92, 246)
+}
+
+pub fn accent_hover() -> Color32 {
+    Color32::from_rgb(156, 116, 250)
+}
+
+/// Accent tint for drop targets and ticked rows.
+pub fn accent_soft() -> Color32 {
+    Color32::from_rgba_unmultiplied(139, 92, 246, 38)
+}
+
+/// Background of the selected row or folder.
+pub fn selected_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(139, 92, 246, 56)
+}
+
+pub fn hover_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+}
+
+/// Panels that sit on the window background.
+pub fn surface() -> Color32 {
+    Color32::from_rgb(24, 24, 30)
+}
+
+/// Thin separators.
+pub fn line() -> Color32 {
+    Color32::from_rgb(40, 40, 50)
+}
+
+pub fn text_strong() -> Color32 {
+    Color32::from_rgb(240, 240, 245)
+}
+
+pub fn subtle() -> Color32 {
+    Color32::from_rgb(170, 170, 185)
+}
+
+pub fn muted() -> Color32 {
+    Color32::from_rgb(128, 128, 145)
 }
 
 pub fn ok_color() -> Color32 {
-    Color32::from_rgb(64, 200, 120)
+    Color32::from_rgb(52, 211, 153)
 }
 
 pub fn warn_color() -> Color32 {
-    Color32::from_rgb(240, 180, 60)
+    Color32::from_rgb(251, 191, 36)
 }
 
 pub fn err_color() -> Color32 {
-    Color32::from_rgb(240, 90, 90)
+    Color32::from_rgb(248, 113, 113)
 }
 
 /// A single line label with an exact width.
@@ -67,44 +107,66 @@ pub fn remaining_width(ui: &Ui, reserve: f32, min: f32) -> f32 {
     (ui.available_width() - reserve).max(min)
 }
 
-/// Apply a modern dark theme to the whole app.
+/// Apply the app's dark theme (deep navy with a violet accent).
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
-    // Palette (YouTube Music inspired): near-black with red accent.
-    visuals.window_fill = Color32::from_rgb(15, 15, 15);
-    visuals.panel_fill = Color32::from_rgb(24, 24, 24);
-    visuals.faint_bg_color = Color32::from_rgb(32, 32, 32);
-    visuals.extreme_bg_color = Color32::from_rgb(10, 10, 10);
-    visuals.code_bg_color = Color32::from_rgb(32, 32, 32);
+    let text = Color32::from_rgb(222, 222, 232);
+    visuals.window_fill = Color32::from_rgb(22, 22, 28);
+    visuals.panel_fill = Color32::from_rgb(16, 16, 21);
+    visuals.faint_bg_color = Color32::from_rgb(26, 26, 33);
+    visuals.extreme_bg_color = Color32::from_rgb(12, 12, 16);
+    visuals.code_bg_color = Color32::from_rgb(30, 30, 38);
     visuals.warn_fg_color = warn_color();
     visuals.error_fg_color = err_color();
-    visuals.hyperlink_color = accent();
-    visuals.override_text_color = Some(Color32::from_rgb(192, 202, 245));
+    visuals.hyperlink_color = accent_hover();
+    visuals.override_text_color = None;
+    visuals.window_stroke = Stroke::new(1.0_f32, line());
 
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(36, 40, 59);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(192, 202, 245));
-    visuals.widgets.noninteractive.rounding = 6.0.into();
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 36, 36);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(169, 177, 214));
-    visuals.widgets.inactive.rounding = 6.0.into();
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 45, 45);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(255, 255, 255));
-    visuals.widgets.hovered.rounding = 6.0.into();
+    let rounding: egui::Rounding = 8.0.into();
+    visuals.widgets.noninteractive.bg_fill = surface();
+    visuals.widgets.noninteractive.weak_bg_fill = surface();
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line());
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
+    visuals.widgets.noninteractive.rounding = rounding;
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 34, 43);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 34, 43);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
+    visuals.widgets.inactive.rounding = rounding;
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 46, 58);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 46, 58);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 88));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.hovered.rounding = rounding;
+
     visuals.widgets.active.bg_fill = accent();
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(255, 255, 255));
-    visuals.widgets.active.rounding = 6.0.into();
-    visuals.widgets.open.bg_fill = Color32::from_rgb(52, 59, 88);
-    visuals.widgets.open.rounding = 6.0.into();
+    visuals.widgets.active.weak_bg_fill = accent();
+    visuals.widgets.active.bg_stroke = Stroke::NONE;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.rounding = rounding;
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 50, 65, 60);
-    visuals.selection.stroke = Stroke::new(1.0, accent());
-    visuals.window_rounding = 10.0.into();
-    visuals.menu_rounding = 8.0.into();
+    visuals.widgets.open.bg_fill = Color32::from_rgb(40, 36, 60);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(40, 36, 60);
+    visuals.widgets.open.rounding = rounding;
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(139, 92, 246, 90);
+    visuals.selection.stroke = Stroke::new(1.0_f32, accent_hover());
+    visuals.slider_trailing_fill = true;
+    visuals.window_rounding = 12.0.into();
+    visuals.menu_rounding = 10.0.into();
     visuals.window_shadow = egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 4.0),
-        blur: 16.0,
+        offset: Vec2::new(0.0, 8.0),
+        blur: 28.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(80),
+        color: Color32::from_black_alpha(120),
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 4.0),
+        blur: 14.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(100),
     };
 
     ctx.set_visuals(visuals);
@@ -113,7 +175,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut style: Style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.window_margin = 12.0.into();
+    style.spacing.window_margin = 16.0.into();
+    style.spacing.menu_margin = 8.0.into();
     style.spacing.indent = 16.0;
+    style.spacing.interact_size.y = 26.0;
     ctx.set_style(style);
 }

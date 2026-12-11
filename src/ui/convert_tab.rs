@@ -14,6 +14,8 @@ pub struct ConvertTabState {
     pub last_analysis: String,
     /// The job queue can be folded away.
     pub show_queue: bool,
+    /// Folder (below the music folder) new MP3s are saved in. "" = the music folder.
+    pub target_folder: String,
 }
 
 impl Default for ConvertTabState {
@@ -27,6 +29,7 @@ impl Default for ConvertTabState {
             video_format: "mp4".into(),
             last_analysis: String::new(),
             show_queue: false,
+            target_folder: String::new(),
         }
     }
 }
@@ -46,6 +49,8 @@ pub struct ConvertTabView<'a> {
     pub deps_ready: bool,
     pub tool_status: &'a crate::deps::ToolStatus,
     pub installing: Option<&'a str>,
+    /// Folders below the music folder, relative ("A\\B").
+    pub folders: Vec<String>,
 }
 
 impl ConvertTabView<'_> {
@@ -83,6 +88,34 @@ impl ConvertTabView<'_> {
                             );
                         }
                     });
+                if !self.folders.is_empty() || !self.state.target_folder.is_empty() {
+                    if !self.state.target_folder.is_empty()
+                        && !self.folders.contains(&self.state.target_folder)
+                    {
+                        self.state.target_folder.clear();
+                    }
+                    let shown = if self.state.target_folder.is_empty() {
+                        "음악 폴더".to_string()
+                    } else {
+                        format!("📁 {}", self.state.target_folder.replace('\\', " › "))
+                    };
+                    egui::ComboBox::from_label("저장할 폴더")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.state.target_folder,
+                                String::new(),
+                                "음악 폴더",
+                            );
+                            for folder in &self.folders {
+                                ui.selectable_value(
+                                    &mut self.state.target_folder,
+                                    folder.clone(),
+                                    format!("📁 {}", folder.replace('\\', " › ")),
+                                );
+                            }
+                        });
+                }
                 egui::ComboBox::from_label("출력 형식")
                     .selected_text(self.state.format.clone())
                     .show_ui(ui, |ui| {
