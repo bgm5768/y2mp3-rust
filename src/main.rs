@@ -2081,6 +2081,14 @@ impl MuserApp {
         if self.ai_tab.busy {
             return;
         }
+        // Plain player commands ("다음 곡", "볼륨 30", "1분 30초로") are done
+        // right away, exactly as typed, without asking the AI.
+        if let Some(steps) = providers::precision::local_command(prompt) {
+            self.ai_tab.messages.push(ChatMessage::user(prompt));
+            self.ai_tab.last_prompt = prompt.to_string();
+            self.run_agent_plan(steps, String::new());
+            return;
+        }
         let Some(account) = self.active_ai_account() else {
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
             return;
@@ -2327,12 +2335,38 @@ impl MuserApp {
                     results.push("이전 곡".into());
                 }
                 providers::AgentStepKind::Seek => {
-                    self.player.seek(std::time::Duration::from_secs_f32(step.seconds.max(0.0)));
-                    results.push(format!("{}초로 이동", step.seconds));
+                    if self.player.current_path().is_empty() {
+                        results.push("재생 중인 곡이 없어서 이동하지 못했어요.".into());
+                    } else {
+                        let seconds = step.seconds.max(0.0);
+                        let message = match step.mode.as_str() {
+                            "forward" => {
+                                self.player.seek_by(seconds);
+                                format!("{seconds:.0}초 앞으로 갔어요.")
+                            }
+                            "back" => {
+                                self.player.seek_by(-seconds);
+                                format!("{seconds:.0}초 뒤로 갔어요.")
+                            }
+                            _ => {
+                                let target = std::time::Duration::from_secs_f32(seconds);
+                                self.player.seek(target);
+                                format!("{}로 이동했어요.", player::format_time(target))
+                            }
+                        };
+                        results.push(message);
+                    }
                 }
                 providers::AgentStepKind::Volume => {
-                    self.player.set_volume(step.value.clamp(0.0, 1.0));
-                    results.push(format!("볼륨 {}%", (step.value * 100.0).round()));
+                    let value = match step.mode.as_str() {
+                        "up" => self.player.volume() + step.value.max(0.05),
+                        "down" => self.player.volume() - step.value.max(0.05),
+                        _ if step.value > 1.0 => step.value / 100.0,
+                        _ => step.value,
+                    };
+                    let value = value.clamp(0.0, 1.0);
+                    self.player.set_volume(value);
+                    results.push(format!("볼륨을 {}%로 맞췄어요.", (value * 100.0).round()));
                 }
                 providers::AgentStepKind::QueueAdd => {
                     let added = self.agent_queue_add(step, &mut context);
@@ -2420,7 +2454,11 @@ impl MuserApp {
                     }
                     // Still nothing (e.g. "신나는 노래"): take a fresh sample
                     // of the library so the DJ always has something to play.
-                    if matches.is_empty() && !self.tracks.is_empty() {
+                    // Never for a named song: a random song is not what was asked.
+                    if matches.is_empty()
+                        && !self.tracks.is_empty()
+                        && providers::precision::allows_random_pick(&self.ai_tab.last_prompt)
+                    {
                         let total = self.tracks.len();
                         let start = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -2434,7 +2472,11 @@ impl MuserApp {
                     }
                     let count = matches.len();
                     Self::remember_agent_items(&mut context, step, matches);
-                    results.push(format!("라이브러리에서 '{}' 검색: {}곡", step.query, count));
+                    if count == 0 {
+                        results.push(format!("내 음악에 '{}' 곡이 없어요.", step.query));
+                    } else {
+                        results.push(format!("라이브러리에서 '{}' 검색: {}곡", step.query, count));
+                    }
                 }
                 providers::AgentStepKind::SearchYoutube => {
                     let ytdlp = converter::ytdlp_path("");

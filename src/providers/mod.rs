@@ -4,6 +4,7 @@ pub mod claude;
 pub mod codex;
 pub mod gemini;
 pub mod oauth;
+pub mod precision;
 
 use std::sync::mpsc::Receiver;
 
@@ -1124,21 +1125,58 @@ pub fn plan_agent(
 11. "지금 곡 / 이 곡 / 현재 곡"은 play에 query를 넣지 말고 그대로 play 하세요.
 12. "정리하지 마 / 받지 마 / 틀지 마" 같은 부정문이면 그 작업은 하지 마세요.
 13. reply에는 사용자에게 할 짧은 말. 반드시 JSON만:
-{{"actions":[...],"reply":"..."}}"#
+{{"actions":[...],"reply":"..."}}
+
+정확성 규칙 (위 규칙보다 우선):
+A. 사용자가 시킨 일만 하세요. 요청에 없는 다운로드·정리·정지·큐 비우기·볼륨 변경·이동은 넣지 마세요.
+B. 곡 제목과 가수 이름은 사용자가 쓴 글자 그대로 query에 넣으세요. 번역, 맞춤법 고치기, 비슷한 다른 곡으로 바꾸기는 하지 마세요.
+   따옴표('...', "...") 안의 말은 정확한 곡 제목입니다.
+C. 숫자를 지키세요. "3곡"이면 download를 정확히 3개(index 0,1,2) 만들고 search_youtube의 limit은 5로 하세요.
+D. volume의 value는 0~1입니다 (30% -> 0.3). seek의 seconds는 곡 처음부터의 초입니다 (1분 30초 -> 90).
+E. "영상 / 뮤비 / 동영상"이라고 했을 때만 download의 kind를 "video"로, 나머지는 "music"으로 하세요.
+F. reply에는 actions에 실제로 넣은 일만 말하세요. 넣지 않은 일을 하겠다고 말하지 마세요.
+G. 무엇을 원하는지 정말 알 수 없을 때만 actions를 비우고 reply로 짧게 되물으세요."#
     );
 
     let response = chat(
         kind,
         account,
         ChatRequest {
-            prompt,
+            prompt: prompt.clone(),
             model: account.model.clone(),
         },
     )?;
 
-    let (mut steps, reply) = parse_agent(&response.text);
+    // An answer that is not JSON gets one more try with a firm reminder,
+    // instead of the app guessing from loose text.
+    let mut usage = response.usage;
+    let mut model = response.model;
+    let (mut steps, reply) = match parse_agent_checked(&response.text) {
+        Some(plan) => plan,
+        None => {
+            let retry_prompt = format!(
+                "{prompt}\n\n주의: 방금 답은 JSON이 아니었습니다. 설명 없이 {{\"actions\":[...],\"reply\":\"...\"}} JSON 한 개만 출력하세요."
+            );
+            match chat(
+                kind,
+                account,
+                ChatRequest {
+                    prompt: retry_prompt,
+                    model: account.model.clone(),
+                },
+            ) {
+                Ok(second) => {
+                    usage = second.usage;
+                    model = second.model;
+                    parse_agent(&second.text)
+                }
+                Err(_) => parse_agent(&response.text),
+            }
+        }
+    };
     apply_intent_fallback(request, &mut steps);
-    Ok((steps, reply, response.usage, response.model))
+    precision::enforce(request, &mut steps);
+    Ok((steps, reply, usage, model))
 }
 
 /// Safety net: make sure a request always turns into a real action.
@@ -1734,9 +1772,18 @@ pub fn trim_particle(token: &str) -> &str {
 
 /// Parse the JSON answer of the assistant into a step list.
 pub fn parse_agent(text: &str) -> (Vec<AgentStep>, String) {
-    let cleaned = strip_code_fence(text);
+    parse_agent_checked(text).unwrap_or_else(|| (Vec::new(), strip_code_fence(text).trim().to_string()))
+}
 
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+/// Like [`parse_agent`], but `None` when the answer held no plan at all.
+/// Finds the JSON even when the model wrapped it in other words.
+pub fn parse_agent_checked(text: &str) -> Option<(Vec<AgentStep>, String)> {
+    let cleaned = strip_code_fence(text);
+    let candidates = [Some(cleaned.as_str()), precision::extract_json_object(&cleaned)];
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(candidate) else {
+            continue;
+        };
         let steps: Vec<AgentStep> = value
             .get("actions")
             .and_then(|v| v.as_array())
@@ -1749,12 +1796,10 @@ pub fn parse_agent(text: &str) -> (Vec<AgentStep>, String) {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            return (steps, reply);
+            return Some((steps, reply));
         }
     }
-
-    // Fallback: no plan.
-    (Vec::new(), cleaned.trim().to_string())
+    None
 }
 
 fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
@@ -1776,7 +1821,9 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
             "video" => PlanKind::Video,
             _ => PlanKind::Music,
         },
-        limit: value.get("limit").and_then(|v| v.as_u64()).unwrap_or(3) as usize,
+        limit: precision::num_field(value, "limit")
+            .map(|n| n.round().clamp(1.0, 20.0) as usize)
+            .unwrap_or(3),
         id: value
             .get("id")
             .and_then(|v| v.as_str())
@@ -1794,15 +1841,11 @@ fn parse_agent_step(value: &serde_json::Value) -> Option<AgentStep> {
             .and_then(|v| v.as_bool())
             .or_else(|| value.get("play").and_then(|v| v.as_bool()))
             .unwrap_or(false),
-        index: value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-        value: value
-            .get("value")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32,
-        seconds: value
-            .get("seconds")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32,
+        index: precision::num_field(value, "index")
+            .map(|n| n.max(0.0) as usize)
+            .unwrap_or(0),
+        value: precision::num_field(value, "value").unwrap_or(0.0) as f32,
+        seconds: precision::num_field(value, "seconds").unwrap_or(0.0) as f32,
         // An auto_dj step without "enabled" means "turn it on".
         enabled: value
             .get("enabled")
