@@ -56,7 +56,7 @@ pub fn fetch_segments(video_id: &str) -> Vec<(f64, f64)> {
         .user_agent(concat!(
             "muser/",
             env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/bgm5768/y2mp3-rust)"
+            " (+https://github.com/bgm5768/y2mp3-rust-releases)"
         ))
         .build()
     else {

@@ -353,5 +353,8 @@ muser/
 
 ## 자동 업데이트
 
-`updater.rs` 가 GitHub Releases 를 주기적으로 확인하고, 새 버전이 있으면 실행 파일을 교체합니다.
+`updater.rs` 가 공개 배포 저장소 [bgm5768/y2mp3-rust-releases](https://github.com/bgm5768/y2mp3-rust-releases) 의 Releases 를 주기적으로 확인하고, 새 버전이 있으면 실행 파일을 교체합니다.
+소스 저장소는 비공개라서 로그인 없이 릴리스를 읽을 수 없기 때문에, 배포 파일만 공개 저장소에 따로 올립니다.
+`Build and release` 워크플로가 두 저장소에 같은 릴리스를 만들며, 이를 위해 Actions 시크릿 `RELEASES_TOKEN`
+(y2mp3-rust-releases 저장소만 `Contents: Read and write` 권한을 준 fine-grained 토큰)이 필요합니다.
 릴리스 자산 이름이 `muser.exe` 와 동일하면 자동 교체되고, `.exe` / `.zip` 도 지원합니다.

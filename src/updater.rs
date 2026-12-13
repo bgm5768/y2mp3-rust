@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-const REPOSITORY: &str = "bgm5768/y2mp3-rust";
+/// Public repository that only holds release files (no source code).
+/// The source repository is private, so the app cannot read its releases
+/// without signing in and GitHub answers "Not Found".
+pub const RELEASE_REPOSITORY: &str = "bgm5768/y2mp3-rust-releases";
 const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 
 #[derive(Debug, Clone, Default)]
@@ -76,22 +79,28 @@ pub fn fetch_latest() -> Result<(String, String, Vec<Asset>), String> {
 
     let response = client
         .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
+            "https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest"
         ))
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(|e| e.to_string())?;
 
     if !response.status().is_success() {
-        return Err(format!(
-            "릴리스 조회 실패 ({}): {}",
-            response.status(),
-            response.text().unwrap_or_default()
-        ));
+        return Err(friendly_status_error(response.status().as_u16()));
     }
 
     let release: Release = response.json().map_err(|e| e.to_string())?;
     Ok((normalize(&release.tag_name), release.html_url, release.assets))
+}
+
+/// Turn an HTTP status from the release check into a short message.
+fn friendly_status_error(status: u16) -> String {
+    match status {
+        404 => "아직 올라온 업데이트가 없어요. 나중에 다시 확인해 주세요.".into(),
+        403 | 429 => "확인 요청이 너무 많아요. 잠시 뒤 다시 확인해 주세요.".into(),
+        s if s >= 500 => format!("GitHub 서버 문제로 확인하지 못했어요 ({s})."),
+        s => format!("업데이트를 확인하지 못했어요 ({s})."),
+    }
 }
 
 /// Pick the best asset for the current platform.
@@ -179,4 +188,16 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod release_repo_tests {
+    use super::*;
+
+    #[test]
+    fn updates_come_from_the_public_release_repository() {
+        assert_eq!(RELEASE_REPOSITORY, "bgm5768/y2mp3-rust-releases");
+        assert!(!friendly_status_error(404).contains("Not Found"));
+        assert!(friendly_status_error(500).contains("500"));
+    }
 }
