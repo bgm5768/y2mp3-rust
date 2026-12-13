@@ -76,3 +76,27 @@ jobs:
             '--notes', "muser $env:TAG"
           )
           gh @ghArgs
+
+      # The source repository is private, so the app reads updates from a
+      # separate public repository that holds only the built files.
+      # Needs the RELEASES_TOKEN secret: a fine-grained token with
+      # "Contents: Read and write" on bgm5768/y2mp3-rust-releases only.
+      - name: Publish to public release repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAG: ${{ steps.package.outputs.TAG }}
+          VERSION: ${{ steps.package.outputs.VERSION }}
+        run: |
+          if (-not $env:GH_TOKEN) {
+            throw "RELEASES_TOKEN secret is missing. Add it under Settings > Secrets and variables > Actions."
+          }
+          $ghArgs = @(
+            'release', 'create', $env:TAG,
+            'dist/muser.exe',
+            "dist/muser-$env:VERSION.zip",
+            '--repo', 'bgm5768/y2mp3-rust-releases',
+            '--title', $env:TAG,
+            '--notes', "muser $env:TAG"
+          )
+          gh @ghArgs
