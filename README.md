@@ -229,8 +229,11 @@ Gemini는 **Google 계정 브라우저 로그인만으로** 연결됩니다. API
 
 동작 방식:
 
-- OAuth 2.0 + PKCE (Antigravity 공개 Desktop 클라이언트, loopback 콜백)
-  - `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 로 직접 만든 Desktop 클라이언트를 사용할 수 있습니다
+- OAuth 2.0 + PKCE (Desktop 클라이언트, loopback 콜백)
+  - 클라이언트 ID·시크릿은 소스에 넣지 않습니다. 릴리스 빌드는 Actions 시크릿
+    `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 를 빌드할 때 넣습니다
+  - 같은 이름의 환경 변수를 실행할 때 지정하면 직접 만든 Desktop 클라이언트를 쓸 수 있습니다
+  - 둘 다 없으면 Google 로그인은 꺼지고 API 키 로그인만 됩니다
 - 토큰은 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` 의
   `v1internal:generateContent` 로 전송됩니다
 - 요청에 Code Assist 공유 프로젝트 `rising-fact-p41fc` 를 포함해
