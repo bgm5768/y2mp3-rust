@@ -90,6 +90,8 @@ pub struct Settings {
     pub play_counts: BTreeMap<String, u32>,
     /// Use the keyboard media keys (play/pause, next, previous).
     pub media_keys: bool,
+    /// Bright colours instead of the dark theme.
+    pub light_theme: bool,
     pub auto_update_enabled: bool,
     pub last_update_check_at: u64,
     pub applied_update_version: String,
@@ -123,6 +125,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             play_counts: BTreeMap::new(),
             media_keys: true,
+            light_theme: false,
             auto_update_enabled: true,
             last_update_check_at: 0,
             applied_update_version: String::new(),

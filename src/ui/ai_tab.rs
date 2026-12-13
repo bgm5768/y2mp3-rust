@@ -111,6 +111,7 @@ pub struct AiTabView<'a> {
 
 impl AiTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<AiAction> {
+        use crate::ui::common;
         let mut actions = Vec::new();
 
         // Chat downloads are announced at the top right of the conversation.
@@ -125,18 +126,13 @@ impl AiTabView<'_> {
                             .show_percentage(),
                     );
                     let label = if activity.count > 1 {
-                        format!(
-                            "다운로드 중 {}곡 · {}",
-                            activity.count, activity.title
-                        )
+                        format!("다운로드 중 {}곡 · {}", activity.count, activity.title)
                     } else {
                         format!("다운로드 중 · {}", activity.title)
                     };
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(label).small().color(egui::Color32::GRAY),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(label).small().color(common::muted()))
+                            .truncate(),
                     );
                 },
             );
@@ -144,64 +140,40 @@ impl AiTabView<'_> {
 
         // Now playing (compact) so the user always sees what is on.
         if !self.now_playing.is_empty() || !self.current_path.is_empty() {
-            let mut drawn = false;
-            egui::Frame::group(ui.style())
-                .inner_margin(6.0)
-                .fill(ui.visuals().faint_bg_color)
+            common::card()
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let size = egui::vec2(40.0, 40.0);
-                        if !self.current_path.is_empty() {
-                            if let Some(tex) = self.thumbnail_textures.get(&self.current_path) {
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(size));
-                                drawn = true;
-                            } else if let Some(bytes) = self.thumbnail_bytes.get(&self.current_path) {
-                                if let Ok(img) = image::load_from_memory(bytes) {
-                                    let rgba = img.to_rgba8();
-                                    let (w, h) = rgba.dimensions();
-                                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                        [w as usize, h as usize],
-                                        rgba.as_flat_samples().as_slice(),
-                                    );
-                                    let tex = ui.ctx().load_texture(
-                                        format!("chat-thumb-{}", self.current_path),
-                                        color_img,
-                                        egui::TextureOptions::LINEAR,
-                                    );
-                                    ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
-                                    self.thumbnail_textures.insert(self.current_path.to_string(), tex);
-                                    drawn = true;
-                                }
-                            }
-                        }
-                        if !drawn && !self.current_path.is_empty() {
-                            ui.allocate_ui_with_layout(
-                                size,
-                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                                |ui| {
-                                    ui.label(RichText::new("♪").size(18.0).color(egui::Color32::GRAY));
-                                },
-                            );
-                        }
+                        self.now_playing_cover(ui);
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("지금 재생 중").small().color(egui::Color32::GRAY));
-                            ui.add(egui::Label::new(RichText::new(&self.now_playing).strong()).truncate());
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("지금 재생 중").size(11.5).color(common::muted()),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.now_playing)
+                                        .strong()
+                                        .color(common::text_strong()),
+                                )
+                                .truncate(),
+                            );
                             if self.streaming {
-                                ui.label(
-                                    RichText::new("YouTube 스트리밍 · 광고 없음")
-                                        .small()
-                                        .color(crate::ui::common::accent()),
-                                );
+                                common::badge(ui, "YouTube 스트리밍 · 광고 없음", common::accent());
                             }
                         });
                     });
                 });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
         }
 
-        // Reserve space for the input area + bottom account bar.
-        let input_height = 200.0;
+        // Reserve space for the composer and the bottom bar.
+        let mut input_height = 132.0;
+        if !self.state.pending_tidy.is_empty() {
+            input_height += 34.0;
+        }
         let chat_height = (ui.available_height() - input_height).max(80.0);
 
         // The conversation fills the upper part of the screen.
@@ -209,78 +181,96 @@ impl AiTabView<'_> {
             .id_salt("ai-chat")
             .auto_shrink([false, false])
             .max_height(chat_height)
+            .stick_to_bottom(true)
             .show(ui, |ui| {
                 if self.state.messages.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("무엇을 들려드릴까요?").heading());
+                    if let Some(prompt) = self.empty_state(ui, chat_height) {
+                        actions.push(AiAction::Send(prompt));
+                    }
                 } else {
-                    for message in self.state.messages.clone() {
-                        match message.role {
-                            ChatRole::User => {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("▶ {}", message.text)).strong(),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            ChatRole::Assistant => {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("AI · {}", message.text))
-                                            .color(egui::Color32::GRAY),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
-                        ui.add_space(2.0);
+                    ui.add_space(4.0);
+                    for message in &self.state.messages {
+                        chat_bubble(ui, message);
+                        ui.add_space(6.0);
+                    }
+                    if self.state.busy {
+                        ui.label(RichText::new("AI DJ가 생각하는 중…").small().color(common::muted()));
                     }
                 }
             });
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
-        // Input box (Enter sends, Shift+Enter makes a new line).
-        let mut send = false;
-        let output = egui::TextEdit::multiline(&mut self.state.prompt_input)
-            .hint_text("무엇을 해드릴까요? (Enter 로 전송)")
-            .desired_rows(2)
-            .desired_width(ui.available_width())
-            .show(ui);
-
-        let enter = output
-            .response
-            .ctx
-            .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-        if enter {
-            // egui already inserted the line break - take it away again.
-            if self.state.prompt_input.ends_with('\n') {
-                self.state.prompt_input.pop();
-            }
-            if self.state.prompt_input.ends_with('\r') {
-                self.state.prompt_input.pop();
-            }
-            send = true;
+        // A clean-up plan waits for the user's confirmation.
+        if !self.state.pending_tidy.is_empty() {
+            ui.horizontal(|ui| {
+                common::badge(
+                    ui,
+                    format!("정리 계획 {}개 준비됨", self.state.pending_tidy.len()),
+                    common::accent(),
+                );
+                if ui.add(common::primary_button("정리 적용")).clicked() {
+                    actions.push(AiAction::ApplyTidy);
+                }
+                if ui.button("취소").clicked() {
+                    self.state.pending_tidy.clear();
+                }
+            });
+            ui.add_space(4.0);
         }
 
-        ui.horizontal_wrapped(|ui| {
-            if self.state.busy {
-                if ui.button("취소").clicked() {
-                    actions.push(AiAction::Cancel);
-                }
-            } else if ui
-                .add_enabled(
-                    !self.state.prompt_input.trim().is_empty(),
-                    egui::Button::new("보내기"),
-                )
-                .clicked()
-            {
-                send = true;
-            }
-        });
+        // Composer: a rounded box with the send button inside.
+        let mut send = false;
+        egui::Frame::none()
+            .fill(common::surface())
+            .stroke(egui::Stroke::new(1.0_f32, common::line()))
+            .rounding(14.0)
+            .inner_margin(egui::Margin { left: 12.0, right: 8.0, top: 6.0, bottom: 6.0 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let text_w = (ui.available_width() - 48.0).max(80.0);
+                    let output = egui::TextEdit::multiline(&mut self.state.prompt_input)
+                        .hint_text("듣고 싶은 노래나 분위기를 적어보세요 (Enter 전송, Shift+Enter 줄바꿈)")
+                        .desired_rows(2)
+                        .frame(false)
+                        .desired_width(text_w)
+                        .show(ui);
+                    let enter = output.response.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    if enter {
+                        // egui already inserted the line break - take it away again.
+                        while self.state.prompt_input.ends_with('\n')
+                            || self.state.prompt_input.ends_with('\r')
+                        {
+                            self.state.prompt_input.pop();
+                        }
+                        send = true;
+                    }
 
-        if send {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.state.busy {
+                            if round_button(ui, "■", common::err_color(), true)
+                                .on_hover_text("취소")
+                                .clicked()
+                            {
+                                actions.push(AiAction::Cancel);
+                            }
+                        } else {
+                            let ready = !self.state.prompt_input.trim().is_empty();
+                            if round_button(ui, "↑", common::accent(), ready)
+                                .on_hover_text("보내기")
+                                .clicked()
+                                && ready
+                            {
+                                send = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+        if send && !self.state.busy {
             let prompt = self.state.prompt_input.trim().to_string();
             if !prompt.is_empty() {
                 self.state.prompt_input.clear();
@@ -288,7 +278,8 @@ impl AiTabView<'_> {
             }
         }
 
-        // Status + usage in one line.
+        // Bottom bar: account and model on the left, status on the right.
+        ui.add_space(4.0);
         let usage = self
             .usage_by_account
             .iter()
@@ -297,53 +288,18 @@ impl AiTabView<'_> {
                 let mut short = text.replace("요청별 토큰만 집계됩니다", "");
                 short = short.replace(" · ", " ");
                 short.trim().to_string()
-            });
-        ui.add(
-            egui::Label::new(RichText::new(self.state.status.clone()).small()).wrap(),
-        );
-        if let Some(usage) = usage {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("사용량 · {usage}"))
-                        .small()
-                        .color(egui::Color32::GRAY),
-                )
-                .wrap(),
-            );
-        }
-
-        // A clean-up plan waits for the user's confirmation.
-        if !self.state.pending_tidy.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "정리 계획 {}개 준비됨",
-                        self.state.pending_tidy.len()
-                    ))
-                    .small(),
-                );
-                if ui.button("정리 적용").clicked() {
-                    actions.push(AiAction::ApplyTidy);
-                }
-                if ui.button("취소").clicked() {
-                    self.state.pending_tidy.clear();
-                }
-            });
-        }
-
-        // Account/model picker as a bottom bar.
-        if !self.accounts.is_empty() {
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("AI").strong());
+            })
+            .filter(|text| !text.is_empty());
+        ui.horizontal(|ui| {
+            if !self.accounts.is_empty() {
                 egui::ComboBox::from_id_salt("ai-account")
-                    .width(160.0)
+                    .width(150.0)
                     .selected_text(
                         self.accounts
                             .iter()
                             .find(|(id, _, _)| *id == self.state.selected_account)
                             .map(|(_, name, _)| name.clone())
-                            .unwrap_or_else(|| "선택".into()),
+                            .unwrap_or_else(|| "계정 선택".into()),
                     )
                     .show_ui(ui, |ui| {
                         for (id, name, logged) in &self.accounts {
@@ -357,7 +313,7 @@ impl AiTabView<'_> {
                     });
 
                 egui::ComboBox::from_id_salt("ai-model")
-                    .width(160.0)
+                    .width(150.0)
                     .selected_text(
                         self.models
                             .iter()
@@ -375,13 +331,230 @@ impl AiTabView<'_> {
                         }
                     });
 
-                if ui.button("사용량 새로고침").clicked() {
+                if ui
+                    .add(egui::Button::new("↻").frame(false))
+                    .on_hover_text(match &usage {
+                        Some(text) => format!("사용량 · {text}\n누르면 새로고침"),
+                        None => "사용량 새로고침".to_string(),
+                    })
+                    .clicked()
+                {
                     actions.push(AiAction::RefreshUsage);
                 }
-            });
-        }
+            }
+            // The greeting already says what to do on an empty chat.
+            if !self.state.messages.is_empty() || self.state.busy {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.state.status.clone()).size(12.0).color(common::muted()),
+                    )
+                    .truncate(),
+                );
+            }
+        });
 
         actions
     }
 
+    /// Small cover (or a note) for the now-playing card.
+    fn now_playing_cover(&mut self, ui: &mut egui::Ui) {
+        let size = egui::vec2(44.0, 44.0);
+        if !self.current_path.is_empty() && !self.thumbnail_textures.contains_key(&self.current_path) {
+            if let Some(bytes) = self.thumbnail_bytes.get(&self.current_path) {
+                if let Ok(img) = image::load_from_memory(bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        rgba.as_flat_samples().as_slice(),
+                    );
+                    let tex = ui.ctx().load_texture(
+                        format!("chat-thumb-{}", self.current_path),
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbnail_textures.insert(self.current_path.to_string(), tex);
+                }
+            }
+        }
+        if let Some(tex) = self.thumbnail_textures.get(&self.current_path) {
+            ui.add(egui::Image::new(tex).fit_to_exact_size(size).rounding(8.0));
+        } else {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 8.0, crate::ui::common::accent_soft());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "♪",
+                egui::FontId::proportional(20.0),
+                crate::ui::common::accent(),
+            );
+        }
+    }
+
+    /// Greeting with ready-made requests. Returns a request when one is clicked.
+    fn empty_state(&self, ui: &mut egui::Ui, height: f32) -> Option<String> {
+        use crate::ui::common;
+        let mut picked = None;
+        ui.add_space(((height - 300.0) / 2.0).clamp(12.0, 120.0));
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 16.0, common::accent());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "♫",
+                egui::FontId::proportional(28.0),
+                egui::Color32::WHITE,
+            );
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("무엇을 들려드릴까요?")
+                    .size(24.0)
+                    .strong()
+                    .color(common::text_strong()),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("곡 이름, 가수, 분위기를 말해보세요. 찾아서 받고 바로 틀어드려요.")
+                    .size(13.0)
+                    .color(common::muted()),
+            );
+        });
+        ui.add_space(18.0);
+
+        let ideas = [
+            ("🌙", "잔잔한 노래 틀어줘"),
+            ("🚗", "드라이브할 때 들을 노래 찾아줘"),
+            ("🎤", "아이유 노래 틀어줘"),
+            ("📁", "내 음악 폴더 정리해줘"),
+        ];
+        let gap = 10.0;
+        let total = ui.available_width().min(620.0);
+        let card_w = (total - gap) / 2.0;
+        let pad = ((ui.available_width() - total) / 2.0).max(0.0);
+        for row in ideas.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.spacing_mut().item_spacing.x = gap;
+                for (icon, text) in row {
+                    if suggestion_card(ui, icon, text, card_w).clicked() && !self.state.busy {
+                        picked = Some(text.to_string());
+                    }
+                }
+            });
+            ui.add_space(gap - ui.spacing().item_spacing.y);
+        }
+        picked
+    }
+}
+
+/// One message as a bubble: mine on the right, the AI's on the left.
+/// Right-click copies the text.
+fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage) {
+    use crate::ui::common;
+    let mine = message.role == ChatRole::User;
+    let pad = egui::vec2(12.0, 8.0);
+    let max_w = (ui.available_width() * 0.75).min(620.0);
+    let text_color = if mine { egui::Color32::WHITE } else { common::text_strong() };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.fonts(|f| {
+        f.layout(message.text.clone(), font, text_color, max_w - pad.x * 2.0)
+    });
+    let header_h = if mine { 0.0 } else { 16.0 };
+    let size = egui::vec2(
+        galley.size().x.max(if mine { 0.0 } else { 40.0 }) + pad.x * 2.0,
+        galley.size().y + header_h + pad.y * 2.0,
+    );
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y), egui::Sense::hover());
+    let left = if mine { row.right() - size.x } else { row.left() };
+    let rect = egui::Rect::from_min_size(egui::pos2(left, row.top()), size);
+    let response = ui.interact(rect, ui.id().with(("bubble", rect.min.x as i32, rect.min.y as i32)), egui::Sense::click());
+
+    let (fill, stroke, rounding) = if mine {
+        (
+            common::accent(),
+            egui::Stroke::NONE,
+            egui::Rounding { nw: 14.0, ne: 4.0, sw: 14.0, se: 14.0 },
+        )
+    } else {
+        (
+            common::surface(),
+            egui::Stroke::new(1.0_f32, common::line()),
+            egui::Rounding { nw: 4.0, ne: 14.0, sw: 14.0, se: 14.0 },
+        )
+    };
+    ui.painter().rect(rect, rounding, fill, stroke);
+    let mut top = rect.top() + pad.y;
+    if !mine {
+        ui.painter().text(
+            egui::pos2(rect.left() + pad.x, top),
+            egui::Align2::LEFT_TOP,
+            "AI DJ",
+            egui::FontId::proportional(11.0),
+            common::accent(),
+        );
+        top += header_h;
+    }
+    ui.painter().galley(egui::pos2(rect.left() + pad.x, top), galley, text_color);
+
+    response.context_menu(|ui| {
+        if ui.button("복사").clicked() {
+            ui.ctx().copy_text(message.text.clone());
+            ui.close_menu();
+        }
+    });
+}
+
+/// Round icon button used in the composer.
+fn round_button(ui: &mut egui::Ui, icon: &str, color: egui::Color32, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+    let fill = if !enabled {
+        crate::ui::common::line()
+    } else if response.hovered() {
+        color.gamma_multiply(0.85)
+    } else {
+        color
+    };
+    ui.painter().circle_filled(rect.center(), 18.0, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(17.0),
+        egui::Color32::WHITE,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// A clickable idea card on the empty chat screen.
+fn suggestion_card(ui: &mut egui::Ui, icon: &str, text: &str, width: f32) -> egui::Response {
+    use crate::ui::common;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::click());
+    let hovered = response.hovered();
+    ui.painter().rect(
+        rect,
+        12.0,
+        if hovered { common::accent_soft() } else { common::surface() },
+        egui::Stroke::new(1.0_f32, if hovered { common::accent() } else { common::line() }),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(16.0),
+        common::text_strong(),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 42.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(14.0),
+        common::text_strong(),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

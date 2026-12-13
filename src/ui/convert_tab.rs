@@ -12,8 +12,6 @@ pub struct ConvertTabState {
     pub video_quality: String,
     pub video_format: String,
     pub last_analysis: String,
-    /// The job queue can be folded away.
-    pub show_queue: bool,
     /// Folder (below the music folder) new MP3s are saved in. "" = the music folder.
     pub target_folder: String,
 }
@@ -28,7 +26,6 @@ impl Default for ConvertTabState {
             video_quality: "best".into(),
             video_format: "mp4".into(),
             last_analysis: String::new(),
-            show_queue: false,
             target_folder: String::new(),
         }
     }
@@ -55,207 +52,277 @@ pub struct ConvertTabView<'a> {
 
 impl ConvertTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<ConvertAction> {
+        use crate::ui::common;
         let mut actions = Vec::new();
 
-        // Mode + URL input on one line.
-        ui.horizontal(|ui| {
-            let audio = ui.selectable_label(self.state.mode == JobMode::Audio, "MP3 변환");
-            let video = ui.selectable_label(self.state.mode == JobMode::Video, "동영상");
-            if audio.clicked() {
-                self.state.mode = JobMode::Audio;
-            }
-            if video.clicked() {
-                self.state.mode = JobMode::Video;
-            }
-        });
+        // Missing tools are the first thing to fix.
+        if !self.deps_ready {
+            self.missing_tools_banner(ui, &mut actions);
+            ui.add_space(10.0);
+        }
 
-        egui::TextEdit::multiline(&mut self.state.input)
-            .hint_text("https://www.youtube.com/watch?v=... (여러 개는 줄바꿈으로 구분)")
-            .desired_rows(2)
-            .desired_width(ui.available_width())
-            .show(ui);
-
-        ui.horizontal_wrapped(|ui| {
-            if self.state.mode == JobMode::Audio {
-                egui::ComboBox::from_label("음질")
-                    .selected_text(format!("{} kbps", self.state.quality))
-                    .show_ui(ui, |ui| {
-                        for q in ["320", "256", "192", "128", "96"] {
-                            ui.selectable_value(
-                                &mut self.state.quality,
-                                q.to_string(),
-                                format!("{q} kbps"),
-                            );
-                        }
-                    });
-                if !self.folders.is_empty() || !self.state.target_folder.is_empty() {
-                    if !self.state.target_folder.is_empty()
-                        && !self.folders.contains(&self.state.target_folder)
-                    {
-                        self.state.target_folder.clear();
+        common::full_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("새로 받기").size(15.0).strong().color(common::text_strong()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let selected = if self.state.mode == JobMode::Audio { 0 } else { 1 };
+                    if let Some(i) = common::segmented(ui, &["음악 (MP3)", "동영상"], selected) {
+                        self.state.mode = if i == 0 { JobMode::Audio } else { JobMode::Video };
                     }
-                    let shown = if self.state.target_folder.is_empty() {
-                        "음악 폴더".to_string()
-                    } else {
-                        format!("📁 {}", self.state.target_folder.replace('\\', " › "))
-                    };
-                    egui::ComboBox::from_label("저장할 폴더")
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.state.target_folder,
-                                String::new(),
-                                "음악 폴더",
-                            );
-                            for folder in &self.folders {
-                                ui.selectable_value(
-                                    &mut self.state.target_folder,
-                                    folder.clone(),
-                                    format!("📁 {}", folder.replace('\\', " › ")),
-                                );
-                            }
-                        });
-                }
-                egui::ComboBox::from_label("출력 형식")
-                    .selected_text(self.state.format.clone())
-                    .show_ui(ui, |ui| {
-                        for f in ["mp3", "m4a", "wav", "flac"] {
-                            ui.selectable_value(
-                                &mut self.state.format,
-                                f.to_string(),
-                                f.to_uppercase(),
-                            );
-                        }
-                    });
-            } else {
-                egui::ComboBox::from_label("영상 화질")
-                    .selected_text(self.state.video_quality.clone())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.state.video_quality,
-                            "best".to_string(),
-                            "가장 높은 품질",
-                        );
-                        for q in ["1080", "720", "480"] {
-                            ui.selectable_value(
-                                &mut self.state.video_quality,
-                                q.to_string(),
-                                format!("{q}p 이하"),
-                            );
-                        }
-                    });
-                egui::ComboBox::from_label("영상 형식")
-                    .selected_text(self.state.video_format.clone())
-                    .show_ui(ui, |ui| {
-                        for f in ["mp4", "mkv", "webm"] {
-                            ui.selectable_value(
-                                &mut self.state.video_format,
-                                f.to_string(),
-                                f.to_uppercase(),
-                            );
-                        }
-                    });
-            }
-        });
+                });
+            });
+            ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
+            egui::TextEdit::multiline(&mut self.state.input)
+                .hint_text("YouTube 주소를 붙여넣으세요. 여러 개는 줄바꿈으로 구분해요.")
+                .desired_rows(3)
+                .margin(egui::Margin::symmetric(10.0, 8.0))
+                .desired_width(ui.available_width())
+                .show(ui);
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                if self.state.mode == JobMode::Audio {
+                    option(ui, "음질", |ui| {
+                        egui::ComboBox::from_id_salt("convert-quality")
+                            .width(120.0)
+                            .selected_text(format!("{} kbps", self.state.quality))
+                            .show_ui(ui, |ui| {
+                                for q in ["320", "256", "192", "128", "96"] {
+                                    ui.selectable_value(
+                                        &mut self.state.quality,
+                                        q.to_string(),
+                                        format!("{q} kbps"),
+                                    );
+                                }
+                            });
+                    });
+                    option(ui, "형식", |ui| {
+                        egui::ComboBox::from_id_salt("convert-format")
+                            .width(90.0)
+                            .selected_text(self.state.format.to_uppercase())
+                            .show_ui(ui, |ui| {
+                                for f in ["mp3", "m4a", "wav", "flac"] {
+                                    ui.selectable_value(
+                                        &mut self.state.format,
+                                        f.to_string(),
+                                        f.to_uppercase(),
+                                    );
+                                }
+                            });
+                    });
+                    if !self.folders.is_empty() || !self.state.target_folder.is_empty() {
+                        if !self.state.target_folder.is_empty()
+                            && !self.folders.contains(&self.state.target_folder)
+                        {
+                            self.state.target_folder.clear();
+                        }
+                        let shown = if self.state.target_folder.is_empty() {
+                            "음악 폴더 (맨 위)".to_string()
+                        } else {
+                            format!("📁 {}", self.state.target_folder.replace('\\', " › "))
+                        };
+                        option(ui, "저장할 폴더", |ui| {
+                            egui::ComboBox::from_id_salt("convert-folder")
+                                .width(220.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.state.target_folder,
+                                        String::new(),
+                                        "음악 폴더 (맨 위)",
+                                    );
+                                    for folder in &self.folders {
+                                        ui.selectable_value(
+                                            &mut self.state.target_folder,
+                                            folder.clone(),
+                                            format!("📁 {}", folder.replace('\\', " › ")),
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                } else {
+                    option(ui, "화질", |ui| {
+                        egui::ComboBox::from_id_salt("convert-video-quality")
+                            .width(140.0)
+                            .selected_text(video_quality_label(&self.state.video_quality))
+                            .show_ui(ui, |ui| {
+                                for q in ["best", "1080", "720", "480"] {
+                                    ui.selectable_value(
+                                        &mut self.state.video_quality,
+                                        q.to_string(),
+                                        video_quality_label(q),
+                                    );
+                                }
+                            });
+                    });
+                    option(ui, "형식", |ui| {
+                        egui::ComboBox::from_id_salt("convert-video-format")
+                            .width(90.0)
+                            .selected_text(self.state.video_format.to_uppercase())
+                            .show_ui(ui, |ui| {
+                                for f in ["mp4", "mkv", "webm"] {
+                                    ui.selectable_value(
+                                        &mut self.state.video_format,
+                                        f.to_string(),
+                                        f.to_uppercase(),
+                                    );
+                                }
+                            });
+                    });
+                }
+            });
+            ui.add_space(12.0);
+
             let (valid, invalid, duplicates) = converter::analyze_input(&self.state.input);
-            let mut summary = format!("유효 URL {}개", valid.len());
+            let mut summary = if valid.is_empty() {
+                "주소를 넣으면 바로 받을 수 있어요".to_string()
+            } else {
+                format!("받을 주소 {}개", valid.len())
+            };
             if duplicates > 0 {
-                summary.push_str(&format!(" · 중복 {}개 제외", duplicates));
+                summary.push_str(&format!(" · 중복 {}개 뺌", duplicates));
             }
             if !invalid.is_empty() {
-                summary.push_str(&format!(" · 잘못된 URL {}개", invalid.len()));
+                summary.push_str(&format!(" · 잘못된 주소 {}개", invalid.len()));
             }
-
-            // Button first so it can never be pushed out of the window.
-            let enabled = !valid.is_empty() && self.deps_ready;
-            let label = if !self.deps_ready {
-                "필수 도구 설치 필요"
-            } else if valid.is_empty() {
-                "URL을 입력해주세요"
-            } else {
-                self.state.mode.label()
-            };
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                actions.push(ConvertAction::Convert(valid, self.state.mode));
-            }
-
-            ui.add(egui::Label::new(summary.clone()));
+            ui.horizontal(|ui| {
+                // Button first so it can never be pushed out of the window.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = !valid.is_empty() && self.deps_ready;
+                    let label = if self.state.mode == JobMode::Audio {
+                        "⬇  음악 받기"
+                    } else {
+                        "⬇  동영상 받기"
+                    };
+                    if ui.add_enabled(enabled, common::primary_button(label)).clicked() {
+                        actions.push(ConvertAction::Convert(valid.clone(), self.state.mode));
+                    }
+                    let color = if invalid.is_empty() {
+                        common::muted()
+                    } else {
+                        common::warn_color()
+                    };
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(summary.clone()).size(12.5).color(color))
+                                .truncate(),
+                        );
+                    });
+                });
+            });
             self.state.last_analysis = summary;
         });
 
-        ui.horizontal(|ui| {
-            let mut show_queue = self.state.show_queue;
-            if ui
-                .selectable_label(show_queue, "▾ 작업 큐")
-                .clicked()
-            {
-                show_queue = !show_queue;
-            }
-            self.state.show_queue = show_queue;
-            ui.label(
-                RichText::new(self.summary()).small().color(egui::Color32::GRAY),
-            );
-            if ui.button("전체 지우기").clicked() {
-                actions.push(ConvertAction::Clear);
-            }
-        });
+        ui.add_space(10.0);
+        self.queue_card(ui, &mut actions);
+        actions
+    }
 
-        if !self.state.show_queue {
-            return actions;
-        }
-
-        if self.jobs.is_empty() {
-            ui.label(
-                RichText::new("URL을 입력하거나 AI에게 요청하면 이곳에 진행 상황이 표시됩니다.")
-                    .color(egui::Color32::GRAY),
-            );
-            return actions;
-        }
-
-        egui::ScrollArea::vertical()
-            .id_salt("job-list")
-            .max_height(100.0)
+    /// Warning card with install buttons when yt-dlp or ffmpeg is missing.
+    fn missing_tools_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<ConvertAction>) {
+        use crate::ui::common;
+        common::card()
+            .fill(common::warn_color().gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(1.0_f32, common::warn_color().gamma_multiply(0.5)))
             .show(ui, |ui| {
-                for job in self.jobs {
-                    ui.horizontal(|ui| {
-                        let status_color = match job.status {
-                            JobStatus::Done => crate::ui::common::ok_color(),
-                            JobStatus::Error(_) => crate::ui::common::err_color(),
-                            JobStatus::Running => crate::ui::common::accent(),
-                            JobStatus::Cancelled => crate::ui::common::warn_color(),
-                            JobStatus::Waiting => egui::Color32::GRAY,
-                        };
-                        ui.label(RichText::new("●").color(status_color));
-                        let display_title = if job.title.is_empty() {
-                            job.url.clone()
-                        } else {
-                            job.title.clone()
-                        };
-                        let title_w = (ui.available_width() - 270.0).max(100.0);
-                        crate::ui::common::fixed_label(ui, title_w, 18.0, display_title);
-                        ui.label(job.status.label());
-                        if job.status == JobStatus::Running {
-                            ui.add(
-                                egui::ProgressBar::new(job.percent / 100.0)
-                                    .desired_width(110.0)
-                                    .show_percentage(),
-                            );
-                            if !job.eta.is_empty() {
-                                let eta = job.eta.clone();
-                                ui.label(RichText::new(eta).small());
-                            }
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⚠").size(18.0).color(common::warn_color()));
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("받기 전에 도구 설치가 필요해요")
+                                .strong()
+                                .color(common::text_strong()),
+                        );
+                        ui.label(
+                            RichText::new("yt-dlp는 YouTube에서 받고, ffmpeg는 MP3로 바꿔줘요.")
+                                .size(12.0)
+                                .color(common::muted()),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = self.installing.is_some();
+                        if let Some(what) = self.installing {
+                            ui.label(RichText::new(format!("{what} 설치 중…")).small());
                         }
-                        if ui.button("취소").clicked() {
-                            actions.push(ConvertAction::Cancel(job.id));
+                        if self.tool_status.ffmpeg_version.is_none()
+                            && ui.add_enabled(!busy, egui::Button::new("ffmpeg 설치")).clicked()
+                        {
+                            actions.push(ConvertAction::InstallTool("ffmpeg"));
+                        }
+                        if self.tool_status.ytdlp_version.is_none()
+                            && ui
+                                .add_enabled(!busy, common::primary_button("yt-dlp 설치"))
+                                .clicked()
+                        {
+                            actions.push(ConvertAction::InstallTool("yt-dlp"));
                         }
                     });
-                    ui.separator();
-                }
+                });
             });
+    }
 
-        actions
+    /// The job list, always visible, with an empty state.
+    fn queue_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<ConvertAction>) {
+        use crate::ui::common;
+        common::full_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("작업 목록").size(15.0).strong().color(common::text_strong()),
+                );
+                let running = self
+                    .jobs
+                    .iter()
+                    .filter(|j| matches!(j.status, JobStatus::Running | JobStatus::Waiting))
+                    .count();
+                let done = self.jobs.iter().filter(|j| j.status == JobStatus::Done).count();
+                if running > 0 {
+                    common::badge(ui, format!("진행 {running}"), common::accent());
+                }
+                if done > 0 {
+                    common::badge(ui, format!("완료 {done}"), common::ok_color());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.jobs.is_empty() && ui.button("목록 지우기").clicked() {
+                        actions.push(ConvertAction::Clear);
+                    }
+                    ui.label(RichText::new(self.summary()).size(12.0).color(common::muted()));
+                });
+            });
+            ui.add_space(6.0);
+
+            if self.jobs.is_empty() {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("⬇").size(26.0).color(common::muted()));
+                    ui.label(
+                        RichText::new("아직 받은 게 없어요").strong().color(common::subtle()),
+                    );
+                    ui.label(
+                        RichText::new("주소를 넣거나 AI 대화에서 부탁하면 여기에 진행 상황이 보여요.")
+                            .size(12.0)
+                            .color(common::muted()),
+                    );
+                });
+                ui.add_space(18.0);
+                return;
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt("job-list")
+                .auto_shrink([false, true])
+                .max_height((ui.available_height() - 8.0).max(120.0))
+                .show(ui, |ui| {
+                    for job in self.jobs {
+                        job_row(ui, job, actions);
+                    }
+                });
+        });
     }
 
     pub fn options(&self, save_path: &str) -> JobOptions {
@@ -282,4 +349,88 @@ impl ConvertTabView<'_> {
             ),
         }
     }
+}
+
+/// A small caption above a control.
+fn option(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(label).size(12.0).color(crate::ui::common::muted()));
+        add(ui);
+    });
+}
+
+fn video_quality_label(quality: &str) -> String {
+    match quality {
+        "best" => "가장 높은 화질".to_string(),
+        other => format!("{other}p 이하"),
+    }
+}
+
+/// One job: status dot, title, state, progress and a cancel button.
+fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<ConvertAction>) {
+    use crate::ui::common;
+    let status_color = match job.status {
+        JobStatus::Done => common::ok_color(),
+        JobStatus::Error(_) => common::err_color(),
+        JobStatus::Running => common::accent(),
+        JobStatus::Cancelled => common::warn_color(),
+        JobStatus::Waiting => common::muted(),
+    };
+    egui::Frame::none()
+        .fill(ui.visuals().faint_bg_color)
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, status_color);
+                let display_title = if job.title.is_empty() {
+                    job.url.clone()
+                } else {
+                    job.title.clone()
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let finished = matches!(
+                        job.status,
+                        JobStatus::Done | JobStatus::Error(_) | JobStatus::Cancelled
+                    );
+                    if !finished
+                        && ui
+                            .add(egui::Button::new(RichText::new("✕").color(common::muted())).frame(false))
+                            .on_hover_text("취소")
+                            .clicked()
+                    {
+                        actions.push(ConvertAction::Cancel(job.id));
+                    }
+                    if job.status == JobStatus::Running {
+                        if !job.eta.is_empty() {
+                            ui.label(RichText::new(job.eta.clone()).size(11.5).color(common::muted()));
+                        }
+                        ui.add(
+                            egui::ProgressBar::new(job.percent / 100.0)
+                                .desired_width(120.0)
+                                .desired_height(8.0)
+                                .fill(common::accent())
+                                .rounding(4.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0}%", job.percent))
+                                .size(12.0)
+                                .color(common::subtle()),
+                        );
+                    } else {
+                        common::badge(ui, job.status.label(), status_color);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(display_title).color(common::text_strong()))
+                                .truncate(),
+                        );
+                    });
+                });
+            });
+        });
+    ui.add_space(4.0);
 }

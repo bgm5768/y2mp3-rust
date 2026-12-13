@@ -2,6 +2,8 @@
 
 use egui::RichText;
 
+use crate::ui::common;
+
 use crate::providers::ProviderKind;
 use crate::settings::ProviderAccount;
 use crate::updater::UpdateState;
@@ -51,6 +53,8 @@ pub enum SettingsAction {
     InstallTool(&'static str),
     /// Toggle YouTube streaming playback.
     SetStreamMode(bool),
+    /// Light (true) or dark (false) colours.
+    SetLightTheme(bool),
 }
 
 pub struct SettingsTabView<'a> {
@@ -61,6 +65,7 @@ pub struct SettingsTabView<'a> {
     pub video_path: &'a mut String,
     pub auto_update: &'a mut bool,
     pub stream_mode: bool,
+    pub light_theme: bool,
     pub update_state: &'a UpdateState,
     pub models_by_account: &'a [(String, Vec<crate::providers::ModelInfo>)],
     pub usage_by_account: &'a [(String, String)],
@@ -72,26 +77,51 @@ impl SettingsTabView<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Vec<SettingsAction> {
         let mut actions = Vec::new();
 
-        ui.heading("설정");
-        ui.separator();
-
-        self.show_accounts(ui, &mut actions);
-        ui.separator();
-        self.show_playback(ui, &mut actions);
-        ui.separator();
-        self.show_folders(ui, &mut actions);
-        ui.separator();
-        self.show_download_tools(ui, &mut actions);
-        ui.separator();
-        self.show_update(ui, &mut actions);
+        egui::ScrollArea::vertical()
+            .id_salt("settings-page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                common::page_header(ui, "설정", "계정, 화면, 재생, 저장 위치와 업데이트를 관리해요.");
+                common::full_card(ui, |ui| self.show_appearance(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_accounts(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_playback(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_folders(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_download_tools(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_update(ui, &mut actions));
+                ui.add_space(16.0);
+            });
 
         actions
     }
 
+    /// Dark or light colours.
+    fn show_appearance(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("화면 테마").size(15.0).strong().color(common::text_strong()));
+                ui.label(
+                    RichText::new("어두운 화면과 밝은 화면 중에 고를 수 있어요. 사이드바 아래 버튼으로도 바꿀 수 있어요.")
+                        .size(12.0)
+                        .color(common::muted()),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let selected = if self.light_theme { 1 } else { 0 };
+                if let Some(i) = common::segmented(ui, &["🌙 다크", "☀ 라이트"], selected) {
+                    actions.push(SettingsAction::SetLightTheme(i == 1));
+                }
+            });
+        });
+    }
+
     /// Download-and-play vs. direct YouTube streaming.
     fn show_playback(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        ui.label(RichText::new("재생 방식").strong());
-        ui.add_space(4.0);
+        common::section_title(ui, "재생 방식", "");
         if ui
             .radio(
                 self.stream_mode,
@@ -107,7 +137,7 @@ impl SettingsTabView<'_> {
                     "곡을 저장하지 않고 YouTube 오디오를 바로 재생합니다. YouTube 웹 플레이어를 거치지 않아 광고가 재생되지 않습니다.",
                 )
                 .small()
-                .color(egui::Color32::GRAY),
+                .color(common::muted()),
             )
             .wrap(),
         );
@@ -124,7 +154,7 @@ impl SettingsTabView<'_> {
                     "다운로드 모드는 곡을 MP3로 저장해 라이브러리와 오프라인 재생에 사용합니다.",
                 )
                 .small()
-                .color(egui::Color32::GRAY),
+                .color(common::muted()),
             )
             .wrap(),
         );
@@ -132,22 +162,16 @@ impl SettingsTabView<'_> {
 
     /// One card per account — never breaks, no matter how long the text is.
     fn show_accounts(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        ui.label(RichText::new("AI 계정").strong());
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "브라우저 로그인만으로 연결할 수 있습니다. 연결 후 사용량과 모델을 선택할 수 있습니다.",
-                )
-                .color(egui::Color32::GRAY),
-            )
-            .wrap(),
+        common::section_title(
+            ui,
+            "AI 계정",
+            "브라우저 로그인만으로 연결돼요. 연결하면 사용량과 모델을 고를 수 있어요.",
         );
-        ui.add_space(4.0);
 
         if self.accounts.is_empty() {
             ui.label(
                 RichText::new("연결된 계정이 없습니다. 아래 버튼으로 로그인해주세요.")
-                    .color(egui::Color32::GRAY),
+                    .color(common::muted()),
             );
         }
 
@@ -181,7 +205,7 @@ impl SettingsTabView<'_> {
                 ui.label(
                     RichText::new("API 키 없이 위의 'Gemini 로그인' 버튼으로 연결할 수 있습니다.")
                         .small()
-                        .color(egui::Color32::GRAY),
+                        .color(common::muted()),
                 );
                 // Full-width key field on its own row.
                 ui.add(
@@ -228,29 +252,29 @@ impl SettingsTabView<'_> {
             .map(|k| k.label().to_string())
             .unwrap_or_else(|| account.kind.clone());
 
-        egui::Frame::group(ui.style())
-            .inner_margin(10.0)
-            .fill(ui.visuals().extreme_bg_color)
+        egui::Frame::none()
+            .inner_margin(12.0)
+            .rounding(10.0)
+            .fill(ui.visuals().faint_bg_color)
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 // Title row: name (truncated) + status badge.
                 ui.horizontal(|ui| {
                     let name = RichText::new(&account.name).strong();
                     let name_w = name_width(ui);
-                    crate::ui::common::fixed_label(ui, name_w, 20.0, name)
+                    common::fixed_label(ui, name_w, 20.0, name)
                         .on_hover_text(&account.name);
 
-                    let badge = if is_default {
-                        RichText::new("(기본)").color(crate::ui::common::accent())
+                    if is_default {
+                        common::badge(ui, "기본", common::accent());
                     } else {
-                        RichText::new(kind_label.clone()).color(egui::Color32::GRAY)
-                    };
-                    ui.label(badge);
-                    let status = if logged {
-                        RichText::new("● 로그인됨").color(crate::ui::common::ok_color())
+                        common::badge(ui, kind_label.clone(), common::muted());
+                    }
+                    if logged {
+                        common::badge(ui, "로그인됨", common::ok_color());
                     } else {
-                        RichText::new("● 로그인 필요").color(crate::ui::common::warn_color())
-                    };
-                    ui.label(status);
+                        common::badge(ui, "로그인 필요", common::warn_color());
+                    }
                 });
 
                 // Model row.
@@ -267,10 +291,10 @@ impl SettingsTabView<'_> {
                         let (text, color) = if logged {
                             (
                                 "불러오기 실패",
-                                crate::ui::common::warn_color(),
+                                common::warn_color(),
                             )
                         } else {
-                            ("-", egui::Color32::GRAY)
+                            ("-", common::muted())
                         };
                         ui.label(RichText::new(text).color(color)).on_hover_text(
                             "모델 목록을 가져오지 못했습니다. 로그인 상태를 확인해주세요.",
@@ -290,13 +314,13 @@ impl SettingsTabView<'_> {
                                 for model in &models {
                                     let color = match model.status {
                                         crate::providers::ModelStatus::Works => {
-                                            crate::ui::common::ok_color()
+                                            common::ok_color()
                                         }
                                         crate::providers::ModelStatus::Unsupported => {
-                                            crate::ui::common::err_color()
+                                            common::err_color()
                                         }
                                         crate::providers::ModelStatus::Unknown => {
-                                            egui::Color32::GRAY
+                                            common::muted()
                                         }
                                     };
                                     ui.horizontal(|ui| {
@@ -334,7 +358,7 @@ impl SettingsTabView<'_> {
                 let usage_w = (ui.available_width() - 80.0).max(100.0);
                 ui.horizontal(|ui| {
                     ui.label("사용량");
-                    crate::ui::common::fixed_label(ui, usage_w, 20.0, RichText::new(usage_text))
+                    common::fixed_label(ui, usage_w, 20.0, RichText::new(usage_text))
                         .on_hover_text(USAGE_HELP);
                 });
 
@@ -370,7 +394,7 @@ impl SettingsTabView<'_> {
     }
 
     fn show_folders(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        ui.label(RichText::new("저장 위치").strong());
+        common::section_title(ui, "저장 위치", "받은 음악과 동영상이 저장되는 폴더예요.");
         ui.horizontal(|ui| {
             ui.label("음악 폴더");
             ui.add(
@@ -394,31 +418,32 @@ impl SettingsTabView<'_> {
     }
 
     fn show_download_tools(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        ui.label(RichText::new("다운로드 도구").strong());
-        ui.add(
-            egui::Label::new(
-                RichText::new("YouTube 다운로드와 MP3 변환에 사용됩니다. 없으면 아래 버튼으로 설치하세요.")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            )
-            .wrap(),
+        common::section_title(
+            ui,
+            "다운로드 도구",
+            "YouTube에서 받고 MP3로 바꿀 때 써요. 없으면 버튼으로 설치하세요.",
         );
         ui.horizontal_wrapped(|ui| {
-            let ytdlp = match &self.tool_status.ytdlp_version {
+            match &self.tool_status.ytdlp_version {
                 Some(version) if self.tool_status.ytdlp_outdated => {
-                    RichText::new(format!("yt-dlp {version} (오래됨)"))
-                        .color(crate::ui::common::warn_color())
+                    common::badge(ui, format!("yt-dlp {version} · 오래됨"), common::warn_color());
                 }
-                Some(version) => RichText::new(format!("yt-dlp {version}")),
-                None => RichText::new("yt-dlp 없음").color(crate::ui::common::err_color()),
-            };
-            ui.label(ytdlp);
-
-            let ffmpeg = match &self.tool_status.ffmpeg_version {
-                Some(version) => RichText::new(format!("ffmpeg {version}")),
-                None => RichText::new("ffmpeg 없음").color(crate::ui::common::warn_color()),
-            };
-            ui.label(ffmpeg);
+                Some(version) => {
+                    common::badge(ui, format!("yt-dlp {version} · 설치됨"), common::ok_color());
+                }
+                None => {
+                    common::badge(ui, "yt-dlp 없음", common::err_color());
+                }
+            }
+            match &self.tool_status.ffmpeg_version {
+                Some(version) => {
+                    common::badge(ui, format!("ffmpeg {version} · 설치됨"), common::ok_color());
+                }
+                None => {
+                    common::badge(ui, "ffmpeg 없음", common::warn_color());
+                }
+            }
+            ui.add_space(6.0);
 
             let busy = self.installing.is_some();
             let ytdlp_label = match &self.tool_status.ytdlp_version {
@@ -444,26 +469,36 @@ impl SettingsTabView<'_> {
     }
 
     fn show_update(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
-        ui.label(RichText::new("앱 업데이트").strong());
+        common::section_title(ui, "앱 업데이트", "");
         ui.horizontal_wrapped(|ui| {
-            ui.label("현재 버전");
-            ui.label(RichText::new(&self.update_state.current_version).monospace());
-            ui.label("최신 버전");
-            let latest = if self.update_state.latest_version.is_empty() {
-                "확인 중".to_string()
+            common::badge(
+                ui,
+                format!("현재 v{}", self.update_state.current_version),
+                common::subtle(),
+            );
+            if self.update_state.latest_version.is_empty() {
+                common::badge(ui, "최신 버전 확인 중", common::muted());
+            } else if self.update_state.update_available {
+                common::badge(
+                    ui,
+                    format!("새 버전 {}", self.update_state.latest_version),
+                    common::accent(),
+                );
             } else {
-                self.update_state.latest_version.clone()
-            };
-            ui.label(RichText::new(latest).monospace());
-            ui.checkbox(self.auto_update, "시작 시 자동 확인");
-            if ui.button("업데이트 확인").clicked() {
-                actions.push(SettingsAction::CheckUpdate);
+                common::badge(ui, "최신 버전이에요", common::ok_color());
             }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
             if self.update_state.update_available && self.update_state.asset.is_some() {
-                if ui.button("새 버전 설치").clicked() {
+                if ui.add(common::primary_button("새 버전 설치")).clicked() {
                     actions.push(SettingsAction::ApplyUpdate);
                 }
             }
+            if ui.button("업데이트 확인").clicked() {
+                actions.push(SettingsAction::CheckUpdate);
+            }
+            ui.checkbox(self.auto_update, "시작할 때 자동 확인");
         });
 
         if !self.update_state.message.is_empty() {
@@ -472,7 +507,7 @@ impl SettingsTabView<'_> {
         if !self.update_state.error.is_empty() {
             ui.add(
                 egui::Label::new(
-                    RichText::new(&self.update_state.error).color(crate::ui::common::err_color()),
+                    RichText::new(&self.update_state.error).color(common::err_color()),
                 )
                 .wrap(),
             );

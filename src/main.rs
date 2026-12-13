@@ -812,6 +812,13 @@ impl MuserApp {
     }
 
     /// Switch the media keys on or off to match the setting.
+    /// Switch between the dark and the light theme and remember it.
+    fn set_light_theme(&mut self, ctx: &egui::Context, light: bool) {
+        self.settings.light_theme = light;
+        common::set_light(ctx, light);
+        let _ = self.settings.save();
+    }
+
     fn sync_media_keys(&mut self, ctx: &egui::Context) {
         let wanted = self.player_tab.media_keys;
         if self.media_keys_for != Some(wanted) {
@@ -4865,13 +4872,14 @@ impl eframe::App for MuserApp {
         // A collapsible sidebar is the main navigation. When it is closed a
         // compact top bar keeps the toggle and the current screen visible.
         let mut sidebar_toggle: Option<bool> = None;
+        let mut theme_toggle: Option<bool> = None;
         if self.sidebar_open {
             egui::SidePanel::left("sidebar")
                 .resizable(false)
                 .exact_width(196.0)
                 .frame(
                     egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(12, 12, 16))
+                        .fill(common::sidebar_fill())
                         .inner_margin(egui::Margin::symmetric(12.0, 14.0))
                         .stroke(egui::Stroke::new(1.0_f32, common::line())),
                 )
@@ -4967,14 +4975,34 @@ impl eframe::App for MuserApp {
                     }
 
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "v{}",
-                                self.update_state.current_version
-                            ))
-                            .small()
-                            .color(common::muted()),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "v{}",
+                                    self.update_state.current_version
+                                ))
+                                .small()
+                                .color(common::muted()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let light = self.settings.light_theme;
+                                    let (icon, hint) = if light {
+                                        ("🌙", "어두운 화면으로")
+                                    } else {
+                                        ("☀", "밝은 화면으로")
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(icon).frame(false))
+                                        .on_hover_text(hint)
+                                        .clicked()
+                                    {
+                                        theme_toggle = Some(!light);
+                                    }
+                                },
+                            );
+                        });
                     });
                 });
         } else {
@@ -5010,6 +5038,9 @@ impl eframe::App for MuserApp {
         if let Some(open) = sidebar_toggle {
             self.sidebar_open = open;
         }
+        if let Some(light) = theme_toggle {
+            self.set_light_theme(ctx, light);
+        }
 
         let central_frame = if self.tab == Tab::Player {
             egui::Frame::central_panel(&ctx.style()).inner_margin(0.0)
@@ -5040,16 +5071,6 @@ impl eframe::App for MuserApp {
             }
             Tab::Home => {
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("AI 대화");
-                    ui.label(
-                        egui::RichText::new("AI DJ와 대화하듯 음악을 찾고, 받고, 틀어보세요.")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.separator();
                 // ---- AI chat (the main experience) ---------------------
                 let accounts = self
                     .settings
@@ -5145,19 +5166,11 @@ impl eframe::App for MuserApp {
 
             }
             Tab::Downloader => {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("다운로드");
-                    ui.label(
-                        egui::RichText::new(
-                            "URL을 붙여넣어 MP3 · 동영상으로 저장하고 작업 큐를 확인하세요.",
-                        )
-                        .small()
-                        .color(egui::Color32::GRAY),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.separator();
+                common::page_header(
+                    ui,
+                    "다운로드",
+                    "YouTube 주소를 붙여넣으면 음악이나 동영상으로 저장해요.",
+                );
 
                 let deps_ready = self.deps_ready();
                 let mut view = ConvertTabView {
@@ -5208,6 +5221,7 @@ impl eframe::App for MuserApp {
                     video_path: &mut self.settings.video_path,
                     auto_update: &mut self.settings.auto_update_enabled,
                     stream_mode: self.settings.stream_mode,
+                    light_theme: self.settings.light_theme,
                     update_state: &self.update_state,
                     models_by_account: &self.models_by_account,
                     usage_by_account: &self.usage_by_account,
@@ -5286,6 +5300,10 @@ impl eframe::App for MuserApp {
                         }
                         SettingsAction::InstallTool(what) => self.install_tool(what),
                         SettingsAction::SetStreamMode(enabled) => self.set_stream_mode(enabled),
+                        SettingsAction::SetLightTheme(light) => {
+                            let ctx = ui.ctx().clone();
+                            self.set_light_theme(&ctx, light);
+                        }
                     }
                 }
             }
@@ -5326,8 +5344,8 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             // Register a CJK capable font so Korean text renders correctly.
             fonts::setup(&cc.egui_ctx);
-            // Modern dark theme.
-            ui::common::apply_theme(&cc.egui_ctx);
+            // Dark or light theme, as saved.
+            ui::common::set_light(&cc.egui_ctx, settings.light_theme);
 
             let app = MuserApp::new(settings.clone()).map_err(|e| {
                 let error: Box<dyn std::error::Error + Send + Sync> =
