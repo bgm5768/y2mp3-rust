@@ -17,7 +17,7 @@ const USAGE_HELP: &str = "\
 • 토큰      : 마지막 요청에서 사용한 입력·출력 토큰 수
 • 플랜      : 현재 구독 등급 (free / plus / pro ...)
 
-Codex(ChatGPT) 는 구독 사용량을 %로, Gemini/Claude 는 요청별 토큰을 표시합니다.";
+Gemini 는 요청별 토큰을 표시합니다.";
 
 pub struct SettingsTabState {
     pub pending_login: Option<ProviderKind>,
@@ -196,7 +196,7 @@ impl SettingsTabView<'_> {
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            for kind in ProviderKind::all() {
+            for kind in ProviderKind::login_choices() {
                 let label = match self.state.pending_login {
                     Some(k) if k == kind => format!("{} 로그인 중...", kind.label()),
                     _ => format!("{} 로그인", kind.label()),
