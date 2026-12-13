@@ -8,7 +8,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -99,6 +99,10 @@ pub struct Player {
     /// YouTube title for a streamed track (empty for local files).
     stream_title: String,
     stream: Option<StreamHandle>,
+    /// Skip ad/sponsor segments inside the YouTube audio (SponsorBlock).
+    skip_sponsors: bool,
+    /// How many ad segments the current stream skips.
+    stream_skipped_ads: Arc<AtomicUsize>,
     /// Duration reported by yt-dlp, shared with the stream source.
     stream_duration_ms: Arc<AtomicU64>,
     /// Last stream error (shown by the app if it is not empty).
@@ -144,6 +148,8 @@ impl Player {
             current_path: String::new(),
             stream_title: String::new(),
             stream: None,
+            skip_sponsors: true,
+            stream_skipped_ads: Arc::new(AtomicUsize::new(0)),
             stream_duration_ms: Arc::new(AtomicU64::new(0)),
             stream_error: Arc::new(Mutex::new(String::new())),
             duration: Duration::ZERO,
@@ -169,6 +175,7 @@ impl Player {
         self.sink.play();
         self.current_path = path.to_string();
         self.stream_title.clear();
+        self.stream_skipped_ads.store(0, Ordering::Relaxed);
         self.position = Duration::ZERO;
         self.playing = true;
         self.finished = false;
@@ -190,6 +197,7 @@ impl Player {
 
         self.stop_stream();
         self.stream_duration_ms.store(0, Ordering::Relaxed);
+        self.stream_skipped_ads.store(0, Ordering::Relaxed);
         if let Ok(mut error) = self.stream_error.lock() {
             error.clear();
         }
@@ -198,12 +206,29 @@ impl Player {
         let cancel = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let duration_ms = self.stream_duration_ms.clone();
+        let skipped_ads = self.stream_skipped_ads.clone();
         let error = self.stream_error.clone();
+        let skip_sponsors = self.skip_sponsors;
 
         let page_url = url.to_string();
         let thread_cancel = cancel.clone();
         let thread_child = child.clone();
         std::thread::spawn(move || {
+            // SponsorBlock is fetched while yt-dlp resolves the stream, so the
+            // lookup does not add to the startup wait.
+            let sponsor_lookup = if skip_sponsors {
+                let video_id = crate::video_id(&page_url);
+                if video_id.is_empty() {
+                    None
+                } else {
+                    Some(std::thread::spawn(move || {
+                        crate::sponsor::fetch_segments(&video_id)
+                    }))
+                }
+            } else {
+                None
+            };
+
             let direct = resolve_stream_url(&ytdlp, &page_url, &duration_ms, &thread_cancel);
             if thread_cancel.load(Ordering::Relaxed) {
                 return;
@@ -216,6 +241,25 @@ impl Player {
                 }
                 return;
             };
+
+            // Community-marked ad/sponsor ranges are dropped by ffmpeg while
+            // it decodes, so the stream jumps straight to the next song part.
+            let mut ad_segments = Vec::new();
+            if let Some(handle) = sponsor_lookup {
+                let raw = handle.join().unwrap_or_default();
+                let duration_secs = duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+                ad_segments = crate::sponsor::sanitize(raw, duration_secs);
+                if !ad_segments.is_empty() {
+                    skipped_ads.store(ad_segments.len(), Ordering::Relaxed);
+                    let skipped = crate::sponsor::skipped_seconds(&ad_segments);
+                    let original = duration_ms.load(Ordering::Relaxed);
+                    if original > 0 {
+                        let remaining = (original as f64 - skipped * 1000.0).max(0.0) as u64;
+                        duration_ms.store(remaining, Ordering::Relaxed);
+                    }
+                }
+            }
+            let ad_filter = crate::sponsor::filter_expression(&ad_segments);
 
             let mut command = Command::new(&ffmpeg);
             command.args([
@@ -231,6 +275,11 @@ impl Player {
                 "5",
                 "-i",
                 &stream_url,
+            ]);
+            if !ad_filter.is_empty() {
+                command.arg("-af").arg(&ad_filter);
+            }
+            command.args([
                 "-vn",
                 "-f",
                 "f32le",
@@ -248,6 +297,7 @@ impl Player {
                 .stderr(Stdio::null());
             hide_console(&mut command);
             let Ok(mut process) = command.spawn() else {
+                skipped_ads.store(0, Ordering::Relaxed);
                 if let Ok(mut message) = error.lock() {
                     *message = "YouTube 스트림을 시작할 수 없습니다 (ffmpeg).".into();
                 }
@@ -336,6 +386,16 @@ impl Player {
     /// True when the current track is a YouTube stream (not a local file).
     pub fn is_stream(&self) -> bool {
         self.current_path.starts_with("http")
+    }
+
+    /// Turn SponsorBlock ad/sponsor skipping on or off.
+    pub fn set_skip_sponsors(&mut self, enabled: bool) {
+        self.skip_sponsors = enabled;
+    }
+
+    /// Ad/sponsor segments the current stream skips.
+    pub fn skipped_ads(&self) -> usize {
+        self.stream_skipped_ads.load(Ordering::Relaxed)
     }
 
     /// Title to show in the player/chat for the current track.

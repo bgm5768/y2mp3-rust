@@ -107,6 +107,8 @@ pub struct AiTabView<'a> {
     pub current_path: String,
     /// The current track is a live YouTube stream.
     pub streaming: bool,
+    /// Ad/sponsor segments removed from the current stream.
+    pub skipped_ads: usize,
     pub thumbnail_bytes: &'a std::collections::HashMap<String, Vec<u8>>,
     pub thumbnail_textures: &'a mut std::collections::HashMap<String, egui::TextureHandle>,
 }
@@ -163,7 +165,15 @@ impl AiTabView<'_> {
                                 .truncate(),
                             );
                             if self.streaming {
-                                common::badge(ui, "YouTube 스트리밍 · 광고 없음", common::accent());
+                                let label = if self.skipped_ads > 0 {
+                                    format!(
+                                        "YouTube 스트리밍 · 광고 {}구간 스킵",
+                                        self.skipped_ads
+                                    )
+                                } else {
+                                    "YouTube 스트리밍 · 광고 없음".to_string()
+                                };
+                                common::badge(ui, &label, common::accent());
                             }
                         });
                     });

@@ -19,6 +19,7 @@ mod player;
 mod providers;
 mod settings;
 mod song_lengths;
+mod sponsor;
 mod ui;
 mod updater;
 
@@ -466,7 +467,7 @@ fn blocked_recent_paths(recent: &[String], current: &str, window: usize) -> Vec<
 }
 
 /// The YouTube video id of a watch/short link.
-fn video_id(url: &str) -> String {
+pub(crate) fn video_id(url: &str) -> String {
     let from_query = |query: &str| -> String {
         for pair in query.split('&') {
             if let Some(value) = pair.strip_prefix("v=") {
@@ -481,7 +482,7 @@ fn video_id(url: &str) -> String {
             return id;
         }
     }
-    for marker in ["youtu.be/", "/shorts/", "/embed/", "/v/"] {
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/", "/v/"] {
         if let Some(rest) = url.split(marker).nth(1) {
             let id = rest
                 .split(['?', '&', '/'])
@@ -746,6 +747,7 @@ impl MuserApp {
     /// song (paused where it was) from the previous run.
     fn restore_session(&mut self) {
         self.player.set_volume(self.settings.volume);
+        self.player.set_skip_sponsors(self.settings.skip_sponsors);
         if !self.settings.playback_modes_saved {
             // The stored value is the old default, not a choice.
             self.settings.order_mode = "normal".into();
@@ -2284,10 +2286,12 @@ impl MuserApp {
         now_playing = format!(
             "{}\n재생 방식: {}",
             now_playing,
-            if self.settings.stream_mode {
-                "YouTube 바로 재생 (다운로드하지 않고 스트리밍, 광고 없음)"
-            } else {
+            if !self.settings.stream_mode {
                 "다운로드 후 재생"
+            } else if self.settings.skip_sponsors {
+                "YouTube 바로 재생 (다운로드하지 않고 스트리밍, 광고 자동 스킵)"
+            } else {
+                "YouTube 바로 재생 (다운로드하지 않고 스트리밍, 광고 없음)"
             }
         );
         // Carry the recent conversation so follow-ups like "다운받아서 틀어줘"
@@ -3043,7 +3047,11 @@ impl MuserApp {
         }
         match self.player.play_stream(url, title) {
             Ok(()) => {
-                let note = format!("▶ 스트리밍: {title}");
+                let note = if self.settings.skip_sponsors {
+                    format!("▶ 스트리밍: {title} (광고 구간 자동 스킵)")
+                } else {
+                    format!("▶ 스트리밍: {title}")
+                };
                 self.player_tab.status = note.clone();
                 self.ai_tab.status = note.clone();
                 note
@@ -3954,10 +3962,27 @@ impl MuserApp {
         self.radio_waiting = false;
         self.save();
         self.show_toast(
-            if enabled {
-                "YouTube 바로 재생 모드를 켰습니다. 다운로드 없이 광고 없이 재생합니다."
-            } else {
+            if !enabled {
                 "다운로드 후 재생 모드로 바꿨습니다."
+            } else if self.settings.skip_sponsors {
+                "YouTube 바로 재생 모드를 켰습니다. 다운로드 없이 광고 구간을 건너뛰고 재생합니다."
+            } else {
+                "YouTube 바로 재생 모드를 켰습니다. 다운로드 없이 바로 재생합니다."
+            },
+            false,
+        );
+    }
+
+    /// Turn SponsorBlock ad/sponsor skipping on or off for streams.
+    fn set_skip_sponsors(&mut self, enabled: bool) {
+        self.settings.skip_sponsors = enabled;
+        self.player.set_skip_sponsors(enabled);
+        self.save();
+        self.show_toast(
+            if enabled {
+                "다음 스트리밍부터 영상 속 광고·스폰서 구간을 자동으로 건너뜁니다."
+            } else {
+                "다음 스트리밍부터 영상 속 광고·스폰서 구간을 건너뛰지 않습니다."
             },
             false,
         );
@@ -4009,6 +4034,10 @@ mod tests {
         assert_eq!(
             super::video_id("https://www.youtube.com/shorts/abc123"),
             "abc123"
+        );
+        assert_eq!(
+            super::video_id("https://www.youtube.com/live/live123?si=x"),
+            "live123"
         );
         assert_eq!(super::video_id("not a url"), "");
     }
@@ -5267,6 +5296,7 @@ impl eframe::App for MuserApp {
                 let now_playing_text = self.now_playing_text();
                 let current_path = self.player.current_path().to_string();
                 let streaming = self.player.is_stream();
+                let skipped_ads = self.player.skipped_ads();
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
@@ -5277,6 +5307,7 @@ impl eframe::App for MuserApp {
                     now_playing: now_playing_text,
                     current_path,
                     streaming,
+                    skipped_ads,
                     thumbnail_bytes: &self.thumbnail_bytes,
                     thumbnail_textures: &mut self.thumbnail_textures,
                 };
@@ -5390,6 +5421,7 @@ impl eframe::App for MuserApp {
                     video_path: &mut self.settings.video_path,
                     auto_update: &mut self.settings.auto_update_enabled,
                     stream_mode: self.settings.stream_mode,
+                    skip_sponsors: self.settings.skip_sponsors,
                     light_theme: self.settings.light_theme,
                     update_state: &self.update_state,
                     models_by_account: &self.models_by_account,
@@ -5469,6 +5501,9 @@ impl eframe::App for MuserApp {
                         }
                         SettingsAction::InstallTool(what) => self.install_tool(what),
                         SettingsAction::SetStreamMode(enabled) => self.set_stream_mode(enabled),
+                        SettingsAction::SetSkipSponsors(enabled) => {
+                            self.set_skip_sponsors(enabled)
+                        }
                         SettingsAction::SetLightTheme(light) => {
                             let ctx = ui.ctx().clone();
                             self.set_light_theme(&ctx, light);

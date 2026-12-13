@@ -99,6 +99,8 @@ pub struct Settings {
     pub applied_update_version: String,
     /// Play YouTube songs directly instead of downloading them first.
     pub stream_mode: bool,
+    /// Skip ad/sponsor segments inside YouTube songs while streaming.
+    pub skip_sponsors: bool,
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub accounts: Vec<ProviderAccount>,
@@ -133,6 +135,7 @@ impl Default for Settings {
             last_update_check_at: 0,
             applied_update_version: String::new(),
             stream_mode: true,
+            skip_sponsors: true,
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
             accounts: Vec::new(),
@@ -269,6 +272,12 @@ mod tests {
     fn old_settings_enable_streaming_by_default() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.stream_mode);
+    }
+
+    #[test]
+    fn old_settings_skip_sponsor_segments_by_default() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.skip_sponsors);
     }
 
     #[test]

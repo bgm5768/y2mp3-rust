@@ -53,6 +53,8 @@ pub enum SettingsAction {
     InstallTool(&'static str),
     /// Toggle YouTube streaming playback.
     SetStreamMode(bool),
+    /// Toggle SponsorBlock ad/sponsor skipping in streams.
+    SetSkipSponsors(bool),
     /// Light (true) or dark (false) colours.
     SetLightTheme(bool),
 }
@@ -65,6 +67,7 @@ pub struct SettingsTabView<'a> {
     pub video_path: &'a mut String,
     pub auto_update: &'a mut bool,
     pub stream_mode: bool,
+    pub skip_sponsors: bool,
     pub light_theme: bool,
     pub update_state: &'a UpdateState,
     pub models_by_account: &'a [(String, Vec<crate::providers::ModelInfo>)],
@@ -122,28 +125,40 @@ impl SettingsTabView<'_> {
     /// Download-and-play vs. direct YouTube streaming.
     fn show_playback(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
         common::section_title(ui, "재생 방식", "");
-        if ui
-            .radio(
-                self.stream_mode,
-                "YouTube 바로 재생 (스트리밍 · 광고 없음)",
-            )
-            .clicked()
-        {
+        let stream_label = if self.skip_sponsors {
+            "YouTube 바로 재생 (스트리밍 · 광고 자동 스킵)"
+        } else {
+            "YouTube 바로 재생 (스트리밍 · 광고 없음)"
+        };
+        if ui.radio(self.stream_mode, stream_label).clicked() {
             actions.push(SettingsAction::SetStreamMode(true));
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "곡을 저장하지 않고 YouTube 오디오를 바로 재생합니다. YouTube 웹 플레이어를 거치지 않아 광고가 재생되지 않습니다.",
+        let stream_help = if self.skip_sponsors {
+            "곡을 저장하지 않고 YouTube 오디오를 바로 재생합니다. YouTube 웹 플레이어를 거치지 않아 YouTube 광고가 재생되지 않고, 영상 속 광고·스폰서 구간도 자동으로 건너뜁니다."
+        } else {
+            "곡을 저장하지 않고 YouTube 오디오를 바로 재생합니다. YouTube 웹 플레이어를 거치지 않아 YouTube 광고가 재생되지 않습니다."
+        };
+        ui.add(egui::Label::new(RichText::new(stream_help).small().color(common::muted())).wrap());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let mut skip = self.skip_sponsors;
+            if ui
+                .checkbox(
+                    &mut skip,
+                    "스트리밍 중 영상 속 광고·스폰서 구간 자동 스킵 (SponsorBlock)",
                 )
-                .small()
-                .color(common::muted()),
-            )
-            .wrap(),
-        );
-        ui.add_space(4.0);
+                .on_hover_text(
+                    "YouTube에서 바로 스트리밍하는 곡에 한해, 커뮤니티가 표시한 광고·스폰서·인트로 구간을 건너뜁니다. 끄면 원본 그대로 재생해요.",
+                )
+                .changed()
+            {
+                actions.push(SettingsAction::SetSkipSponsors(skip));
+            }
+        });
+        ui.add_space(6.0);
         if ui
-            .radio(self.stream_mode == false, "다운로드 후 재생 (라이브러리에 저장)")
+            .radio(!self.stream_mode, "다운로드 후 재생 (라이브러리에 저장)")
             .clicked()
         {
             actions.push(SettingsAction::SetStreamMode(false));

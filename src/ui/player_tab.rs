@@ -1390,7 +1390,12 @@ impl PlayerTabView<'_> {
                 .unwrap_or_else(|| folders::base_name(&current_path))
         };
         let second = if streaming {
-            "YouTube 스트리밍 · 광고 없음".to_string()
+            let skipped = self.player.skipped_ads();
+            if skipped > 0 {
+                format!("YouTube 스트리밍 · 광고 {skipped}구간 스킵")
+            } else {
+                "YouTube 스트리밍 · 광고 없음".to_string()
+            }
         } else {
             let artist = track.as_ref().map(|t| t.artist.clone()).unwrap_or_default();
             if artist.is_empty() {
