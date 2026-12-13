@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -301,6 +302,46 @@ pub fn is_playlist(title: &str) -> bool {
 }
 
 /// Run a single download job, streaming progress back through the channel.
+/// How many downloads may run at the same time. More than this makes
+/// YouTube throttle or refuse (403) and slows every job down.
+pub const MAX_PARALLEL_JOBS: usize = 3;
+
+static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One running download. Dropping it frees the slot for a waiting job.
+struct SlotGuard;
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &SLOTS;
+        if let Ok(mut used) = lock.lock() {
+            *used = used.saturating_sub(1);
+        }
+        cvar.notify_one();
+    }
+}
+
+fn is_cancelled(cancel: &Arc<Mutex<bool>>) -> bool {
+    cancel.lock().map(|flag| *flag).unwrap_or(false)
+}
+
+/// Wait for a free download slot. Returns `None` when the job was cancelled
+/// while it waited.
+fn acquire_slot(cancel: &Arc<Mutex<bool>>) -> Option<SlotGuard> {
+    let (lock, cvar) = &SLOTS;
+    let mut used = lock.lock().ok()?;
+    loop {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        if *used < MAX_PARALLEL_JOBS {
+            *used += 1;
+            return Some(SlotGuard);
+        }
+        used = cvar.wait_timeout(used, Duration::from_millis(250)).ok()?.0;
+    }
+}
+
 pub fn run_job(
     id: usize,
     url: &str,
@@ -310,6 +351,17 @@ pub fn run_job(
     tx: Sender<QueueEvent>,
     cancel: Arc<Mutex<bool>>,
 ) {
+    let Some(_slot) = acquire_slot(&cancel) else {
+        let _ = tx.send(QueueEvent {
+            id,
+            status: JobStatus::Cancelled,
+            percent: 0.0,
+            eta: String::new(),
+            title: String::new(),
+            file_path: String::new(),
+        });
+        return;
+    };
     let _ = tx.send(QueueEvent {
         id,
         status: JobStatus::Running,
@@ -527,7 +579,7 @@ fn run_ytdlp(
     let mut printed_path = String::new();
     if let Some(stdout) = child.stdout.take() {
         for line in read_lines_lossy(stdout) {
-            if *cancel.lock().unwrap() {
+            if is_cancelled(cancel) {
                 let _ = child.kill();
                 return Err(DownloadFailure::Cancelled);
             }

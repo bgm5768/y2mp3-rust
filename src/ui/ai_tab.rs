@@ -3,14 +3,14 @@
 use egui::RichText;
 
 /// Who wrote a chat message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ChatRole {
     User,
     Assistant,
 }
 
 /// One line of the conversation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
@@ -89,6 +89,8 @@ pub enum AiAction {
     ApplyTidy,
     /// Stop the running request.
     Cancel,
+    /// Clear the conversation and start over.
+    NewChat,
 }
 
 pub struct AiTabView<'a> {
@@ -341,6 +343,15 @@ impl AiTabView<'_> {
                 {
                     actions.push(AiAction::RefreshUsage);
                 }
+            }
+            if !self.state.messages.is_empty()
+                && !self.state.busy
+                && ui
+                    .add(egui::Button::new(RichText::new("새 대화").size(12.0)).frame(false))
+                    .on_hover_text("대화를 지우고 처음부터 시작")
+                    .clicked()
+            {
+                actions.push(AiAction::NewChat);
             }
             // The greeting already says what to do on an empty chat.
             if !self.state.messages.is_empty() || self.state.busy {

@@ -35,7 +35,16 @@ impl Default for ConvertTabState {
 pub enum ConvertAction {
     Convert(Vec<String>, JobMode),
     Cancel(usize),
+    /// Remove finished jobs (done, failed, cancelled). Running ones stay.
     Clear,
+    /// Run a failed or cancelled job again with the same options.
+    Retry(usize),
+    /// Play a finished download.
+    Play(String),
+    /// Open the folder that holds a finished download.
+    Reveal(String),
+    /// Run every failed job again.
+    RetryFailed,
     /// Install / update `yt-dlp` or `ffmpeg`.
     InstallTool(&'static str),
 }
@@ -288,8 +297,31 @@ impl ConvertTabView<'_> {
                     common::badge(ui, format!("완료 {done}"), common::ok_color());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.jobs.is_empty() && ui.button("목록 지우기").clicked() {
+                    let finished = self
+                        .jobs
+                        .iter()
+                        .filter(|j| {
+                            matches!(
+                                j.status,
+                                JobStatus::Done | JobStatus::Error(_) | JobStatus::Cancelled
+                            )
+                        })
+                        .count();
+                    let failed = self
+                        .jobs
+                        .iter()
+                        .filter(|j| matches!(j.status, JobStatus::Error(_)))
+                        .count();
+                    if finished > 0
+                        && ui
+                            .button("끝난 작업 지우기")
+                            .on_hover_text("진행 중인 작업은 그대로 둡니다")
+                            .clicked()
+                    {
                         actions.push(ConvertAction::Clear);
+                    }
+                    if failed > 0 && ui.button(format!("실패 {failed}개 다시")).clicked() {
+                        actions.push(ConvertAction::RetryFailed);
                     }
                     ui.label(RichText::new(self.summary()).size(12.0).color(common::muted()));
                 });
@@ -396,13 +428,28 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<ConvertAction>) {
                         job.status,
                         JobStatus::Done | JobStatus::Error(_) | JobStatus::Cancelled
                     );
-                    if !finished
-                        && ui
-                            .add(egui::Button::new(RichText::new("✕").color(common::muted())).frame(false))
-                            .on_hover_text("취소")
+                    let icon = |ui: &mut egui::Ui, text: &str, hover: &str| {
+                        ui.add(egui::Button::new(RichText::new(text).color(common::subtle())).frame(false))
+                            .on_hover_text(hover)
                             .clicked()
-                    {
+                    };
+                    if !finished && icon(ui, "✕", "취소") {
                         actions.push(ConvertAction::Cancel(job.id));
+                    }
+                    if matches!(job.status, JobStatus::Error(_) | JobStatus::Cancelled)
+                        && icon(ui, "↻", "다시 받기")
+                    {
+                        actions.push(ConvertAction::Retry(job.id));
+                    }
+                    if job.status == JobStatus::Done && !job.file_path.is_empty() {
+                        if icon(ui, "📂", "폴더 열기") {
+                            actions.push(ConvertAction::Reveal(job.file_path.clone()));
+                        }
+                        if job.options.mode == crate::converter::JobMode::Audio
+                            && icon(ui, "▶", "재생")
+                        {
+                            actions.push(ConvertAction::Play(job.file_path.clone()));
+                        }
                     }
                     if job.status == JobStatus::Running {
                         if !job.eta.is_empty() {
@@ -420,6 +467,8 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<ConvertAction>) {
                                 .size(12.0)
                                 .color(common::subtle()),
                         );
+                    } else if let JobStatus::Error(reason) = &job.status {
+                        common::badge(ui, "실패", status_color).on_hover_text(reason.clone());
                     } else {
                         common::badge(ui, job.status.label(), status_color);
                     }
@@ -431,6 +480,58 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<ConvertAction>) {
                     });
                 });
             });
+            if let JobStatus::Error(reason) = &job.status {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(friendly_error(reason)).size(11.5).color(common::err_color()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(reason.clone());
+                });
+            }
         });
     ui.add_space(4.0);
+}
+
+/// A short, plain reason for a failed download. The raw yt-dlp message
+/// stays in the tooltip.
+pub fn friendly_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let reason = if lower.contains("403") || lower.contains("forbidden") {
+        "YouTube가 잠시 막았어요. 조금 뒤 다시 받아보세요."
+    } else if lower.contains("private video") || lower.contains("비공개") {
+        "비공개 영상이에요."
+    } else if lower.contains("sign in to confirm your age")
+        || (lower.contains("age") && lower.contains("restrict")) {
+        "나이 제한 영상이라 받을 수 없어요."
+    } else if lower.contains("video unavailable") || lower.contains("not available") {
+        "볼 수 없는 영상이에요. 삭제됐거나 지역 제한이 있어요."
+    } else if lower.contains("unsupported url") || lower.contains("is not a valid url") {
+        "지원하지 않는 주소예요."
+    } else if lower.contains("ffmpeg") {
+        "ffmpeg가 없어서 변환하지 못했어요. 설정에서 설치해 주세요."
+    } else if lower.contains("timed out") || lower.contains("connection") || lower.contains("network") {
+        "인터넷 연결이 불안정해요. 다시 받아보세요."
+    } else if lower.contains("no space") || lower.contains("디스크") {
+        "저장 공간이 부족해요."
+    } else {
+        return raw.lines().next().unwrap_or(raw).trim().to_string();
+    };
+    reason.to_string()
+}
+
+#[cfg(test)]
+mod friendly_error_tests {
+    use super::friendly_error;
+
+    #[test]
+    fn common_failures_get_plain_reasons() {
+        assert!(friendly_error("ERROR: HTTP Error 403: Forbidden").contains("막았어요"));
+        assert!(friendly_error("ERROR: [youtube] abc: Private video").contains("비공개"));
+        assert!(friendly_error("ERROR: [youtube] x: Video unavailable").contains("볼 수 없는"));
+        assert_eq!(friendly_error("첫 줄\n둘째 줄"), "첫 줄");
+    }
 }

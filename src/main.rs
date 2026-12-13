@@ -435,6 +435,15 @@ fn empty_play_title(request: &str) -> EmptyPlay {
 }
 
 /// Add a played track to the history (newest last, no duplicates, capped).
+/// How many chat messages are kept between runs.
+const CHAT_HISTORY_LIMIT: usize = 60;
+
+/// The newest chat messages, for the settings file.
+fn chat_to_keep(messages: &[ui::ai_tab::ChatMessage]) -> Vec<ui::ai_tab::ChatMessage> {
+    let start = messages.len().saturating_sub(CHAT_HISTORY_LIMIT);
+    messages[start..].to_vec()
+}
+
 fn remember_recent_play(recent: &mut Vec<String>, path: &str, max: usize) {
     if path.is_empty() {
         return;
@@ -619,6 +628,7 @@ struct MuserApp {
 
 impl MuserApp {
     fn new(settings: Settings) -> Result<Self, String> {
+        let saved_chat = settings.chat_history.clone();
         let player = Player::new()?;
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
         let tracks = library::scan(&settings.audio_root());
@@ -657,7 +667,10 @@ impl MuserApp {
             cancel_flags: HashMap::new(),
             player_tab: PlayerTabState::default(),
             convert_tab: ConvertTabState::default(),
-            ai_tab: AiTabState::default(),
+            ai_tab: AiTabState {
+                messages: saved_chat,
+                ..AiTabState::default()
+            },
             settings_tab: SettingsTabState::default(),
             update_state: UpdateState {
                 current_version: updater::current_version(),
@@ -799,6 +812,7 @@ impl MuserApp {
         self.settings.last_folder = self.player_tab.scope.clone();
         self.settings.playback_modes_saved = true;
         self.settings.recent_plays = self.recent_plays.clone();
+        self.settings.chat_history = chat_to_keep(&self.ai_tab.messages);
         self.settings.favorites = self.player_tab.favorites.iter().cloned().collect();
         self.settings.play_counts = self
             .player_tab
@@ -1306,6 +1320,7 @@ impl MuserApp {
         };
         let ffmpeg = converter::ffmpeg_path(&self.settings.ffmpeg_path);
 
+        let mut skipped = 0usize;
         for (url, mode) in items {
             let save_path = match mode {
                 JobMode::Audio if !folder.is_empty() => {
@@ -1328,6 +1343,13 @@ impl MuserApp {
                 save_path,
             };
 
+            // The same address already waiting or running: don't fetch it twice.
+            if self.jobs.iter().any(|j| {
+                j.url == *url && matches!(j.status, JobStatus::Waiting | JobStatus::Running)
+            }) {
+                skipped += 1;
+                continue;
+            }
             let id = self.next_job_id;
             self.next_job_id += 1;
             self.jobs.push(Job {
@@ -1340,13 +1362,67 @@ impl MuserApp {
                 file_path: String::new(),
                 options: options.clone(),
             });
+            self.spawn_job(id, url, options, &ytdlp, ffmpeg.clone());
+        }
+        if skipped > 0 {
+            self.show_toast(&format!("이미 받는 중인 주소 {skipped}개는 건너뛰었어요."), false);
+        }
+    }
 
+    /// Drop done, failed and cancelled jobs. Running and waiting jobs keep
+    /// going and can still be cancelled.
+    fn clear_finished_jobs(&mut self) {
+        let finished: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(j.status, JobStatus::Done | JobStatus::Error(_) | JobStatus::Cancelled)
+            })
+            .map(|j| j.id)
+            .collect();
+        self.jobs.retain(|j| !finished.contains(&j.id));
+        for id in finished {
+            self.cancel_flags.remove(&id);
+            self.chat_jobs.remove(&id);
+        }
+    }
+
+    /// Run a failed or cancelled job again, with the options it had.
+    fn retry_job(&mut self, id: usize) {
+        let Some(ytdlp) = converter::ytdlp_path(&self.settings.ytdlp_path) else {
+            self.show_toast("yt-dlp 를 찾을 수 없습니다.", true);
+            return;
+        };
+        let ffmpeg = converter::ffmpeg_path(&self.settings.ffmpeg_path);
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        if !matches!(job.status, JobStatus::Error(_) | JobStatus::Cancelled) {
+            return;
+        }
+        job.status = JobStatus::Waiting;
+        job.percent = 0.0;
+        job.eta.clear();
+        let url = job.url.clone();
+        let options = job.options.clone();
+        self.spawn_job(id, &url, options, &ytdlp, ffmpeg);
+    }
+
+    /// Start the worker thread for one queued job.
+    fn spawn_job(
+        &mut self,
+        id: usize,
+        url: &str,
+        options: JobOptions,
+        ytdlp: &std::path::Path,
+        ffmpeg: Option<std::path::PathBuf>,
+    ) {
+        {
             let cancel = Arc::new(Mutex::new(false));
             self.cancel_flags.insert(id, cancel.clone());
             let tx = self.worker_tx.clone();
-            let url = url.clone();
-            let ytdlp = ytdlp.clone();
-            let ffmpeg = ffmpeg.clone();
+            let url = url.to_string();
+            let ytdlp = ytdlp.to_path_buf();
             std::thread::spawn(move || {
                 let (job_tx, job_rx) = std::sync::mpsc::channel::<QueueEvent>();
                 let worker = tx.clone();
@@ -2090,6 +2166,13 @@ impl MuserApp {
             return;
         }
         let Some(account) = self.active_ai_account() else {
+            // Keep what they typed in the chat instead of losing it to a toast.
+            self.ai_tab.messages.push(ChatMessage::user(prompt));
+            self.ai_tab.last_prompt = prompt.to_string();
+            self.ai_tab.messages.push(ChatMessage::assistant(
+                "AI 계정이 아직 연결되지 않았어요. 설정 탭에서 로그인하면 이 요청을 처리할게요.\n\
+                 지금도 '다음 곡', '일시정지', '볼륨 30', '1분 30초로' 같은 짧은 명령은 바로 돼요.",
+            ));
             self.show_toast("연결된 AI 계정이 없습니다. 설정 탭에서 로그인해주세요.", true);
             return;
         };
@@ -3860,6 +3943,7 @@ impl MuserApp {
 
     fn save(&mut self) {
         self.settings.recent_plays = self.recent_plays.clone();
+        self.settings.chat_history = chat_to_keep(&self.ai_tab.messages);
         let _ = self.settings.save();
     }
 
@@ -4776,6 +4860,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newest_chat_messages_are_kept() {
+        let messages: Vec<_> = (0..100)
+            .map(|i| crate::ui::ai_tab::ChatMessage::user(i.to_string()))
+            .collect();
+        let kept = super::chat_to_keep(&messages);
+        assert_eq!(kept.len(), super::CHAT_HISTORY_LIMIT);
+        assert_eq!(kept.last().map(|m| m.text.as_str()), Some("99"));
+        assert!(super::chat_to_keep(&messages[..3]).len() == 3);
+    }
+
+    #[test]
     fn recent_plays_are_capped() {
         let mut recent = Vec::new();
         for i in 0..40 {
@@ -5190,6 +5285,12 @@ impl eframe::App for MuserApp {
                         AiAction::Send(prompt) => self.start_ai_request(&prompt),
                         AiAction::ApplyTidy => self.apply_library_plan(),
                         AiAction::Cancel => self.cancel_ai_request(),
+                        AiAction::NewChat => {
+                            self.ai_tab.messages.clear();
+                            self.ai_tab.pending_tidy.clear();
+                            self.ai_tab.status.clear();
+                            self.save();
+                        }
                         AiAction::RefreshUsage => {
                             // Refresh the usage of the account that is
                             // currently selected in the combo.
@@ -5245,10 +5346,36 @@ impl eframe::App for MuserApp {
                                 }
                             }
                         }
-                        ConvertAction::Clear => {
-                            self.jobs.clear();
-                            self.cancel_flags.clear();
-                            self.chat_jobs.clear();
+                        ConvertAction::Clear => self.clear_finished_jobs(),
+                        ConvertAction::Retry(id) => self.retry_job(id),
+                        ConvertAction::RetryFailed => {
+                            let failed: Vec<usize> = self
+                                .jobs
+                                .iter()
+                                .filter(|j| matches!(j.status, JobStatus::Error(_)))
+                                .map(|j| j.id)
+                                .collect();
+                            for id in failed {
+                                self.retry_job(id);
+                            }
+                        }
+                        ConvertAction::Play(path) => {
+                            let title = std::path::Path::new(&path)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let note = self.play_local_agent_file(&path, &title);
+                            let failed = !note.starts_with('▶');
+                            if !failed {
+                                self.remember_play(&path);
+                            }
+                            self.show_toast(&note, failed);
+                        }
+                        ConvertAction::Reveal(path) => {
+                            let parent = folders::parent_dir(&path);
+                            if let Err(e) = open::that(&parent) {
+                                self.show_toast(&format!("폴더를 열 수 없습니다: {e}"), true);
+                            }
                         }
                         ConvertAction::InstallTool(what) => self.install_tool(what),
                     }
