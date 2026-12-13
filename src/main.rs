@@ -1303,6 +1303,17 @@ impl MuserApp {
             })
     }
 
+    /// The model to ask: the one picked in the chat, when it is a free-tier
+    /// Gemini model; otherwise the account's saved model or the default.
+    fn chosen_model(&self, account: &settings::ProviderAccount) -> String {
+        use providers::gemini::{is_free_tier_model, DEFAULT_MODEL};
+        [self.ai_tab.selected_model.as_str(), account.model.as_str()]
+            .into_iter()
+            .find(|m| is_free_tier_model(m))
+            .unwrap_or(DEFAULT_MODEL)
+            .to_string()
+    }
+
     fn start_jobs(&mut self, urls: &[String], mode: JobMode) {
         let items: Vec<(String, JobMode)> = urls.iter().map(|url| (url.clone(), mode)).collect();
         self.start_job_list(&items);
@@ -2246,11 +2257,7 @@ impl MuserApp {
         self.ai_tab.status = "AI가 생각하는 중...".into();
 
         let mut account = account;
-        if account.kind == "gemini" {
-            account.model = providers::gemini::DEFAULT_MODEL.to_string();
-        } else if !self.ai_tab.selected_model.is_empty() {
-            account.model = self.ai_tab.selected_model.clone();
-        }
+        account.model = self.chosen_model(&account);
 
         let prompt = prompt.to_string();
         let mut library_summary = self.library_summary();
@@ -3240,11 +3247,7 @@ impl MuserApp {
         self.ai_tab.status = "라이브러리를 정리하는 중...".into();
 
         let mut account = account;
-        if account.kind == "gemini" {
-            account.model = providers::gemini::DEFAULT_MODEL.to_string();
-        } else if !self.ai_tab.selected_model.is_empty() {
-            account.model = self.ai_tab.selected_model.clone();
-        }
+        account.model = self.chosen_model(&account);
 
         // (path, file name) of every track.
         let files: Vec<(String, String)> = self
@@ -3305,11 +3308,7 @@ impl MuserApp {
         self.ai_tab.status = "큐를 만드는 중...".into();
 
         let mut account = account;
-        if account.kind == "gemini" {
-            account.model = providers::gemini::DEFAULT_MODEL.to_string();
-        } else if !self.ai_tab.selected_model.is_empty() {
-            account.model = self.ai_tab.selected_model.clone();
-        }
+        account.model = self.chosen_model(&account);
 
         let candidates: Vec<(String, String)> = self
             .tracks
@@ -3803,8 +3802,7 @@ impl MuserApp {
 
         let mut account = account;
         let account_model = if account.kind == "gemini" {
-            // Gemini is pinned to the model verified against Code Assist.
-            providers::gemini::DEFAULT_MODEL.to_string()
+            self.chosen_model(&account)
         } else if !self.ai_tab.selected_model.is_empty() {
             self.ai_tab.selected_model.clone()
         } else if !account.model.is_empty() {
@@ -5277,8 +5275,6 @@ impl eframe::App for MuserApp {
                     .account(&self.ai_tab.selected_account)
                     .map(|account| match account.kind.as_str() {
                         "gemini" => "Gemini (Antigravity)".to_string(),
-                        "codex" => "Codex (ChatGPT)".to_string(),
-                        "claude" => "Claude".to_string(),
                         other => other.to_string(),
                     })
                     .unwrap_or_default();
@@ -5289,8 +5285,29 @@ impl eframe::App for MuserApp {
                         .iter()
                         .any(|m| m.id == self.ai_tab.selected_model)
                 {
-                    self.ai_tab.selected_model =
-                        models.first().map(|m| m.id.clone()).unwrap_or_default();
+                    // Start from the account's saved model, then the default.
+                    let saved = self
+                        .settings
+                        .account(&self.ai_tab.selected_account)
+                        .map(|a| a.model.clone())
+                        .unwrap_or_default();
+                    self.ai_tab.selected_model = [saved.as_str(), providers::gemini::DEFAULT_MODEL]
+                        .into_iter()
+                        .find(|id| models.iter().any(|m| m.id == *id))
+                        .map(str::to_string)
+                        .or_else(|| models.first().map(|m| m.id.clone()))
+                        .unwrap_or_default();
+                }
+                // Remember the pick on the account so it survives a restart.
+                let picked = self.ai_tab.selected_model.clone();
+                if !picked.is_empty() {
+                    let account_id = self.ai_tab.selected_account.clone();
+                    if let Some(account) = self.settings.account_mut(&account_id) {
+                        if account.model != picked {
+                            account.model = picked;
+                            self.save();
+                        }
+                    }
                 }
                 let download_activity = self.chat_download_activity();
                 let now_playing_text = self.now_playing_text();

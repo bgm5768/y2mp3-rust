@@ -68,6 +68,41 @@ https://www.googleapis.com/auth/userinfo.profile";
 
 pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
 
+/// Text models the Gemini API free tier can use, best first.
+///
+/// From Google's pricing page (models whose Free Tier reads "Free of
+/// charge"), checked 2026-12-13. Paid-only models such as Gemini 3.1 Pro or
+/// Gemini 4 Carbon/Neon are left out on purpose.
+pub const FREE_TIER_MODELS: &[(&str, &str)] = &[
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"),
+    ("gemini-3-flash-preview", "Gemini 3 Flash (미리보기)"),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"),
+];
+
+/// True when `model` is one of the free-tier text models.
+pub fn is_free_tier_model(model: &str) -> bool {
+    FREE_TIER_MODELS.iter().any(|(id, _)| *id == model)
+}
+
+/// The free-tier list as model choices.
+fn free_tier_choices() -> Vec<ModelInfo> {
+    FREE_TIER_MODELS
+        .iter()
+        .map(|(id, label)| {
+            let label = if *id == DEFAULT_MODEL {
+                format!("{label} (기본)")
+            } else {
+                label.to_string()
+            };
+            ModelInfo::new(*id, label)
+        })
+        .collect()
+}
+
 /// Attach credentials to a request: API key when the account uses one,
 /// OAuth bearer token otherwise.
 fn apply_auth(
@@ -287,10 +322,10 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
 
 pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
     // OAuth tokens issued to the Antigravity client cannot enumerate the
-    // Generative Language catalogue. The Code Assist project pins the model,
-    // so return the known-good model without a failing round-trip.
+    // Generative Language catalogue, so offer the free-tier list as is.
+    // A model the backend refuses falls back to the default in `chat`.
     if account.api_key.is_empty() {
-        return fallback_models();
+        return free_tier_choices();
     }
 
     let Ok(http) = client() else {
@@ -313,7 +348,9 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
             continue;
         };
 
-        let mut models: Vec<ModelInfo> = list
+        // Keep only free-tier text models this key can actually call, in
+        // the free-tier order (best first).
+        let available: Vec<String> = list
             .models
             .iter()
             .filter(|m| {
@@ -322,19 +359,14 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
                         .iter()
                         .any(|method| method == "generateContent")
             })
-            .map(|m| {
-                let id = m.name.trim_start_matches("models/").to_string();
-                let label = if m.display_name.is_empty() {
-                    id.clone()
-                } else {
-                    m.display_name.clone()
-                };
-                ModelInfo::new(id, label)
-            })
+            .map(|m| m.name.trim_start_matches("models/").to_string())
+            .collect();
+        let models: Vec<ModelInfo> = free_tier_choices()
+            .into_iter()
+            .filter(|m| available.iter().any(|id| *id == m.id))
             .collect();
 
         if !models.is_empty() {
-            models.sort_by(|a, b| a.id.cmp(&b.id));
             return models;
         }
     }
@@ -344,12 +376,9 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
     fallback_models()
 }
 
-/// Minimal list used when the provider refuses to enumerate models.
+/// Used when the provider refuses to enumerate models.
 fn fallback_models() -> Vec<ModelInfo> {
-    vec![ModelInfo::new(
-        DEFAULT_MODEL,
-        "Gemini 3.1 Flash-Lite (고정)",
-    )]
+    free_tier_choices()
 }
 
 /// Connect with an AI Studio API key instead of OAuth.
@@ -645,10 +674,32 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
 
 pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatResponse, String> {
     let model = if request.model.is_empty() {
-        DEFAULT_MODEL
+        DEFAULT_MODEL.to_string()
     } else {
-        &request.model
+        request.model.clone()
     };
+    match chat_with_model(account, &request, &model) {
+        Ok(response) => Ok(response),
+        // A model can be refused (not offered on this sign-in) or out of its
+        // own free quota. Try the default model once before giving up.
+        Err(first) if model != DEFAULT_MODEL && !is_auth_error(&first) => {
+            chat_with_model(account, &request, DEFAULT_MODEL)
+                .map_err(|_| first)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Sign-in problems: switching models would not help.
+fn is_auth_error(message: &str) -> bool {
+    message.contains("(401") || message.contains("UNAUTHENTICATED")
+}
+
+fn chat_with_model(
+    account: &ProviderAccount,
+    request: &ChatRequest,
+    model: &str,
+) -> Result<ChatResponse, String> {
     let http = client()?;
 
     // OAuth accounts go straight to Code Assist. The public Generative
@@ -729,4 +780,18 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod free_tier_tests {
+    use super::*;
+
+    #[test]
+    fn default_model_is_free_and_paid_models_are_not() {
+        assert!(is_free_tier_model(DEFAULT_MODEL));
+        assert!(is_free_tier_model("gemini-3.8-flash"));
+        assert!(!is_free_tier_model("gemini-3.1-pro-preview"));
+        assert!(!is_free_tier_model("gemini-4-carbon"));
+        assert_eq!(free_tier_choices().len(), FREE_TIER_MODELS.len());
+    }
 }

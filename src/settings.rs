@@ -184,13 +184,16 @@ impl Settings {
 
     /// Bring older settings files up to date.
     ///
-    /// Gemini 2.0 models were shut down by Google in June 2026. Gemini is
-    /// pinned to `gemini-3.1-flash-lite`, the model verified against the
-    /// Code Assist project, so any other saved model is replaced.
+    /// Gemini accounts keep their model when it is a free-tier model;
+    /// otherwise it is reset to the default.
     fn migrate(&mut self) {
         for account in self.accounts.iter_mut() {
             if account.kind == "gemini" {
-                account.model = "gemini-3.1-flash-lite".into();
+                // Any free-tier model may be picked; anything else (an old
+                // pinned or paid model) goes back to the default.
+                if !crate::providers::gemini::is_free_tier_model(&account.model) {
+                    account.model = crate::providers::gemini::DEFAULT_MODEL.into();
+                }
                 // Tokens issued to the old Gemini CLI client are rejected by
                 // Code Assist. Clear them so the card asks for a fresh
                 // Antigravity login instead of failing silently.
@@ -206,6 +209,12 @@ impl Settings {
                     account.client = "antigravity".into();
                 }
             }
+        }
+        // Only Gemini sign-in is offered now. Codex and Claude accounts
+        // saved by older versions are dropped so the app never picks them.
+        self.accounts.retain(|account| account.kind == "gemini");
+        if self.account(&self.default_account_id).is_none() {
+            self.default_account_id.clear();
         }
     }
 
@@ -266,6 +275,31 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_gemini_accounts_survive_loading() {
+        let mut settings = super::Settings::default();
+        for (id, kind) in [("g", "gemini"), ("c", "codex"), ("a", "claude")] {
+            settings.accounts.push(super::ProviderAccount {
+                id: id.into(),
+                kind: kind.into(),
+                name: String::new(),
+                account: String::new(),
+                access_token: String::new(),
+                refresh_token: String::new(),
+                expires_at: 0,
+                model: String::new(),
+                api_key: String::new(),
+                client: String::new(),
+                usage: Default::default(),
+            });
+        }
+        settings.default_account_id = "c".into();
+        settings.migrate();
+        let kinds: Vec<_> = settings.accounts.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["gemini"]);
+        assert!(settings.default_account_id.is_empty());
+    }
+
     use super::Settings;
 
     #[test]

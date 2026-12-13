@@ -119,8 +119,9 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 - 대화형 UI (요청 / AI 답변), 중복 곡은 항상 자동으로 건너뜀, 예시 요청 클릭으로 입력
 - 채팅으로 시작한 다운로드는 대화창 **오른쪽 위**에 제목·진행률로 표시됩니다
 - ChatGPT처럼 **Enter 로 전송**, **Shift+Enter 로 줄바꿈**
-- AI 계정: **Gemini / Codex / Claude**
-  - Codex·Claude·Gemini 모두 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. Gemini는 API 키 없이 동작합니다.
+- AI 계정: **Gemini**
+  - 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. API 키 없이 동작합니다.
+  - Codex·Claude 로그인은 v0.1.6부터 뺐습니다. 예전에 저장된 두 계정은 앱을 켤 때 지워집니다.
   - **로그인한 제공자가 자동으로 사용됩니다** (Codex 로그인 → Codex, Gemini 로그인 → Antigravity/Code Assist)
   - 계정별 **사용량 조회**, **모델 선택**, **기본 계정 지정**, **로그아웃**
 
@@ -205,7 +206,7 @@ cargo run --release
 
 ## AI 연결 방법
 
-1. Settings 화면 → `Gemini 로그인` / `Codex 로그인` / `Claude 로그인`
+1. Settings 화면 → `Gemini 로그인`
 2. 브라우저가 자동으로 열립니다. 평소 쓰는 계정으로 로그인
 3. 완료되면 표에 `로그인됨` 으로 표시되고 사용량·모델 선택이 활성화됩니다
 4. 토큰은 `%APPDATA%\muser\settings.json` 에 저장되며, 만료 전 자동 갱신됩니다

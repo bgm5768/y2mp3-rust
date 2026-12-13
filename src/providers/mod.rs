@@ -38,6 +38,12 @@ impl ProviderKind {
         [ProviderKind::Gemini, ProviderKind::Codex, ProviderKind::Claude]
     }
 
+    /// Providers offered on the sign-in buttons. Only Gemini: Codex and
+    /// Claude sign-in were removed from the app.
+    pub fn login_choices() -> [ProviderKind; 1] {
+        [ProviderKind::Gemini]
+    }
+
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug {
             "gemini" => Some(ProviderKind::Gemini),
