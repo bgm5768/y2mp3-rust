@@ -10,24 +10,32 @@ use crate::settings::ProviderAccount;
 
 /// OAuth client used for Gemini login.
 ///
-/// This is the public "installed application" client that Google Antigravity
-/// ships with. Unlike the Gemini CLI client, its tokens are accepted by the
-/// Code Assist backend with the shared free-tier project, so Gemini works
-/// without an API key or a Google Cloud project.
-///
-/// You can override them with the `GEMINI_OAUTH_CLIENT_ID` /
-/// `GEMINI_OAUTH_CLIENT_SECRET` environment variables if you prefer to use
-/// your own Desktop app OAuth client.
-const DEFAULT_CLIENT_ID: &str = "REMOVED_CLIENT_ID";
-const DEFAULT_CLIENT_SECRET: &str = "REMOVED_CLIENT_SECRET";
+/// The values are not kept in the source. Release builds get them from the
+/// `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` GitHub Actions
+/// secrets at compile time. The same environment variables set at run time
+/// override them, so you can also use your own Desktop app OAuth client.
+/// Without them, Google login is unavailable and API-key login still works.
+const BUILD_CLIENT_ID: Option<&str> = option_env!("GEMINI_OAUTH_CLIENT_ID");
+const BUILD_CLIENT_SECRET: Option<&str> = option_env!("GEMINI_OAUTH_CLIENT_SECRET");
 
-fn client_id() -> String {
-    std::env::var("GEMINI_OAUTH_CLIENT_ID").unwrap_or_else(|_| DEFAULT_CLIENT_ID.to_string())
+const NO_OAUTH_CLIENT: &str =
+    "이 빌드에는 Google 로그인 정보가 없어요. API 키로 로그인해 주세요.";
+
+fn pick(runtime: Option<String>, build: Option<&str>) -> Option<String> {
+    runtime
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| build.map(str::to_string))
+        .filter(|v| !v.trim().is_empty())
 }
 
-fn client_secret() -> String {
-    std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
-        .unwrap_or_else(|_| DEFAULT_CLIENT_SECRET.to_string())
+fn client_id() -> Result<String, String> {
+    pick(std::env::var("GEMINI_OAUTH_CLIENT_ID").ok(), BUILD_CLIENT_ID)
+        .ok_or_else(|| NO_OAUTH_CLIENT.to_string())
+}
+
+fn client_secret() -> Result<String, String> {
+    pick(std::env::var("GEMINI_OAUTH_CLIENT_SECRET").ok(), BUILD_CLIENT_SECRET)
+        .ok_or_else(|| NO_OAUTH_CLIENT.to_string())
 }
 
 /// Scopes to request. The Antigravity client and a user-supplied Desktop
@@ -166,6 +174,8 @@ fn short_id(seed: &str) -> String {
 }
 
 pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
+    let client_id = client_id()?;
+    let client_secret = client_secret()?;
     let pkce = Pkce::new();
     let state = oauth::base64_url_encode(&rand::random::<[u8; 16]>());
     let (port, rx) = oauth::start_loopback_server().map_err(|e| e.to_string())?;
@@ -173,7 +183,7 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     let redirect_uri = format!("http://127.0.0.1:{port}/oauth2callback");
 
     let query = oauth::build_query(&[
-        ("client_id", &client_id()),
+        ("client_id", &client_id),
         ("redirect_uri", &redirect_uri),
         ("response_type", "code"),
         ("scope", &scopes()),
@@ -205,8 +215,8 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     let response = http
         .post(TOKEN_URL)
         .form(&[
-            ("client_id", client_id().as_str()),
-            ("client_secret", client_secret().as_str()),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("code", callback.code.as_str()),
             ("code_verifier", pkce.verifier.as_str()),
             ("grant_type", "authorization_code"),
@@ -256,14 +266,17 @@ pub fn refresh(account: &mut ProviderAccount) -> bool {
     if account.refresh_token.is_empty() {
         return false;
     }
+    let (Ok(client_id), Ok(client_secret)) = (client_id(), client_secret()) else {
+        return false;
+    };
     let Ok(http) = client() else {
         return false;
     };
     let Ok(response) = http
         .post(TOKEN_URL)
         .form(&[
-            ("client_id", client_id().as_str()),
-            ("client_secret", client_secret().as_str()),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("refresh_token", account.refresh_token.as_str()),
             ("grant_type", "refresh_token"),
         ])
@@ -729,4 +742,17 @@ pub fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod oauth_client_tests {
+    use super::pick;
+
+    #[test]
+    fn runtime_value_wins_and_blank_counts_as_missing() {
+        assert_eq!(pick(Some("run".into()), Some("build")), Some("run".into()));
+        assert_eq!(pick(Some("  ".into()), Some("build")), Some("build".into()));
+        assert_eq!(pick(None, None), None);
+        assert_eq!(pick(None, Some("")), None);
+    }
 }
