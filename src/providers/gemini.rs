@@ -50,18 +50,23 @@ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const API_BASE_V1: &str = "https://generativelanguage.googleapis.com/v1";
 
-/// Code Assist endpoints — this is what the official Gemini CLI and
-/// Antigravity talk to with the very same OAuth credentials.
-const CODE_ASSIST_ENDPOINTS: [&str; 2] = [
-    "https://daily-cloudcode-pa.googleapis.com/v1internal",
-    "https://cloudcode-pa.googleapis.com/v1internal",
-];
+/// Code Assist endpoint used by the Antigravity hub. Consumer Antigravity
+/// requests stay on this host; the production host serves the older Gemini
+/// CLI quota and can answer with a different entitlement.
+const CODE_ASSIST_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+
+/// User-Agent the Antigravity hub sends. The backend checks it as part of the
+/// client identity, so a generic CLI agent gets the wrong tier response.
+const HUB_USER_AGENT: &str =
+    "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)";
+const HUB_ONBOARD_USER_AGENT: &str = "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=arm64; cl=1000335682) google-api-nodejs-client/10.3.0";
+const HUB_API_CLIENT: &str = "gl-node/22.21.1";
+const HUB_VERSION: &str = "2.24.0";
 
 /// Shared Code Assist project used by the Gemini CLI free tier.
 ///
-/// The Antigravity/Code Assist backend rejects requests without a project
-/// (`SUBSCRIPTION_REQUIRED`, #3501). Supplying this project makes the same
-/// OAuth token work without an API key or a Google Cloud project of your own.
+/// Used only when `loadCodeAssist` does not return a project. The Antigravity
+/// backend rejects requests without a project (`SUBSCRIPTION_REQUIRED`, #3501).
 const DEFAULT_PROJECT_ID: &str = "rising-fact-p41fc";
 
 /// Scopes requested for Gemini access. These are the Antigravity scopes;
@@ -75,6 +80,9 @@ https://www.googleapis.com/auth/userinfo.email \
 https://www.googleapis.com/auth/userinfo.profile";
 
 pub const DEFAULT_MODEL: &str = "gemini-3.1-flash-lite";
+
+/// Model the Antigravity hub serves when a public free-tier id is refused.
+const OAUTH_FALLBACK_MODEL: &str = "gemini-4-hydrogen-medium";
 
 /// Text models the Gemini API free tier can use, best first.
 ///
@@ -278,6 +286,16 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     }
 
     reset_cache();
+    let code_assist = load_code_assist_info(&http, &token.access_token);
+    let (notice, notice_url) = code_assist
+        .as_ref()
+        .map(|info| (info.notice.clone(), info.notice_url.clone()))
+        .unwrap_or_default();
+    // When Google asks this account to verify itself, open the verification
+    // page right away so the user can finish the OAuth sign-in in one go.
+    if !notice_url.is_empty() {
+        oauth::open_browser(&notice_url);
+    }
     Ok(ProviderAccount {
         id: format!("gemini:{}", short_id(&account)),
         kind: "gemini".into(),
@@ -289,6 +307,8 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         model: DEFAULT_MODEL.into(),
         api_key: String::new(),
         client: "antigravity".into(),
+        notice,
+        notice_url,
         usage: Default::default(),
     })
 }
@@ -433,18 +453,28 @@ pub fn login_with_key(key: &str) -> Result<ProviderAccount, String> {
         model: DEFAULT_MODEL.into(),
         api_key: key.to_string(),
         client: String::new(),
+        notice: String::new(),
+        notice_url: String::new(),
         usage: Default::default(),
     })
 }
 
-/// Cached Code Assist project/tier info (resolved once per session).
-#[derive(Debug, Clone)]
+/// Cached Code Assist project/tier info. The cache is keyed by a short
+/// fingerprint of the access token so switching accounts never reuses the
+/// previous account's project.
+#[derive(Debug, Clone, Default)]
 struct CodeAssistInfo {
     project: String,
     tier: String,
+    /// Google-side problem with this account (verification needed, free tier
+    /// ended, ...). Empty when the account can call Gemini.
+    notice: String,
+    /// Link Google provides to clear `notice`, when there is one.
+    notice_url: String,
 }
 
-static PROJECT_CACHE: std::sync::Mutex<Option<CodeAssistInfo>> = std::sync::Mutex::new(None);
+static PROJECT_CACHE: std::sync::Mutex<Option<(String, CodeAssistInfo)>> =
+    std::sync::Mutex::new(None);
 
 /// Forget the cached project/tier, e.g. after switching accounts.
 pub fn reset_cache() {
@@ -474,56 +504,211 @@ fn project_from_value(value: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// Ask Code Assist which project the signed-in user should use.
+/// Read the `ErrorInfo` from a Google API error body.
+///
+/// Returns `(reason, validation_url, message)`. These responses are what
+/// Google uses to say "verify this account", "this client is retired" or
+/// "this account has no licence", so the caller can show the user what to do
+/// instead of a wall of JSON.
+fn google_error_info(body: &str) -> (String, String, String) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (String::new(), String::new(), String::new());
+    };
+    let message = value
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut reason = String::new();
+    let mut url = String::new();
+    let mut detail_message = String::new();
+
+    if let Some(details) = value.pointer("/error/details").and_then(|v| v.as_array()) {
+        for detail in details {
+            let is_error_info = detail
+                .get("@type")
+                .and_then(|v| v.as_str())
+                .map(|kind| kind.ends_with("ErrorInfo"))
+                .unwrap_or(false);
+            if !is_error_info {
+                continue;
+            }
+            if reason.is_empty() {
+                reason = detail
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            let metadata = detail.get("metadata");
+            if url.is_empty() {
+                for key in ["validation_url", "validationUrl"] {
+                    if let Some(found) = metadata
+                        .and_then(|m| m.get(key))
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                    {
+                        url = found.to_string();
+                        break;
+                    }
+                }
+            }
+            if detail_message.is_empty() {
+                detail_message = metadata
+                    .and_then(|m| m.get("validation_error_message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+            }
+        }
+    }
+
+    let message = if detail_message.is_empty() {
+        message
+    } else {
+        detail_message
+    };
+    (reason, url, message)
+}
+
+/// Turn a Code Assist error into the next step the user should take.
+fn code_assist_error_text(status: u16, body: &str) -> String {
+    let (reason, url, message) = google_error_info(body);
+    let summary = match reason.as_str() {
+        "VALIDATION_REQUIRED" => {
+            "Google 계정 확인이 필요합니다. Google이 이 계정에서 자동화된 사용을 감지해 \
+             브라우저 확인을 요구하고 있어요. 아래 링크에서 확인을 마친 뒤 다시 로그인해 주세요."
+        }
+        "UNSUPPORTED_CLIENT" => {
+            "Google이 개인용 Gemini Code Assist 무료 로그인을 더 이상 지원하지 않습니다. \
+             무료 AI Studio API 키로 연결하면 계속 사용할 수 있어요."
+        }
+        "SUBSCRIPTION_REQUIRED" => {
+            "이 Google 계정에는 Gemini Code Assist 라이선스가 없습니다. \
+             무료 AI Studio API 키로 연결하거나 Google Cloud 프로젝트가 연결된 계정으로 \
+             다시 로그인해 주세요."
+        }
+        _ => "Gemini 요청이 Google에서 거부되었습니다.",
+    };
+
+    let mut text = format!("{summary}\n(HTTP {status})");
+    if !message.is_empty() {
+        text.push_str(&format!(" {message}"));
+    }
+    if !url.is_empty() {
+        text.push_str(&format!("\n계정 확인 링크: {url}"));
+    }
+    text.push_str("\n설정 → AI 계정 → Gemini API 키로 연결(무료)에서 키를 붙여넣어도 됩니다.");
+    text
+}
+
+/// Tier to use when provisioning a Code Assist project.
+fn default_tier_id(value: &serde_json::Value) -> String {
+    if let Some(tiers) = value.get("allowedTiers").and_then(|v| v.as_array()) {
+        for tier in tiers {
+            if tier
+                .get("isDefault")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                if let Some(id) = tier.get("id").and_then(|v| v.as_str()) {
+                    return id.to_string();
+                }
+            }
+        }
+        if let Some(id) = tiers
+            .first()
+            .and_then(|tier| tier.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            return id.to_string();
+        }
+    }
+    value
+        .get("currentTier")
+        .and_then(|tier| tier.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("free-tier")
+        .to_string()
+}
+
+/// Provision the managed project for an eligible account. This is the same
+/// `onboardUser` call the Antigravity hub makes on first sign-in.
+fn onboard_project(
+    http: &reqwest::blocking::Client,
+    access_token: &str,
+    tier_id: &str,
+) -> Option<String> {
+    let body = serde_json::json!({
+        "tier_id": tier_id,
+        "metadata": {
+            "ide_type": "ANTIGRAVITY",
+            "ide_version": HUB_VERSION,
+            "ide_name": "antigravity"
+        }
+    });
+    let response = http
+        .post(format!("{CODE_ASSIST_ENDPOINT}:onboardUser"))
+        .bearer_auth(access_token)
+        .header("Accept", "*/*")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", HUB_ONBOARD_USER_AGENT)
+        .header("X-Goog-Api-Client", HUB_API_CLIENT)
+        .json(&body)
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = response.json().ok()?;
+    value
+        .get("response")
+        .and_then(project_from_value)
+        .or_else(|| project_from_value(&value))
+}
+
+/// Ask Code Assist which project the signed-in user should use, and whether
+/// Google currently allows this account to use Gemini.
 ///
 /// A missing project makes `generateContent` answer `SUBSCRIPTION_REQUIRED`
 /// (#3501). When the account does not expose a project we fall back to the
-/// shared Gemini CLI project, which is what makes no-API-key Gemini work.
+/// shared project, but only after the eligibility check.
 fn load_code_assist_info(
     http: &reqwest::blocking::Client,
     access_token: &str,
 ) -> Option<CodeAssistInfo> {
+    let cache_key = short_id(access_token);
     if let Ok(cache) = PROJECT_CACHE.lock() {
-        if let Some(info) = cache.as_ref() {
-            return Some(info.clone());
+        if let Some((key, info)) = cache.as_ref() {
+            if key == &cache_key {
+                return Some(info.clone());
+            }
         }
     }
 
-    let metadata = serde_json::json!({
-        "ideType": "IDE_UNSPECIFIED",
-        "platform": "PLATFORM_UNSPECIFIED",
-        "pluginType": "GEMINI",
-        "duetProject": serde_json::Value::Null
-    });
-    let body = serde_json::json!({
-        "cloudaicompanionProject": serde_json::Value::Null,
-        "metadata": metadata
-    });
-    let metadata_header = metadata.to_string();
+    // The Antigravity hub sends only its client identity here; platform and
+    // plugin type are not valid Cloud Code metadata values.
+    let body = serde_json::json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
+    let response = http
+        .post(format!("{CODE_ASSIST_ENDPOINT}:loadCodeAssist"))
+        .bearer_auth(access_token)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", HUB_USER_AGENT)
+        .json(&body)
+        .send();
+    let Ok(response) = response else {
+        return None;
+    };
+    if !response.status().is_success() {
+        return None;
+    }
+    let Ok(value) = response.json::<serde_json::Value>() else {
+        return None;
+    };
 
-    let mut resolved: Option<CodeAssistInfo> = None;
-    for base in CODE_ASSIST_ENDPOINTS {
-        let response = http
-            .post(format!("{base}:loadCodeAssist"))
-            .bearer_auth(access_token)
-            .header("Content-Type", "application/json")
-            .header("User-Agent", "google-cloud-sdk vscode_cloudshelleditor/0.1")
-            .header("X-Goog-Api-Client", "gl-node/22.17.0")
-            .header("Client-Metadata", &metadata_header)
-            .json(&body)
-            .send();
-        let Ok(response) = response else {
-            continue;
-        };
-        if !response.status().is_success() {
-            continue;
-        }
-        let Ok(value) = response.json::<serde_json::Value>() else {
-            continue;
-        };
-
-        let project = project_from_value(&value).unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string());
-        let tier = value
+    let mut info = CodeAssistInfo {
+        project: project_from_value(&value).unwrap_or_default(),
+        tier: value
             .get("currentTier")
             .and_then(|tier| tier.get("name"))
             .and_then(|name| name.as_str())
@@ -536,26 +721,87 @@ fn load_code_assist_info(
                     .and_then(|name| name.as_str())
             })
             .unwrap_or("Gemini Code Assist")
-            .to_string();
+            .to_string(),
+        notice: String::new(),
+        notice_url: String::new(),
+    };
 
-        resolved = Some(CodeAssistInfo { project, tier });
-        break;
+    // `ineligibleTiers` is how Google says the account cannot use a tier.
+    // The free tier is the one that matters here; other entries may only mean
+    // a paid tier needs billing.
+    if let Some(tiers) = value.get("ineligibleTiers").and_then(|v| v.as_array()) {
+        let free_tier = tiers.iter().find(|tier| {
+            tier.get("tierId").and_then(|v| v.as_str()) == Some("free-tier")
+        });
+        if let Some(tier) = free_tier.or_else(|| tiers.first()) {
+            info.notice = tier
+                .get("validationErrorMessage")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .or_else(|| tier.get("reasonMessage").and_then(|v| v.as_str()))
+                .unwrap_or("Google이 이 계정의 Gemini 사용을 허용하지 않습니다.")
+                .trim()
+                .to_string();
+            info.notice_url = tier
+                .get("validationUrl")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default()
+                .to_string();
+        }
     }
 
-    // The shared project still works when the metadata probe is unavailable.
-    let info = resolved.unwrap_or_else(|| CodeAssistInfo {
-        project: DEFAULT_PROJECT_ID.to_string(),
-        tier: "Gemini Code Assist".to_string(),
-    });
+    // Only eligible accounts have a project to provision. Doing this for an
+    // ineligible account just returns the same 403.
+    if info.project.is_empty() && info.notice.is_empty() {
+        let tier_id = default_tier_id(&value);
+        if let Some(project) = onboard_project(http, access_token, &tier_id) {
+            info.project = project;
+        }
+    }
+    if info.project.is_empty() {
+        info.project = DEFAULT_PROJECT_ID.to_string();
+    }
 
-    if let Ok(mut cache) = PROJECT_CACHE.lock() {
-        *cache = Some(info.clone());
+    // Do not cache a blocked account: after the user verifies it in the
+    // browser the next check must see the new state.
+    if info.notice.is_empty() {
+        if let Ok(mut cache) = PROJECT_CACHE.lock() {
+            *cache = Some((cache_key, info.clone()));
+        }
     }
     Some(info)
 }
 
-/// Send the request through the Code Assist API (Gemini CLI / Antigravity
-/// compatible). This is the no-API-key path.
+/// The models to try on Code Assist, best first.
+///
+/// The free-tier list uses public Generative Language ids. The Antigravity
+/// backend serves slightly different ids, so a refused model falls over to
+/// the id the hub advertises instead of failing the whole request.
+fn code_assist_models(model: &str) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        if !id.is_empty() && !models.iter().any(|known| known == id) {
+            models.push(id.to_string());
+        }
+    };
+    push(model);
+    push(match model {
+        "gemini-4-hydrogen" => "gemini-4-hydrogen-medium",
+        "gemini-3.8-flash" => "gemini-3.8-flash-tiered",
+        "gemini-3.6-flash" => "gemini-3.8-flash-tiered",
+        "gemini-3.1-flash-lite" => "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview" => "gemini-3-flash",
+        _ => "",
+    });
+    push(OAUTH_FALLBACK_MODEL);
+    push("gemini-3-flash");
+    push("gemini-2.5-flash");
+    models
+}
+
+/// Send the request through the Code Assist API (Antigravity compatible).
+/// This is the no-API-key path.
 fn chat_via_code_assist(
     http: &reqwest::blocking::Client,
     account: &ProviderAccount,
@@ -565,25 +811,39 @@ fn chat_via_code_assist(
     let info = load_code_assist_info(http, &account.access_token)
         .ok_or_else(|| "Code Assist 프로젝트 조회에 실패했습니다.".to_string())?;
 
-    let body = serde_json::json!({
-        "model": model,
-        "project": info.project,
-        "request": {
-            "contents": [{
-                "role": "user",
-                "parts": [{ "text": prompt }]
-            }],
-            "generationConfig": { "temperature": 0.2 }
+    if !info.notice.is_empty() {
+        let mut text = format!("Gemini를 사용할 수 없어요. {}", info.notice);
+        if !info.notice_url.is_empty() {
+            text.push_str(&format!("\n계정 확인 링크: {}", info.notice_url));
         }
-    });
+        text.push_str(
+            "\n설정 → AI 계정 → Gemini API 키로 연결(무료)에서 무료 키를 붙여넣어도 됩니다.",
+        );
+        return Err(text);
+    }
 
     let mut last_error = String::new();
-    for base in CODE_ASSIST_ENDPOINTS {
+    for candidate in code_assist_models(model) {
+        let body = serde_json::json!({
+            "model": candidate,
+            "project": info.project,
+            "request": {
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": prompt }]
+                }],
+                "generationConfig": { "temperature": 0.2 }
+            },
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "requestId": format!("agent-{}-{}", now_secs(), rand::random::<u32>()),
+        });
+
         let response = http
-            .post(format!("{base}:generateContent"))
+            .post(format!("{CODE_ASSIST_ENDPOINT}:generateContent"))
             .bearer_auth(&account.access_token)
             .header("Content-Type", "application/json")
-            .header("User-Agent", "antigravity/1.104.0 darwin/arm64")
+            .header("User-Agent", HUB_USER_AGENT)
             .json(&body)
             .send()
             .map_err(|e| e.to_string())?;
@@ -591,22 +851,17 @@ fn chat_via_code_assist(
         let status = response.status();
         if !status.is_success() {
             let body_text = response.text().unwrap_or_default();
-            let hint = if status.as_u16() == 403
-                && (body_text.contains("SUBSCRIPTION_REQUIRED")
-                    || body_text.contains("PERMISSION_DENIED")
-                    || body_text.contains("caller does not have permission"))
-            {
-                "\nGemini Code Assist 권한이 없는 계정입니다. Antigravity에 로그인된 Google 계정으로 다시 시도하거나, 고급 설정에서 API 키로 연결해주세요."
-            } else {
-                ""
-            };
-            last_error = format!("요청 실패 ({}): {}{}", status, body_text, hint);
-            // 403/404/5xx can mean this Code Assist tier is unavailable for
-            // the account; try the next endpoint before giving up.
-            if status.as_u16() == 403 || status.as_u16() == 404 || status.as_u16() >= 500 {
+            let (reason, _, _) = google_error_info(&body_text);
+            let retry_another_model = status.as_u16() == 400 || status.as_u16() == 404;
+            if status.as_u16() == 403 {
+                // Verification and licence errors affect every model.
+                reset_cache();
+            }
+            last_error = code_assist_error_text(status.as_u16(), &body_text);
+            if retry_another_model && reason.is_empty() {
                 continue;
             }
-            break;
+            return Err(last_error);
         }
 
         let value: serde_json::Value = response.json().map_err(|e| e.to_string())?;
@@ -655,11 +910,32 @@ fn chat_via_code_assist(
             },
             input_tokens,
             output_tokens,
-            model: model.to_string(),
+            model: candidate,
         });
     }
 
     Err(last_error)
+}
+
+/// Re-check Google's eligibility for an OAuth account.
+///
+/// Returns `(notice, notice_url)`. An empty `notice` means the account can
+/// use Gemini now, for example after the user finished Google's verification.
+pub fn check_notice(account: &mut ProviderAccount) -> (String, String) {
+    if !account.api_key.is_empty() {
+        return (String::new(), String::new());
+    }
+    if now_secs() + 60 >= account.expires_at {
+        refresh(account);
+    }
+    reset_cache();
+    let Ok(http) = client() else {
+        return (account.notice.clone(), account.notice_url.clone());
+    };
+    match load_code_assist_info(&http, &account.access_token) {
+        Some(info) => (info.notice, info.notice_url),
+        None => (account.notice.clone(), account.notice_url.clone()),
+    }
 }
 
 pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
@@ -677,6 +953,24 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
     let http = client()?;
     let info = load_code_assist_info(&http, &account.access_token)
         .ok_or_else(|| "Code Assist 사용량을 조회하지 못했습니다.".to_string())?;
+    if !info.notice.is_empty() {
+        let plan = if info.notice_url.is_empty() {
+            "Gemini 사용 불가"
+        } else {
+            "Google 계정 확인 필요"
+        };
+        let detail = if info.notice_url.is_empty() {
+            info.notice
+        } else {
+            format!("{} · {}", info.notice, info.notice_url)
+        };
+        return Ok(UsageInfo {
+            plan: plan.into(),
+            used_percent: None,
+            resets_at: None,
+            detail,
+        });
+    }
     Ok(UsageInfo {
         plan: info.tier,
         used_percent: None,
@@ -705,7 +999,12 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
 
 /// Sign-in problems: switching models would not help.
 fn is_auth_error(message: &str) -> bool {
-    message.contains("(401") || message.contains("UNAUTHENTICATED")
+    message.contains("(401")
+        || message.contains("UNAUTHENTICATED")
+        || message.contains("계정 확인")
+        || message.contains("사용할 수 없어요")
+        || message.contains("라이선스")
+        || message.contains("무료 로그인")
 }
 
 fn chat_with_model(

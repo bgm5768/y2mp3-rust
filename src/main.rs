@@ -61,6 +61,9 @@ enum WorkerMessage {
     Usage(String, String),
     ProbedModels(String, Vec<providers::ModelInfo>),
     GeminiKey(Result<crate::settings::ProviderAccount, String>),
+    /// Result of re-checking Google's verification for an OAuth account:
+    /// the (possibly refreshed) account and its `(notice, notice_url)`.
+    GeminiNotice(crate::settings::ProviderAccount, (String, String)),
     /// Progress note of the AI chat.
     AiChatNote(String),
     /// The chat finished: the songs to download (or an error).
@@ -1651,6 +1654,30 @@ impl MuserApp {
                         self.show_toast(&e, true);
                     }
                 },
+                WorkerMessage::GeminiNotice(updated, (notice, notice_url)) => {
+                    let verified = notice.is_empty();
+                    let id = updated.id.clone();
+                    if let Some(account) = self.settings.account_mut(&id) {
+                        account.access_token = updated.access_token;
+                        account.refresh_token = updated.refresh_token;
+                        account.expires_at = updated.expires_at;
+                        account.notice = notice;
+                        account.notice_url = notice_url;
+                    }
+                    let _ = self.settings.save();
+                    self.refresh_usage(&id);
+                    self.refresh_models();
+                    if verified {
+                        self.settings_tab.login_message =
+                            "Google 계정 확인 완료 · Gemini 로그인을 쓸 수 있어요.".into();
+                        self.show_toast("계정 확인 완료! 이제 Gemini를 쓸 수 있어요.", false);
+                    } else {
+                        self.settings_tab.login_message =
+                            "아직 Google 계정 확인이 필요해요. '계정 확인하기'에서 확인을 마쳐주세요."
+                                .into();
+                        self.show_toast("아직 계정 확인이 필요해요.", true);
+                    }
+                }
                 WorkerMessage::Thumbnail(path, bytes) => {
                     if !bytes.is_empty() {
                         self.thumbnail_bytes.insert(path, bytes);
@@ -1995,6 +2022,7 @@ impl MuserApp {
                                 providers::oauth::base64_url_encode(account.account.as_bytes())
                             );
                             let account_id = account.id.clone();
+                            let notice = account.notice.clone();
                             self.settings.accounts.retain(|a| a.id != account.id);
                             self.settings.accounts.push(account);
                             // The account that was just signed in becomes the
@@ -2008,7 +2036,11 @@ impl MuserApp {
                             self.refresh_models();
                             // Show the quota/quota info right away.
                             self.refresh_usage(&account_id);
-                            self.show_toast("로그인 완료", false);
+                            if notice.is_empty() {
+                                self.show_toast("로그인 완료", false);
+                            } else {
+                                self.show_toast("로그인됨 · Google 계정 확인이 필요해요", true);
+                            }
                         }
                     } else {
                         self.show_toast(&message, true);
@@ -5461,6 +5493,17 @@ impl eframe::App for MuserApp {
                                     providers::gemini::login_with_key(&key),
                                 ));
                             });
+                        }
+                        SettingsAction::CheckGemini(id) => {
+                            if let Some(mut account) = self.settings.account(&id).cloned() {
+                                self.settings_tab.login_message =
+                                    "Google 계정 확인 상태를 확인하는 중...".into();
+                                let tx = self.worker_tx.clone();
+                                std::thread::spawn(move || {
+                                    let notice = providers::gemini::check_notice(&mut account);
+                                    let _ = tx.send(WorkerMessage::GeminiNotice(account, notice));
+                                });
+                            }
                         }
                         SettingsAction::Logout(id) => {
                             if let Some(account) = self.settings.account_mut(&id) {

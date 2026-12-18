@@ -169,6 +169,8 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
         model: String::new(),
         api_key: String::new(),
         client: String::new(),
+        notice: String::new(),
+        notice_url: String::new(),
         usage: Default::default(),
     })
 }

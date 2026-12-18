@@ -155,10 +155,15 @@ pub fn start_login(kind: ProviderKind) -> LoginHandle {
         };
         match result {
             Ok(account) => {
+                let message = if account.notice.is_empty() {
+                    format!("{} 로그인 완료", kind.label())
+                } else {
+                    format!("{} 로그인됨 · Google 계정 확인이 필요해요", kind.label())
+                };
                 let _ = tx.send(LoginEvent::Done {
                     kind,
                     ok: true,
-                    message: format!("{} 로그인 완료", kind.label()),
+                    message,
                     account: Some(account),
                 });
             }

@@ -46,6 +46,8 @@ pub enum SettingsAction {
     RefreshUsage(String),
     RefreshModels(String),
     ProbeModels(String),
+    /// Re-check Google's account verification for a Gemini OAuth account.
+    CheckGemini(String),
     CheckUpdate,
     ApplyUpdate,
     PickFolder(bool),
@@ -180,7 +182,7 @@ impl SettingsTabView<'_> {
         common::section_title(
             ui,
             "AI 계정",
-            "브라우저 로그인만으로 연결돼요. 연결하면 사용량과 모델을 고를 수 있어요.",
+            "Google 로그인 또는 무료 AI Studio API 키로 연결해요. 연결하면 사용량과 모델을 고를 수 있어요.",
         );
 
         if self.accounts.is_empty() {
@@ -212,15 +214,39 @@ impl SettingsTabView<'_> {
             }
         });
 
-        // Optional API-key fallback. The primary Gemini path is browser OAuth.
+        // Free AI Studio API key. This is the reliable free path when Google
+        // asks the account for verification or retires the Code Assist login.
         ui.add_space(6.0);
-        egui::CollapsingHeader::new("고급: Gemini API 키로 연결")
-            .default_open(false)
+        let key_should_open = self.accounts.is_empty()
+            || self
+                .accounts
+                .iter()
+                .any(|a| a.kind == "gemini" && !a.notice.is_empty());
+        egui::CollapsingHeader::new("Gemini API 키로 연결 (무료)")
+            .default_open(key_should_open)
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("API 키 없이 위의 'Gemini 로그인' 버튼으로 연결할 수 있습니다.")
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Google 로그인이 '계정 확인 필요'로 막히면 무료 API 키로 바로 쓸 수 있어요. \
+                             AI Studio 키는 결제 없이 무료 한도로 동작합니다.",
+                        )
                         .small()
                         .color(common::muted()),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "1. 아래 '무료 키 발급'을 누르고 Google 계정으로 로그인\n\
+                             2. 'Create API key'를 눌러 키 만들기\n\
+                             3. AIza... 로 시작하는 키를 복사해 아래에 붙여넣기",
+                        )
+                        .small()
+                        .color(common::muted()),
+                    )
+                    .wrap(),
                 );
                 // Full-width key field on its own row.
                 ui.add(
@@ -239,7 +265,7 @@ impl SettingsTabView<'_> {
                     {
                         connect = true;
                     }
-                    if ui.button("키 발급").clicked() {
+                    if ui.button("무료 키 발급").clicked() {
                         let _ = open::that("https://aistudio.google.com/apikey");
                     }
                 });
@@ -291,6 +317,26 @@ impl SettingsTabView<'_> {
                         common::badge(ui, "로그인 필요", common::warn_color());
                     }
                 });
+
+                // Google-side problem: show what to do and the link Google
+                // provides (usually the account verification page).
+                if !account.notice.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&account.notice)
+                                    .small()
+                                    .color(common::warn_color()),
+                            )
+                            .wrap(),
+                        );
+                        if !account.notice_url.is_empty()
+                            && ui.button("계정 확인하기").clicked()
+                        {
+                            let _ = open::that(&account.notice_url);
+                        }
+                    });
+                }
 
                 // Model row.
                 ui.horizontal_wrapped(|ui| {
@@ -383,6 +429,9 @@ impl SettingsTabView<'_> {
                     if logged {
                         if ui.button("사용량").clicked() {
                             actions.push(SettingsAction::RefreshUsage(account.id.clone()));
+                        }
+                        if !account.notice.is_empty() && ui.button("다시 확인").clicked() {
+                            actions.push(SettingsAction::CheckGemini(account.id.clone()));
                         }
                         if ui.button("모델 새로고침").clicked() {
                             actions.push(SettingsAction::RefreshModels(account.id.clone()));

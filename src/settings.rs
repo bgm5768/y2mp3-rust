@@ -52,6 +52,13 @@ pub struct ProviderAccount {
     /// accounts created before client tracking was added.
     #[serde(default)]
     pub client: String,
+    /// Google-side problem with this account (verification needed, free tier
+    /// ended, no Code Assist licence). Empty when everything is fine.
+    #[serde(default)]
+    pub notice: String,
+    /// Link Google provides to clear `notice`, when there is one.
+    #[serde(default)]
+    pub notice_url: String,
     pub usage: ProviderUsage,
 }
 
@@ -290,6 +297,8 @@ mod tests {
                 model: String::new(),
                 api_key: String::new(),
                 client: String::new(),
+                notice: String::new(),
+                notice_url: String::new(),
                 usage: Default::default(),
             });
         }

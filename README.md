@@ -123,6 +123,8 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
   - 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. API 키 없이 동작합니다.
   - Codex·Claude 로그인은 v0.1.6부터 뺐습니다. 예전에 저장된 두 계정은 앱을 켤 때 지워집니다.
   - **로그인한 제공자가 자동으로 사용됩니다** (Gemini 로그인 → Antigravity/Code Assist)
+  - Google이 계정 확인을 요구하면(`Verify your account to continue`) 설정에 **계정 확인하기** 버튼이 나타납니다. 확인을 마친 뒤 **다시 확인**을 누르면 됩니다.
+  - 확인이 끝나지 않아도 **무료 AI Studio API 키**로 바로 쓸 수 있습니다 (결제 없음).
   - 계정별 **사용량 조회**, **모델 선택**, **기본 계정 지정**, **로그아웃**
 
 ### ⬇️ Downloader (변환 + 작업 큐)
@@ -228,6 +230,32 @@ Gemini는 **Google 계정 브라우저 로그인만으로** 연결됩니다. API
 3. 완료되면 표에 `로그인됨` 으로 표시됩니다
 4. 모델은 무료로 쓸 수 있는 Gemini 모델 중에서 고를 수 있고, 고른 모델은 저장됩니다 (기본 **`gemini-3.1-flash-lite`**)
 
+#### Google이 계정 확인을 요구할 때
+
+Google은 자동화된 사용이 감지된 계정에 `Verify your account to continue`
+(`VALIDATION_REQUIRED`) 응답을 보냅니다. 이때 앱은:
+
+- 로그인 직후 Google의 **계정 확인 페이지**를 브라우저로 엽니다
+  (`기기/전화번호 확인` 또는 `셀피 촬영` 중 하나)
+- 설정의 계정 카드에 **계정 확인하기** 버튼과 **다시 확인** 버튼을 보여줍니다
+
+브라우저에서 확인을 마친 뒤 **다시 확인**을 누르면, 앱이 `loadCodeAssist`를
+다시 호출해 무료 프리티어 사용 가능 여부를 새로 확인합니다. 확인이 끝나면
+같은 OAuth 로그인 그대로 Gemini를 쓸 수 있습니다.
+
+> Google이 개인용 Gemini Code Assist 무료 로그인을 일부 클라이언트에서
+> 종료했기 때문에, 계정 확인 후에도 `UNSUPPORTED_CLIENT`가 나올 수 있습니다.
+> 그 경우에도 **무료 AI Studio API 키**로 계속 사용할 수 있습니다.
+
+#### 무료 API 키로 연결 (대체 경로)
+
+1. Settings → AI 계정 → **Gemini API 키로 연결 (무료)**
+2. **무료 키 발급** → AI Studio에서 Google 로그인 → **Create API key**
+3. `AIza...` 키를 복사해 붙여넣고 **API 키로 연결**
+
+API 키는 결제 정보 없이 무료 한도로 동작하고, 앱이 키로 실제 호출 가능한
+무료 모델만 골라 보여줍니다.
+
 동작 방식:
 
 - OAuth 2.0 + PKCE (Desktop 클라이언트, loopback 콜백)
@@ -235,11 +263,16 @@ Gemini는 **Google 계정 브라우저 로그인만으로** 연결됩니다. API
     `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 를 빌드할 때 넣습니다
   - 같은 이름의 환경 변수를 실행할 때 지정하면 직접 만든 Desktop 클라이언트를 쓸 수 있습니다
   - 둘 다 없으면 Google 로그인은 꺼지고 API 키 로그인만 됩니다
-- 토큰은 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` 의
-  `v1internal:generateContent` 로 전송됩니다
-- 요청에 Code Assist 공유 프로젝트 `rising-fact-p41fc` 를 포함해
-  `SUBSCRIPTION_REQUIRED` (#3501) 를 피합니다
-- API 키는 **고급 설정의 선택 사항**으로만 남아 있습니다
+- 토큰은 Antigravity와 같은 `daily-cloudcode-pa.googleapis.com` 의
+  `v1internal:loadCodeAssist` / `v1internal:generateContent` 로 전송됩니다
+  - `loadCodeAssist` 메타데이터는 `{ "ideType": "ANTIGRAVITY" }`
+  - 프로젝트가 없으면 `onboardUser` 로 관리 프로젝트를 만들고,
+    그래도 없으면 Code Assist 공유 프로젝트 `rising-fact-p41fc` 를 씁니다
+- Google이 돌려주는 `VALIDATION_REQUIRED` / `UNSUPPORTED_CLIENT` /
+  `SUBSCRIPTION_REQUIRED` 는 원문 JSON 대신 다음 행동과 함께 보여줍니다
+  - `VALIDATION_REQUIRED` → **계정 확인하기** 링크
+  - `UNSUPPORTED_CLIENT` / `SUBSCRIPTION_REQUIRED` → 무료 API 키 안내
+- API 키는 **무료 대체 경로**로 설정에 있습니다
 
 `gemini-2.0-flash` 는 2026년 6월 서비스 종료되었습니다. Gemini 계정의 모델은
 설정을 불러올 때 항상 `gemini-3.1-flash-lite` 로 맞춰집니다.
