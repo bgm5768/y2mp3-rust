@@ -11,12 +11,92 @@ use super::{AgentStep, AgentStepKind, PlanKind};
 
 /// Mood / situation words: a request with one of these may pick any song.
 const MOOD_WORDS: &[&str] = &[
-    "기분", "분위기", "신나는", "슬픈", "우울", "꿀꿀", "잔잔", "행복", "출근", "퇴근",
-    "공부", "카페", "드라이브", "운동", "새벽", "밤에", "비 오는", "힙한", "감성",
+    "기분", "분위기", "무드", "신나는", "신나", "슬픈", "우울", "꿀꿀", "잔잔", "행복",
+    "출근", "퇴근", "공부", "카페", "드라이브", "운동", "새벽", "밤에", "비 오는", "비오는",
+    "힙한", "감성", "일할", "일하는", "일하면서", "작업", "업무", "집중", "휴식", "쉬는",
+    "편안", "편한", "잠들", "수면", "명상", "산책", "파티", "힐링", "설레",
+    "청량", "몽환", "고요한", "조용한", "로파이", "lofi", "lo-fi", "추천", "듣기 좋은",
+    "듣기좋은", "듣고 싶은 노래", "듣고싶은 노래", "bgm", "study", "workout", "relax", "chill",
+    "sleep music", "rainy", "feel good", "mood", "vibe", "위로가", "위로되는", "위로 받",
+];
+
+/// Words that ask for songs similar to the current one or a named song.
+const SIMILAR_WORDS: &[&str] = &[
+    "유사", "비슷", "같은 느낌", "이런 느낌", "이 느낌", "비슷한 분위기", "연관",
+    "similar", "more like", "like this",
 ];
 
 fn has_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
+}
+
+/// True for mood / situation / recommendation requests such as
+/// "일할 때 듣기 좋은 노래" or "잔잔한 노래 추천".
+pub fn is_mood_request(text: &str) -> bool {
+    has_any(&text.to_lowercase(), MOOD_WORDS)
+}
+
+/// True when the user asks for music similar to the current or a named song.
+pub fn is_similar_request(text: &str) -> bool {
+    has_any(&text.to_lowercase(), SIMILAR_WORDS)
+}
+
+/// True when the request describes a vibe/situation instead of naming a song.
+pub fn is_theme_request(text: &str) -> bool {
+    is_mood_request(text) || is_similar_request(text)
+}
+
+/// The song a "similar songs" request refers to ("멜라와 비슷한 노래" ->
+/// "멜라"). `None` means the current song (or no seed was named).
+pub fn similar_seed(request: &str) -> Option<String> {
+    const CURRENT: &[&str] = &[
+        "이 노래", "이 곡", "이노래", "이곡", "지금", "현재", "듣고 있는", "듣는 중", "방금",
+        "this song", "current", "now playing",
+    ];
+    const MARKERS: &[&str] = &[
+        "와 비슷", "과 비슷", "랑 비슷", "이랑 비슷", "하고 비슷", "와 유사", "과 유사",
+        "랑 유사", "이랑 유사", "하고 유사", "같은 느낌", "같은 노래", "같은 곡",
+        "비슷한 느낌", "비슷한 노래", "비슷한 곡", "비슷한", "유사한", "유사",
+    ];
+    const CONNECTORS: &[&str] = &["그리고", "하고", "이랑", "와", "과", "랑"];
+    // ASCII-only lowercase keeps byte offsets identical to `request`, so the
+    // slice below can never split a multi-byte character.
+    let lower: String = request.chars().map(|c| c.to_ascii_lowercase()).collect();
+    for marker in MARKERS {
+        let Some(pos) = lower.find(marker) else { continue };
+        if pos == 0 {
+            return None;
+        }
+        let mut prefix = request[..pos].trim();
+        for _ in 0..2 {
+            prefix = prefix
+                .trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+            if let Some(head) = CONNECTORS
+                .iter()
+                .find_map(|connector| prefix.strip_suffix(connector))
+            {
+                prefix = head.trim();
+            } else {
+                break;
+            }
+        }
+        let seed = prefix
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .trim();
+        if seed.chars().count() < 2 {
+            return None;
+        }
+        let seed_lower = seed.to_lowercase();
+        if CURRENT.iter().any(|word| {
+            seed_lower == *word
+                || seed_lower.starts_with(word)
+                || seed_lower.ends_with(word)
+        }) {
+            return None;
+        }
+        return Some(seed.to_string());
+    }
+    None
 }
 
 /// Korean number words used with "곡" / "개".
@@ -355,7 +435,7 @@ pub fn local_command(request: &str) -> Option<Vec<AgentStep>> {
 /// Only for moods and "anything from my library", never for a named song.
 pub fn allows_random_pick(request: &str) -> bool {
     let lower = request.to_lowercase();
-    if has_any(&lower, MOOD_WORDS)
+    if is_theme_request(request)
         || has_any(&lower, &["아무", "랜덤", "random", "섞어", "셔플", "전체", "아무거나"])
     {
         return true;
@@ -750,10 +830,40 @@ mod tests {
     #[test]
     fn random_pick_only_for_moods() {
         assert!(allows_random_pick("잔잔한 노래 틀어줘"));
+        assert!(allows_random_pick("일할 때 듣기 좋은 노래"));
+        assert!(allows_random_pick("유사한 노래 틀어줘"));
         assert!(allows_random_pick("내 음악 틀어줘"));
         assert!(allows_random_pick("아무거나 틀어줘"));
         assert!(!allows_random_pick("내 음악에서 밤편지 틀어줘"));
         assert!(!allows_random_pick("Love wins all 틀어줘"));
+        assert!(!allows_random_pick("멜라 틀어줘"));
+    }
+
+    #[test]
+    fn detects_mood_and_similar_requests() {
+        assert!(is_mood_request("일할때 듣기좋은 노래를 틀어줘"));
+        assert!(is_mood_request("일할 때 듣기 좋은 노래"));
+        assert!(is_mood_request("잔잔한 노래 추천해줘"));
+        assert!(!is_mood_request("멜라 틀어줘"));
+        assert!(!is_mood_request("아이유 밤편지"));
+
+        assert!(is_similar_request("유사한 노래 틀어줘"));
+        assert!(is_similar_request("멜라와 비슷한 노래"));
+        assert!(is_theme_request("일할 때 듣기 좋은 노래"));
+        assert!(is_theme_request("유사한 노래 틀어줘"));
+        assert!(!is_theme_request("밤편지 받아줘"));
+    }
+
+    #[test]
+    fn reads_the_similar_song_seed() {
+        assert_eq!(similar_seed("멜라와 비슷한 노래 틀어줘").as_deref(), Some("멜라"));
+        assert_eq!(similar_seed("멜라하고 비슷한 노래").as_deref(), Some("멜라"));
+        assert_eq!(similar_seed("멜라랑 유사한 곡").as_deref(), Some("멜라"));
+        assert_eq!(similar_seed("멜라와 같은 느낌의 노래").as_deref(), Some("멜라"));
+        assert_eq!(similar_seed("유사한 노래 틀어줘"), None);
+        assert_eq!(similar_seed("이 노래와 비슷한 노래"), None);
+        assert_eq!(similar_seed("지금 듣고 있는 노래랑 비슷한 곡"), None);
+        assert_eq!(similar_seed("현재 곡과 비슷한 노래"), None);
     }
 
     #[test]

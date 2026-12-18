@@ -219,6 +219,8 @@ struct RadioSession {
     genre: String,
     mood: String,
     artists: String,
+    /// Song a "similar songs" radio is based on ("멜라"), if any.
+    seed: String,
     prefer_new: bool,
     source: RadioSource,
     /// Normalized names of everything the radio already picked.
@@ -241,7 +243,7 @@ impl RadioSession {
         } else if !step.genre.is_empty() || !step.artists.is_empty() {
             Some(RadioSource::Mixed)
         } else if has_theme {
-            Some(RadioSource::Library)
+            Some(RadioSource::Mixed)
         } else {
             None
         })?;
@@ -249,6 +251,7 @@ impl RadioSession {
             genre: step.genre.clone(),
             mood: step.mood.clone(),
             artists: step.artists.clone(),
+            seed: String::new(),
             prefer_new: step.prefer_new,
             source,
             picked: Vec::new(),
@@ -262,6 +265,9 @@ impl RadioSession {
             if !part.is_empty() {
                 parts.push(part.clone());
             }
+        }
+        if !self.seed.is_empty() && !parts.iter().any(|part| part.contains(&self.seed)) {
+            parts.push(self.seed.clone());
         }
         if self.prefer_new {
             parts.push("새로운 곡".into());
@@ -281,6 +287,12 @@ impl RadioSession {
     /// The request that asks the model for the next songs.
     fn recommend_request(&self, avoid: &[String], count: usize) -> String {
         let mut request = format!("다음 조건에 맞는 노래 {count}곡을 추천해줘.");
+        if !self.seed.is_empty() {
+            request.push_str(&format!(
+                " 기준 곡: {}. 이 곡과 비슷한 느낌의 다른 곡을 추천해줘 (기준 곡 자체는 넣지 마세요).",
+                self.seed
+            ));
+        }
         if !self.genre.is_empty() {
             request.push_str(&format!(" 장르: {}.", self.genre));
         }
@@ -300,6 +312,57 @@ impl RadioSession {
         }
         request
     }
+}
+
+/// The extension-less name used as a similar-song seed from the player.
+fn strip_media_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && ext.len() <= 4
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
+/// Fill a "similar songs" radio with the named song, the current track, or
+/// the last chat topic, in that order, and always look in both places.
+fn prepare_similar_radio(
+    radio: &mut RadioSession,
+    request: &str,
+    now_title: &str,
+    last_topic: &str,
+) {
+    if !providers::precision::is_similar_request(request) {
+        return;
+    }
+    let seed = providers::precision::similar_seed(request)
+        .or_else(|| {
+            let title = strip_media_extension(now_title.trim());
+            if title.is_empty() {
+                None
+            } else {
+                Some(title.to_string())
+            }
+        })
+        .or_else(|| {
+            let topic = last_topic.trim();
+            if topic.is_empty() {
+                None
+            } else {
+                Some(topic.to_string())
+            }
+        });
+    if let Some(seed) = seed {
+        radio.seed = seed.clone();
+        radio.mood = format!("'{seed}'와 비슷한 느낌의 노래");
+    } else if radio.mood.trim().is_empty() {
+        radio.mood = "지금 듣고 있는 노래와 비슷한 느낌의 노래".into();
+    }
+    radio.source = RadioSource::Mixed;
 }
 
 /// Where the song a step names lives.
@@ -399,6 +462,7 @@ fn library_hits(tracks: &[library::Track], request: &str) -> Vec<String> {
 fn wants_play_now(request: &str) -> bool {
     [
         "틀어", "재생", "바꿔", "다른", "바로", "지금", "당장", "넘겨", "스킵", "다음 곡", "켜",
+        "듣기", "듣고", "추천", "비슷", "유사", "잔잔", "신나", "슬픈", "기분", "분위기",
     ]
     .iter()
     .any(|word| request.contains(word))
@@ -506,6 +570,7 @@ fn pick_best_match(
     wanted: &str,
     kind: providers::PlanKind,
 ) -> Option<(String, String)> {
+    let wanted_original = wanted;
     let wanted = normalize_title(wanted);
     // For videos the first result of the query is the best guess.
     if kind == providers::PlanKind::Video {
@@ -530,7 +595,14 @@ fn pick_best_match(
             return Some((title.clone(), url.clone()));
         }
     }
-    None
+    // A concrete song query (e.g. a Korean transliteration like "멜라" whose
+    // YouTube result is "Mela!") may not share any characters with the title.
+    // YouTube already ranked the results for this query, so take the top one.
+    // Mood/theme sentences must never fall back to an unrelated result.
+    if providers::precision::is_theme_request(wanted_original) {
+        return None;
+    }
+    candidates.first().cloned()
 }
 
 /// True when two normalized titles share a fragment of at least two
@@ -2270,9 +2342,12 @@ impl MuserApp {
         }
         // Remember the topic so vague follow-ups ("다운받아서 틀어줘") can
         // still resolve what the user is talking about, even after the chat
-        // scrolls past the original request.
+        // scrolls past the original request. A mood/similar description is
+        // not a song title, so it must not overwrite the remembered topic.
         let title = providers::extract_title(prompt);
-        if !title.is_empty() {
+        if let Some(seed) = providers::precision::similar_seed(prompt) {
+            self.ai_tab.last_topic = seed;
+        } else if !providers::precision::is_theme_request(prompt) && !title.is_empty() {
             self.ai_tab.last_topic = title;
         }
         if !prompt.trim().is_empty()
@@ -2504,7 +2579,13 @@ impl MuserApp {
                 }
                 providers::AgentStepKind::AutoDj => {
                     self.player_tab.auto_dj = step.enabled;
-                    let next = if step.enabled { RadioSession::from_step(step) } else { None };
+                    let mut next = if step.enabled { RadioSession::from_step(step) } else { None };
+                    if let Some(radio) = next.as_mut() {
+                        let request = self.ai_tab.last_prompt.clone();
+                        let now_title = self.player.display_title();
+                        let last_topic = self.ai_tab.last_topic.clone();
+                        prepare_similar_radio(radio, &request, &now_title, &last_topic);
+                    }
                     let same = match (&self.radio, &next) {
                         (Some(old), Some(new)) => old.describe() == new.describe(),
                         (None, None) => true,
@@ -3500,6 +3581,9 @@ impl MuserApp {
             })
             .collect();
         avoid.extend(self.radio_labels.iter().rev().take(20).cloned());
+        if !radio.seed.is_empty() {
+            avoid.push(radio.seed.clone());
+        }
         if radio.prefer_new {
             // "새로운 곡": nothing the user already owns.
             avoid.extend(
@@ -4035,8 +4119,8 @@ impl MuserApp {
 mod tests {
     use super::{blocked_recent_paths, remember_recent_play};
     use super::{
-        context_item, empty_play_title, find_local_or_downloading, match_library_track, EmptyPlay,
-        Resolved,
+        context_item, empty_play_title, find_local_or_downloading, match_library_track,
+        pick_best_match, prepare_similar_radio, EmptyPlay, Resolved,
     };
     use std::collections::HashMap;
 
@@ -4098,6 +4182,47 @@ mod tests {
         let radio = RadioSession::from_step(&dj_step("J-POP", true, "library")).unwrap();
         assert_eq!(radio.source, RadioSource::Library);
         assert!(!radio.fetches_new_songs());
+    }
+
+    #[test]
+    fn pick_best_match_accepts_a_transliterated_song_but_not_a_mood_sentence() {
+        let candidates = vec![(
+            "나도 너의 히어로가 되고 싶어🦸: 녹황색사회(Ryoku Shaka) - Mela! [가사/해석/발음]"
+                .to_string(),
+            "https://youtu.be/mela".to_string(),
+        )];
+        let picked = pick_best_match(&candidates, "멜라", crate::providers::PlanKind::Music)
+            .expect("Mela! is the top result for 멜라");
+        assert_eq!(picked.1, "https://youtu.be/mela");
+        assert!(pick_best_match(
+            &candidates,
+            "일할 때 듣기 좋은 노래",
+            crate::providers::PlanKind::Music
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn similar_radio_uses_named_song_then_current_track_then_topic() {
+        use super::{RadioSession, RadioSource};
+        let mut radio = RadioSession::from_step(&dj_step("", false, "library")).unwrap();
+        prepare_similar_radio(&mut radio, "멜라와 비슷한 노래 틀어줘", "다른 곡.mp3", "이전 주제");
+        assert_eq!(radio.seed, "멜라");
+        assert!(radio.mood.contains("멜라"));
+        assert_eq!(radio.source, RadioSource::Mixed);
+        assert!(radio.fetches_new_songs());
+
+        let mut radio = RadioSession::from_step(&dj_step("", false, "library")).unwrap();
+        prepare_similar_radio(&mut radio, "유사한 노래 틀어줘", "Leina - 선잠.mp3", "이전 주제");
+        assert_eq!(radio.seed, "Leina - 선잠");
+        let request = radio.recommend_request(&[], 3);
+        assert!(request.contains("기준 곡: Leina - 선잠"));
+        assert!(radio.describe().contains("Leina - 선잠"));
+
+        let mut radio = RadioSession::from_step(&dj_step("", false, "library")).unwrap();
+        prepare_similar_radio(&mut radio, "유사한 노래 틀어줘", "", "멜라");
+        assert_eq!(radio.seed, "멜라");
+        assert_eq!(radio.source, RadioSource::Mixed);
     }
 
     #[test]

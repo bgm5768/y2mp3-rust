@@ -820,9 +820,11 @@ pub fn plan_items(
          - 노래/곡 요청이면 type을 \"music\", 영상(MV, 브이log, 동영상, 영상) 요청이면 \"video\"로 정하세요.\n\
          - 같은 곡이나 같은 영상을 두 번 넣지 마세요.\n\
          - 실제로 존재하는 제목과 가수(영상은 채널명)를 쓰세요.\n\
-          - 검색어(query)에는 사용자가 말한 이름과 단어를 그대로 사용하세요. '레이나'를 '박정현'으로 바꾸는 등 임의로 해석/번역하지 마세요.\n\
+         - 요청이 특정 곡이 아니라 분위기/상황/비슷한 곡 추천이면(예: \"일할 때 듣기 좋은 노래\", \"'멜라'와 비슷한 느낌\"), 그 분위기에 실제로 어울리는 개별 곡을 제목·가수와 함께 고르세요. 요청 문장 전체를 검색어로 쓰지 마세요.\n\
+         - 추천 요청에서는 \"노래 모음\", \"플레이리스트\", \"BGM\", \"2시간\" 같은 포괄적 영상이 아니라 실제 개별 곡의 정확한 제목과 가수를 쓰고, query는 \"가수 제목\"으로 만드세요.\n\
+         - 특정 곡 이름이나 가수를 말했다면 검색어(query)에 그 표기를 그대로 사용하세요. '레이나'를 '박정현'으로 바꾸는 등 임의로 해석/번역하지 마세요.\n\
          - 외국 곡은 한국어로 번역하지 말고 원어(현지어) 제목과 가수를 쓰세요. 예: hide의 일본곡은 '핑크 스파이더'가 아니라 'Pink Spider'로 적으세요.\n\
-          - 라이브러리에 없는 곡은 YouTube에서 검색하세요. 리액션/반응/뉴스 영상은 제외하세요.\n\
+         - 라이브러리에 없는 곡은 YouTube에서 검색하세요. 리액션/반응/뉴스 영상은 제외하세요.\n\
          - 검색에 쓸 검색어(query)를 함께 적어주세요.\n\
          - 반드시 소수점 없이 JSON만 출력하세요:\n\
          {{\"items\":[{{\"query\":\"검색어\",\"title\":\"제목\",\"artist\":\"가수 또는 채널\",\"type\":\"music\"}}]}}"
@@ -1122,8 +1124,15 @@ pub fn plan_agent(
 1. "받아줘 / 다운받아 / 저장해" 는 반드시 search_youtube 다음에 download까지 하세요. 검색만 하고 끝내면 안 됩니다.
 2. "받고 틀어줘" 는 search_youtube -> download 에 "autoplay": true 를 넣으세요. 다운로드가 끝나면 앱이 자동 재생합니다.
 3. "틀어줘 / 재생해" 는 play 입니다. 라이브러리에 없으면 play의 query만 넣으세요. 앱이 검색->다운로드->재생을 처리합니다.
+   특정 곡 제목은 사용자가 쓴 표기 그대로(한국어/외국어/음차 포함) play의 query에 넣으세요. 예) "멜라 틀어줘" -> {{"type":"play","query":"멜라"}}
 4. "라이브러리 / 내 음악 / 가지고 있는 곡" 이면 search_library -> play (from 사용).
-5. "기분 / 분위기" 요청은 search_library에 분위기 문장을 넣고 play + auto_dj on (mood에 분위기).
+5. 기분·분위기·상황·추천 요청(예: "일할 때 듣기 좋은 노래", "잔잔한 노래 추천")은 auto_dj만 켜세요.
+   auto_dj의 mood에 요청 내용을 적고 source는 "mixed"로 하세요 (사용자가 "내 음악/라이브러리"라고 했을 때만 "library").
+   문장 전체를 search_youtube/search_library/play/download의 query로 넣지 마세요. 실제 곡은 앱이 AI 추천으로 고릅니다.
+   예) "일할 때 듣기 좋은 노래" -> [{{"type":"auto_dj","enabled":true,"mood":"일할 때 듣기 좋은 노래","source":"mixed"}}]
+   "유사한 노래 / 비슷한 노래 틀어줘"처럼 지금 곡이나 지명한 곡과 비슷한 곡을 원하면 auto_dj만 켜세요.
+   지명한 곡이 있으면 mood에 "'그 곡'와 비슷한 느낌의 노래"처럼 적고, 없으면 mood를 비워두세요 (앱이 현재 곡/최근 주제로 채웁니다). source는 "mixed"입니다.
+   예) "유사한 노래 틀어줘" -> [{{"type":"auto_dj","enabled":true,"mood":"","source":"mixed"}}]
 6. "계속 / 자동 재생 / 자동 추천 / 알아서" 는 auto_dj on. 장르·분위기·가수 조건은 auto_dj의 genre/mood/artists에 넣으세요.
    이때 문장 전체를 검색어로 쓰는 search/play/download 단계는 만들지 마세요. 첫 곡은 앱이 직접 고릅니다.
    예) "JPOP 위주로 계속 새로운 노래 찾아서 틀어줘" -> [{{"type":"auto_dj","enabled":true,"genre":"J-POP","prefer_new":true,"source":"youtube"}}]
@@ -1190,6 +1199,70 @@ G. 무엇을 원하는지 정말 알 수 없을 때만 actions를 비우고 repl
     Ok((steps, reply, usage, model))
 }
 
+fn compact_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// A query that only repeats the mood / recommendation request ("일할 때
+/// 듣기 좋은 노래") instead of naming a concrete song.
+fn looks_like_theme_query(
+    query: &str,
+    request: &str,
+    title: &str,
+    similar: bool,
+    seed: Option<&str>,
+) -> bool {
+    let q = compact_text(query);
+    if q.is_empty() {
+        return false;
+    }
+    let r = compact_text(request);
+    let t = compact_text(title);
+    if similar {
+        if let Some(seed) = seed {
+            if compact_text(seed) == q {
+                return true;
+            }
+        }
+        if precision::is_similar_request(query) {
+            return true;
+        }
+    }
+    let generic = [
+        "듣기", "듣고", "추천", "분위기", "기분", "노래", "음악", "곡", "플레이리스트",
+        "playlist", "music", "song", "bgm", "어울리는", "잘어울", "때",
+    ];
+    let has_generic = generic.iter().any(|word| q.contains(word));
+    if q == r || (!t.is_empty() && q == t) {
+        return has_generic || similar;
+    }
+    if precision::is_theme_request(query)
+        && (r.contains(&q) || q.contains(&r))
+        && (has_generic || q.chars().count() <= 6)
+    {
+        return true;
+    }
+    has_generic && q.chars().count() >= 4 && r.contains(&q)
+}
+
+fn ensure_auto_dj(steps: &mut Vec<AgentStep>) {
+    if let Some(step) = steps
+        .iter_mut()
+        .find(|step| step.kind == AgentStepKind::AutoDj)
+    {
+        step.enabled = true;
+        return;
+    }
+    steps.push(AgentStep {
+        kind: AgentStepKind::AutoDj,
+        enabled: true,
+        ..Default::default()
+    });
+}
+
 /// Safety net: make sure a request always turns into a real action.
 ///
 /// Models sometimes answer "I'll look for it" and only emit a search step.
@@ -1232,7 +1305,8 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             "mp4",
         ]);
     let wants_play = has(&[
-        "틀어", "재생", "플레이", "들려", "play", "노래", "음악",
+        "틀어", "재생", "플레이", "들려", "play", "노래", "음악", "music", "song", "듣기",
+        "듣고", "추천",
     ]);
     // An explicit play command ("틀어줘") as opposed to just mentioning a song.
     let looks_like_question = has(&["?", "뭐", "누구", "어떻", "알려", "언제", "왜", "무슨"]);
@@ -1272,11 +1346,10 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         "보관",
     ]);
     let wants_queue = has(&["큐", "queue", "재생목록", "플레이리스트", "playlist"]);
-    let mood = has(&[
-        "기분", "분위기", "신나는", "슬픈", "우울", "꿀꿀", "잔잔", "행복", "출근",
-        "퇴근", "공부", "카페", "드라이브", "운동", "새벽", "밤에", "비 오는", "힙한",
-        "감성",
-    ]);
+    let similar = precision::is_similar_request(request);
+    let mood = precision::is_mood_request(request);
+    let theme = mood || similar;
+    let seed = precision::similar_seed(request);
 
     let title = extract_title(request);
 
@@ -1288,6 +1361,86 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 .iter()
                 .any(|step| step.kind == AgentStepKind::AutoDj && step.enabled));
 
+    // A mood / "similar songs" request describes a vibe, not a song title.
+    // Drop steps that search for the sentence itself; a concrete named-song
+    // play (and a model-provided library search) is kept.
+    if theme && !wants_download {
+        let request_owned = request.to_string();
+        let title_owned = title.clone();
+        let seed_owned = seed.clone();
+        let mut dropped_ids: Vec<String> = Vec::new();
+        steps.retain(|step| {
+            let raw_theme = matches!(
+                step.kind,
+                AgentStepKind::SearchYoutube | AgentStepKind::Play | AgentStepKind::Download
+            ) && {
+                let query = step.query.trim();
+                !query.is_empty()
+                    && looks_like_theme_query(
+                        query,
+                        &request_owned,
+                        &title_owned,
+                        similar,
+                        seed_owned.as_deref(),
+                    )
+            };
+            if raw_theme {
+                if !step.id.is_empty() {
+                    dropped_ids.push(step.id.clone());
+                }
+                return false;
+            }
+            if !step.from.is_empty()
+                && dropped_ids.contains(&step.from)
+                && matches!(
+                    step.kind,
+                    AgentStepKind::Play | AgentStepKind::Download | AgentStepKind::QueueAdd
+                )
+            {
+                let query = step.query.trim();
+                if query.is_empty()
+                    || looks_like_theme_query(
+                        query,
+                        &request_owned,
+                        &title_owned,
+                        similar,
+                        seed_owned.as_deref(),
+                    )
+                {
+                    return false;
+                }
+            }
+            true
+        });
+
+        // Dropping a raw search can leave a Play/Download that only pointed at
+        // it (no query, no path, no surviving search). Remove those too.
+        if !dropped_ids.is_empty() {
+            let search_ids: Vec<String> = steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step.kind,
+                        AgentStepKind::SearchYoutube | AgentStepKind::SearchLibrary
+                    )
+                })
+                .map(|step| step.id.clone())
+                .collect();
+            steps.retain(|step| {
+                if !matches!(
+                    step.kind,
+                    AgentStepKind::Play | AgentStepKind::Download | AgentStepKind::QueueAdd
+                ) {
+                    return true;
+                }
+                let has_query = !step.query.trim().is_empty();
+                let has_path = !step.path.trim().is_empty();
+                let has_source = !step.from.is_empty() && search_ids.contains(&step.from);
+                has_query || has_path || has_source
+            });
+        }
+    }
+
     // A new song request must not stop at a library search.
     if wants_download && !wants_library {
         steps.retain(|step| step.kind != AgentStepKind::SearchLibrary);
@@ -1297,7 +1450,7 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
     // random library match.
     if wants_play
         && !wants_library
-        && !mood
+        && !theme
         && !title.is_empty()
     {
         steps.retain(|step| match step.kind {
@@ -1389,8 +1542,8 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
         }
     } else if wants_play
         // Radio picks its own songs; only a mood / library request still
-        // starts from a library search ("기분 꿀꿀한데 ... 계속 틀어줘").
-        && (!radio_on || mood || wants_library)
+        // starts from a library search when the model already planned one.
+        && (!radio_on || theme || wants_library)
         && (wants_play_verb
             || (!looks_like_question && !looks_like_greeting && !looks_like_control))
         && !(wants_tidy && !wants_play_verb)
@@ -1402,7 +1555,11 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
             if let Some(download) = steps.iter_mut().find(|step| step.kind == AgentStepKind::Download) {
                 download.autoplay = wants_play_verb;
             }
-        } else if mood || wants_library {
+        } else if theme && !steps.iter().any(|step| step.kind == AgentStepKind::SearchLibrary) {
+            // A mood / similar request is radio, not a literal search for
+            // the sentence or a random library pick.
+            ensure_auto_dj(steps);
+        } else if theme || wants_library {
             // Reuse a search the model already planned instead of searching
             // the full sentence a second time.
             let next_id = format!("r{}", steps.len() + 1);
@@ -1582,12 +1739,17 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
                 | AgentStepKind::Queue
         )
     });
-    if radio_on {
-        tune_radio(request, &title, mood || wants_library, steps);
+    let final_radio = !download_negated
+        && (wants_auto
+            || steps
+                .iter()
+                .any(|step| step.kind == AgentStepKind::AutoDj && step.enabled));
+    if final_radio {
+        tune_radio(request, &title, wants_library, steps);
     }
 
     if !has_action
-        && !radio_on
+        && !final_radio
         && !wants_download
         && !wants_play
         && !wants_auto
@@ -1621,7 +1783,7 @@ fn tune_radio(request: &str, title: &str, keep_library: bool, steps: &mut Vec<Ag
         // name a song ("JPOP 위주로 계속 새로운 노래").
         const DESCRIBES_RADIO: &[&str] = &[
             "위주", "계속", "새로운", "자동", "추천", "알아서", "듣고싶", "듣고 싶", "라디오",
-            "아무거나", "장르",
+            "아무거나", "장르", "듣기", "노래", "음악", "비슷", "유사", "분위기",
         ];
         !q.is_empty()
             && (q == t || q == r || DESCRIBES_RADIO.iter().any(|word| query.contains(word)))
@@ -1643,19 +1805,36 @@ fn tune_radio(request: &str, title: &str, keep_library: bool, steps: &mut Vec<Ag
     steps.retain(|step| step.from.is_empty() || !dropped.contains(&step.from));
 
     let hints = radio_hints(request);
-    let has_dj = steps.iter().any(|step| step.kind == AgentStepKind::AutoDj);
-    if !has_dj {
-        steps.push(AgentStep {
-            kind: AgentStepKind::AutoDj,
-            enabled: true,
-            ..Default::default()
-        });
-    }
+    let theme = precision::is_theme_request(request);
+    let similar = precision::is_similar_request(request);
+    let seed = precision::similar_seed(request);
+    let theme_mood = if similar {
+        match &seed {
+            Some(seed) => format!("'{seed}'와 비슷한 느낌의 노래"),
+            None => "듣고 있는 노래와 비슷한 느낌의 노래".to_string(),
+        }
+    } else if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        request.trim().to_string()
+    };
+
+    ensure_auto_dj(steps);
     for step in steps.iter_mut().filter(|step| step.kind == AgentStepKind::AutoDj && step.enabled) {
         if step.genre.is_empty() {
             step.genre = hints.genre.clone();
         }
         step.prefer_new |= hints.prefer_new;
+        if theme {
+            if step.mood.trim().is_empty() {
+                step.mood = theme_mood.clone();
+            }
+            if similar || !keep_library {
+                step.source = "mixed".to_string();
+            } else {
+                step.source = "library".to_string();
+            }
+        }
     }
 }
 
@@ -2184,18 +2363,132 @@ mod tests {
     }
 
     #[test]
-    fn fallback_builds_a_mood_queue() {
+    fn fallback_routes_a_mood_request_to_auto_dj() {
         let mut steps = Vec::new();
         apply_intent_fallback(
             "기분 꿀꿀한데 신나는 노래 틀어줘 그리고 자동 추천으로 계속 틀어줘",
             &mut steps,
         );
 
-        assert!(steps.iter().any(|step| step.kind == AgentStepKind::SearchLibrary));
-        assert!(steps.iter().any(|step| step.kind == AgentStepKind::Play));
-        assert!(steps
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::SearchLibrary));
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play));
+        let dj = steps
             .iter()
-            .any(|step| step.kind == AgentStepKind::AutoDj && step.enabled));
+            .find(|step| step.kind == AgentStepKind::AutoDj && step.enabled)
+            .expect("auto_dj step");
+        assert_eq!(dj.source, "mixed");
+        assert!(!dj.mood.is_empty());
+    }
+
+    #[test]
+    fn fallback_replaces_a_raw_mood_play_with_auto_dj() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::Play,
+            query: "일할 때 듣기 좋은 노래".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("일할 때 듣기 좋은 노래 틀어줘", &mut steps);
+
+        assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play), "{steps:?}");
+        let dj = steps
+            .iter()
+            .find(|step| step.kind == AgentStepKind::AutoDj && step.enabled)
+            .expect("auto_dj step");
+        assert_eq!(dj.source, "mixed");
+        assert!(dj.mood.contains("일할"));
+
+        // A raw search + download for the sentence is replaced too.
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "일할 때 듣기 좋은 노래".into(),
+                id: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                from: "r1".into(),
+                autoplay: true,
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback("일할 때 듣기 좋은 노래 틀어줘", &mut steps);
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.kind == AgentStepKind::AutoDj),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_overrides_the_model_library_source_for_moods() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::AutoDj,
+            enabled: true,
+            mood: "일할 때".into(),
+            source: "library".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("일할 때 듣기 좋은 노래", &mut steps);
+
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let dj = &steps[0];
+        assert_eq!(dj.kind, AgentStepKind::AutoDj);
+        assert_eq!(dj.source, "mixed");
+        assert_eq!(dj.mood, "일할 때");
+
+        // "내 음악에서만" keeps the library radio.
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::AutoDj,
+            enabled: true,
+            mood: "잔잔한".into(),
+            source: "mixed".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("내 음악에서 잔잔한 노래 틀어줘", &mut steps);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].source, "library");
+    }
+
+    #[test]
+    fn fallback_seeds_a_similar_song_request() {
+        let request = "멜라와 비슷한 노래 틀어줘";
+        for initial in [
+            vec![AgentStep {
+                kind: AgentStepKind::Play,
+                query: "멜라".into(),
+                ..Default::default()
+            }],
+            vec![AgentStep {
+                kind: AgentStepKind::AutoDj,
+                enabled: true,
+                ..Default::default()
+            }],
+        ] {
+            let mut steps = initial;
+            apply_intent_fallback(request, &mut steps);
+            assert!(!steps.iter().any(|step| step.kind == AgentStepKind::Play), "{steps:?}");
+            let dj = steps
+                .iter()
+                .find(|step| step.kind == AgentStepKind::AutoDj && step.enabled)
+                .expect("auto_dj step");
+            assert_eq!(dj.source, "mixed");
+            assert!(dj.mood.contains("멜라"), "{dj:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_keeps_a_named_song_play() {
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::Play,
+            query: "멜라".into(),
+            ..Default::default()
+        }];
+        apply_intent_fallback("멜라 틀어줘", &mut steps);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].kind, AgentStepKind::Play);
+        assert_eq!(steps[0].query, "멜라");
     }
 
     #[test]
