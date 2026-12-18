@@ -122,7 +122,7 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 - AI 계정: **Gemini**
   - 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. API 키 없이 동작합니다.
   - Codex·Claude 로그인은 v0.1.6부터 뺐습니다. 예전에 저장된 두 계정은 앱을 켤 때 지워집니다.
-  - **로그인한 제공자가 자동으로 사용됩니다** (Gemini 로그인 → Antigravity/Code Assist)
+  - **로그인한 제공자가 자동으로 사용됩니다** (Gemini 로그인 → Gemini Google 로그인)
   - Google이 계정 확인을 요구하면(`Verify your account to continue`) 설정에 **계정 확인하기** 버튼이 나타납니다. 확인을 마친 뒤 **다시 확인**을 누르면 됩니다.
   - 확인이 끝나지 않아도 **무료 AI Studio API 키**로 바로 쓸 수 있습니다 (결제 없음).
   - 계정별 **사용량 조회**, **모델 선택**, **기본 계정 지정**, **로그아웃**
@@ -218,7 +218,7 @@ cargo run --release
 지정되고 AI DJ(채팅)가 그 계정을 그대로 사용합니다.
 
 - Codex(ChatGPT) 로그인 → Codex 응답 API 로 자동 접근
-- Gemini 로그인 → Antigravity / Code Assist 로 자동 접근
+- Gemini 로그인 → Gemini (Google 로그인) 으로 자동 접근
 - Claude 로그인 → Claude 응답 API 로 자동 접근
 
 ### Gemini 연결 (브라우저 로그인, API 키 불필요)
@@ -243,8 +243,8 @@ Google은 자동화된 사용이 감지된 계정에 `Verify your account to con
 다시 호출해 무료 프리티어 사용 가능 여부를 새로 확인합니다. 확인이 끝나면
 같은 OAuth 로그인 그대로 Gemini를 쓸 수 있습니다.
 
-> Google이 개인용 Gemini Code Assist 무료 로그인을 일부 클라이언트에서
-> 종료했기 때문에, 계정 확인 후에도 `UNSUPPORTED_CLIENT`가 나올 수 있습니다.
+> Google이 일부 클라이언트의 무료 Gemini Google 로그인을 종료했기 때문에,
+> 계정 확인 후에도 `UNSUPPORTED_CLIENT`가 나올 수 있습니다.
 > 그 경우에도 **무료 AI Studio API 키**로 계속 사용할 수 있습니다.
 
 #### 무료 API 키로 연결 (대체 경로)
@@ -263,11 +263,14 @@ API 키는 결제 정보 없이 무료 한도로 동작하고, 앱이 키로 실
     `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET` 를 빌드할 때 넣습니다
   - 같은 이름의 환경 변수를 실행할 때 지정하면 직접 만든 Desktop 클라이언트를 쓸 수 있습니다
   - 둘 다 없으면 Google 로그인은 꺼지고 API 키 로그인만 됩니다
-- 토큰은 Antigravity와 같은 `daily-cloudcode-pa.googleapis.com` 의
-  `v1internal:loadCodeAssist` / `v1internal:generateContent` 로 전송됩니다
-  - `loadCodeAssist` 메타데이터는 `{ "ideType": "ANTIGRAVITY" }`
+- 토큰은 Google의 무료 Gemini OAuth 게이트웨이인
+  `daily-cloudcode-pa.googleapis.com` 의 `v1internal:loadCodeAssist` /
+  `v1internal:generateContent` 로 전송됩니다
+  - Google이 무료 개인 계정 OAuth를 Antigravity 클라이언트에만 허용하므로
+    요청 메타데이터는 `{ "ideType": "ANTIGRAVITY" }` 를 씁니다 (화면에는
+    `Gemini (Google 로그인)` 으로 표시)
   - 프로젝트가 없으면 `onboardUser` 로 관리 프로젝트를 만들고,
-    그래도 없으면 Code Assist 공유 프로젝트 `rising-fact-p41fc` 를 씁니다
+    그래도 없으면 공유 프로젝트 `rising-fact-p41fc` 를 씁니다
 - Google이 돌려주는 `VALIDATION_REQUIRED` / `UNSUPPORTED_CLIENT` /
   `SUBSCRIPTION_REQUIRED` 는 원문 JSON 대신 다음 행동과 함께 보여줍니다
   - `VALIDATION_REQUIRED` → **계정 확인하기** 링크
@@ -292,8 +295,8 @@ API 키는 결제 정보 없이 무료 한도로 동작하고, 앱이 키로 실
 | Gemini | 무료 모델 중 선택 (기본 `gemini-3.1-flash-lite`) |
 | Claude | `GET https://api.anthropic.com/v1/models` |
 
-Gemini OAuth 토큰은 모델 목록 API 대신 Code Assist의 고정 모델
-(`gemini-3.1-flash-lite`)을 사용합니다.
+Gemini OAuth 토큰은 모델 목록 API 대신 앱에 내장된 무료 모델 목록
+(`gemini-3.1-flash-lite` 등)을 사용합니다.
 
 Settings 화면의 계정 행에서:
 
@@ -310,7 +313,7 @@ API 목록 순서대로 자동 폴백합니다.
 | --- | --- |
 | Codex (ChatGPT) | 구독 **사용률 %** (5시간 창 / 주간 창) · 초기화까지 남은 시간 · 요청당 토큰 |
 | Claude | 분당 토큰/요청 한도 **사용률 %** (1분마다 초기화) · 요청당 토큰 |
-| Gemini | 요청당 입력·출력 토큰 (Code Assist 프로젝트) |
+| Gemini | 요청당 입력·출력 토큰 (로그인한 프로젝트 기준) |
 
 Codex 는 플랜에 따라 `gpt-5-codex` 를 쓸 수 없는 경우가 있어서, 요청이 거부되면
 `gpt-5` → `gpt-5-mini` → `codex-mini-latest` 순으로 자동 폴백하고,
@@ -373,7 +376,7 @@ muser/
     ├── providers/
     │   ├── mod.rs           # 제공자 공통 타입 (chat / pick_song / usage)
     │   ├── oauth.rs         # OAuth 2.0 + PKCE, loopback 콜백 서버
-    │   ├── gemini.rs        # Google OAuth + Code Assist (API 키 폴백)
+    │   ├── gemini.rs        # Google OAuth + Gemini 무료 경로 (API 키 폴백)
     │   ├── codex.rs         # ChatGPT/Codex OAuth + Responses API
     │   └── claude.rs        # Anthropic OAuth + Messages API
     └── ui/

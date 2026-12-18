@@ -580,11 +580,11 @@ fn code_assist_error_text(status: u16, body: &str) -> String {
              브라우저 확인을 요구하고 있어요. 아래 링크에서 확인을 마친 뒤 다시 로그인해 주세요."
         }
         "UNSUPPORTED_CLIENT" => {
-            "Google이 개인용 Gemini Code Assist 무료 로그인을 더 이상 지원하지 않습니다. \
+            "Google이 이 앱의 무료 Gemini Google 로그인을 더 이상 허용하지 않습니다. \
              무료 AI Studio API 키로 연결하면 계속 사용할 수 있어요."
         }
         "SUBSCRIPTION_REQUIRED" => {
-            "이 Google 계정에는 Gemini Code Assist 라이선스가 없습니다. \
+            "이 Google 계정에는 Gemini 무료 사용 권한이 없습니다. \
              무료 AI Studio API 키로 연결하거나 Google Cloud 프로젝트가 연결된 계정으로 \
              다시 로그인해 주세요."
         }
@@ -706,22 +706,27 @@ fn load_code_assist_info(
         return None;
     };
 
+    let raw_tier = value
+        .get("currentTier")
+        .and_then(|tier| tier.get("name"))
+        .and_then(|name| name.as_str())
+        .or_else(|| {
+            value
+                .get("allowedTiers")
+                .and_then(|tiers| tiers.as_array())
+                .and_then(|tiers| tiers.first())
+                .and_then(|tier| tier.get("name"))
+                .and_then(|name| name.as_str())
+        });
+    // Google's entitlement response calls the free consumer tier
+    // "Antigravity". Show the product the user actually signed in for.
+    let tier = match raw_tier {
+        Some(name) if !name.to_ascii_lowercase().contains("antigravity") => name.to_string(),
+        _ => "Gemini (Google 로그인)".to_string(),
+    };
     let mut info = CodeAssistInfo {
         project: project_from_value(&value).unwrap_or_default(),
-        tier: value
-            .get("currentTier")
-            .and_then(|tier| tier.get("name"))
-            .and_then(|name| name.as_str())
-            .or_else(|| {
-                value
-                    .get("allowedTiers")
-                    .and_then(|tiers| tiers.as_array())
-                    .and_then(|tiers| tiers.first())
-                    .and_then(|tier| tier.get("name"))
-                    .and_then(|name| name.as_str())
-            })
-            .unwrap_or("Gemini Code Assist")
-            .to_string(),
+        tier,
         notice: String::new(),
         notice_url: String::new(),
     };
@@ -809,7 +814,7 @@ fn chat_via_code_assist(
     prompt: &str,
 ) -> Result<ChatResponse, String> {
     let info = load_code_assist_info(http, &account.access_token)
-        .ok_or_else(|| "Code Assist 프로젝트 조회에 실패했습니다.".to_string())?;
+        .ok_or_else(|| "Gemini 로그인 정보를 확인하지 못했습니다.".to_string())?;
 
     if !info.notice.is_empty() {
         let mut text = format!("Gemini를 사용할 수 없어요. {}", info.notice);
@@ -952,7 +957,7 @@ pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
 
     let http = client()?;
     let info = load_code_assist_info(&http, &account.access_token)
-        .ok_or_else(|| "Code Assist 사용량을 조회하지 못했습니다.".to_string())?;
+        .ok_or_else(|| "Gemini 사용량을 조회하지 못했습니다.".to_string())?;
     if !info.notice.is_empty() {
         let plan = if info.notice_url.is_empty() {
             "Gemini 사용 불가"

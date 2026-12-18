@@ -2028,7 +2028,7 @@ impl MuserApp {
                             // The account that was just signed in becomes the
                             // active one, so the AI downloader talks to it
                             // right away (Codex login -> Codex, Gemini login
-                            // -> Gemini/Antigravity).
+                            // -> Gemini Google login).
                             self.settings.default_account_id = account_id.clone();
                             self.ai_tab.selected_account = account_id.clone();
                             self.ai_tab.selected_model.clear();
@@ -5306,7 +5306,7 @@ impl eframe::App for MuserApp {
                     .settings
                     .account(&self.ai_tab.selected_account)
                     .map(|account| match account.kind.as_str() {
-                        "gemini" => "Gemini (Antigravity)".to_string(),
+                        "gemini" => "Gemini (Google 로그인)".to_string(),
                         other => other.to_string(),
                     })
                     .unwrap_or_default();

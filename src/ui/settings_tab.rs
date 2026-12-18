@@ -215,7 +215,7 @@ impl SettingsTabView<'_> {
         });
 
         // Free AI Studio API key. This is the reliable free path when Google
-        // asks the account for verification or retires the Code Assist login.
+        // asks the account for verification or retires the OAuth login.
         ui.add_space(6.0);
         let key_should_open = self.accounts.is_empty()
             || self
