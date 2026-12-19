@@ -1101,7 +1101,7 @@ pub fn plan_agent(
     }
 
     let prompt = format!(
-        r#"당신은 이 음악 플레이어의 살아있는 DJ입니다. 사용자의 말을 듣고 아래 도구를 골라 JSON으로만 답하세요.
+        r#"당신은 이 음악 플레이어의 살아있는 DJ입니다. 사용자의 말을 이해하고 아래 도구를 자유롭게 조합해 실행한 뒤 JSON으로만 답하세요.
 
 사용자 요청: "{request}"
 라이브러리: {library_summary}
@@ -1127,9 +1127,11 @@ pub fn plan_agent(
 - tidy:           {{"type":"tidy"}}
 - queue_build:    {{"type":"queue_build"}}
 - generate_music: {{"type":"generate_music","query":"스타일·악기·분위기 설명","lyrics":"","title":"","seconds":30,"autoplay":false}}
-                  ("노래 만들어줘/작곡해줘"처럼 새로운 곡의 창작 요청에만 사용. 검색·다운로드가 아님.
-                   query에는 곡 제목이 아니라 스타일 설명을 넣고, 가사가 있으면 lyrics, 제목이 있으면 title,
-                   길이는 seconds(초), "틀어줘/들려줘"면 autoplay:true)
+                  ("노래 만들어줘/작곡해줘"처럼 새로운 곡의 창작 요청에만 사용. 검색·다운로드·재생이 아님.
+                   "○○ 같은 / ○○ 스타일 / ○○가 부른 듯한"은 기존 곡을 찾는 게 아니라 query에 그 분위기를 적으세요.
+                   "가사도 알아서 써서 넣어줘/가사 포함"이면 lyrics에 새 원곡 가사를 직접 작성하고, "가사 없이/연주곡"이면 비워두세요.
+                   query에는 곡 제목이 아니라 스타일 설명을 넣고, 제목이 있으면 title, 길이는 seconds(초),
+                   "틀어줘/들려줘"면 autoplay:true)
 - now_playing / library_summary
 
 중요 규칙:
@@ -1158,7 +1160,14 @@ pub fn plan_agent(
 12. "정리하지 마 / 받지 마 / 틀지 마" 같은 부정문이면 그 작업은 하지 마세요.
 13. "노래 만들어줘 / 음악 만들어줘 / 작곡해줘 / 새 노래 생성해줘 / make a song / compose music" 처럼 새로운 곡의 창작을 요청하면 generate_music 도구만 쓰세요.
     search_youtube·search_library·download·play·auto_dj로 바꾸지 마세요.
-    스타일·분위기·악기 설명은 query, 가사는 lyrics, 제목은 title, 길이는 seconds(초), "틀어줘/들려줘"면 autoplay:true로 넣으세요.
+    - 오타·띄어쓰기·가수/곡 이름이 섞여도 "새 노래를 만들어 달라"는 뜻이면 generate_music을 쓰세요.
+      "○○ 같은 / ○○ 스타일 / ○○가 부른 듯한"은 기존 곡을 검색·재생하는 게 아니라 query에 그 분위기를 설명으로 넣습니다.
+      예) "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런 노래 120초짜리 만들어줘 가사도 너가 알아서 만들어서 넣어줘"
+          -> [{{"type":"generate_music","query":"체유리의 '숲' 같은 잔잔한 어쿠스틱 분위기","lyrics":"새로 쓴 가사","title":"...","seconds":120,"autoplay":false}}]
+    - "가사도 알아서 / 가사 써서 넣어줘 / 가사 포함"이면 사용자가 가사를 따로 주지 않아도 lyrics에 요청 주제·분위기에 맞는
+      새로운 가사를 직접 써서 넣으세요. 기존 곡 가사를 그대로 옮기지 말고, "가사 없이 / 연주곡"이면 lyrics는 비웁니다.
+    - 스타일·분위기·악기 설명은 query, 가사는 lyrics, 제목은 title, 길이는 seconds(초: "120초짜리" -> 120),
+      "틀어줘/들려줘"면 autoplay:true로 넣으세요.
     예) "잔잔한 피아노 발라드 30초 만들어서 들려줘" -> [{{"type":"generate_music","query":"잔잔한 피아노 발라드","lyrics":"","seconds":30,"autoplay":true}}]
     예) "신나는 K-pop 노래 만들어줘" -> [{{"type":"generate_music","query":"신나는 K-pop","lyrics":"","seconds":30,"autoplay":false}}]
 14. reply에는 사용자에게 할 짧은 말. 반드시 JSON만:
@@ -1211,8 +1220,37 @@ G. 무엇을 원하는지 정말 알 수 없을 때만 actions를 비우고 repl
             }
         }
     };
+    let generation_requested = is_music_generation_request(request);
+    let model_chose_generation = steps
+        .iter()
+        .any(|step| step.kind == AgentStepKind::GenerateMusic);
     apply_intent_fallback(request, &mut steps);
     precision::enforce(request, &mut steps);
+
+    let mut reply = reply;
+    if generation_requested {
+        if let Some(step) = steps
+            .iter_mut()
+            .find(|step| step.kind == AgentStepKind::GenerateMusic)
+        {
+            step.lyrics = clean_generated_lyrics(&step.lyrics);
+            if step.lyrics.is_empty() && wants_generated_lyrics(request) {
+                if let Ok(lyric_response) =
+                    write_lyrics(kind, account, request, &step.query, step.seconds)
+                {
+                    usage = lyric_response.usage;
+                    model = lyric_response.model;
+                    step.lyrics = clean_generated_lyrics(&lyric_response.text);
+                }
+            }
+            if step.lyrics.is_empty() && wants_generated_lyrics(request) {
+                fill_local_lyrics(step, request);
+            }
+            if !model_chose_generation || reply.trim().is_empty() {
+                reply = generation_reply(step);
+            }
+        }
+    }
     Ok((steps, reply, usage, model))
 }
 
@@ -1305,7 +1343,7 @@ pub fn is_music_generation_request(request: &str) -> bool {
         "다운로드", "다운받", "내려받", "저장", "검색", "찾아", "찾는", "추천", "정리",
         "태그", "분류", "작곡가", "작곡된", "작곡한", "가사만", "방법", "어떻게",
         "만들어둔", "만들어 놓", "만들어놓", "만들어진", "생성된", "생성한", "생성해둔",
-        "생성해 놓", "생성해놓", "추가해", "넣어줘", "넣어 줘",
+        "생성해 놓", "생성해놓",
     ];
     if KOREAN_EXCLUSIONS.iter().any(|word| lower.contains(word)) {
         return false;
@@ -1358,6 +1396,41 @@ pub fn is_music_generation_request(request: &str) -> bool {
     (korean_noun && korean_verb) || (english_noun && english_verb)
 }
 
+/// True when the user wants the AI to write original lyrics for a new song.
+pub fn wants_generated_lyrics(request: &str) -> bool {
+    let lower = request.to_lowercase();
+
+    const NO_LYRICS: &[&str] = &[
+        "가사 없이", "가사 없", "가사없이", "가사없", "가사 빼", "가사빼", "가사 제외",
+        "가사제외", "가사가 없", "가사가없", "연주곡", "instrumental", "no lyrics",
+        "without lyrics", "no vocals", "no vocal", "lyrics 없이",
+    ];
+    if NO_LYRICS.iter().any(|word| lower.contains(word)) {
+        return false;
+    }
+    // "가사만 써줘" asks for text only, not a sung song.
+    if lower.contains("가사만") {
+        return false;
+    }
+    const ENGLISH_TEXT_ONLY: &[&str] = &["lyrics only", "only lyrics", "just lyrics"];
+    if ENGLISH_TEXT_ONLY.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
+    }
+    if lower.contains("가사") || lower.contains("노랫말") {
+        return true;
+    }
+    if !has_ascii_word(&lower, &["lyric", "lyrics"]) {
+        return false;
+    }
+    const ENGLISH_ASK: &[&str] = &[
+        "with lyrics", "with lyric", "include lyrics", "includes lyrics", "original lyrics",
+        "write lyrics", "write the lyrics", "wrote lyrics", "add lyrics", "generate lyrics",
+        "make lyrics", "has lyrics", "having lyrics", "sung lyrics", "auto lyrics",
+        "lyrics included", "lyrics by you", "your own lyrics",
+    ];
+    ENGLISH_ASK.iter().any(|phrase| lower.contains(phrase))
+}
+
 /// A number with a time unit ("30초", "30초짜리", "45s", "1min").
 fn is_duration_token(token: &str) -> bool {
     let lower = token.to_lowercase();
@@ -1388,6 +1461,41 @@ pub fn fallback_music_caption(request: &str) -> String {
     const DEFAULT_CAPTION: &str = "A pleasant original song with a catchy melody";
     let mut text = request.to_string();
     const PHRASES: &[&str] = &[
+        // Lyric-writing commands first, so longer phrases are removed intact.
+        "가사도 너가 알아서 만들어서 넣어줘",
+        "가사도 너가 알아서 만들어서 넣어 줘",
+        "가사도 너가 알아서 만들어 줘",
+        "가사도 너가 알아서 만들어줘",
+        "가사도 너가 써서 넣어줘",
+        "가사도 너가 써서 넣어 줘",
+        "가사도 알아서 만들어서 넣어줘",
+        "가사도 알아서 만들어줘",
+        "가사도 알아서 써서 넣어줘",
+        "가사도 알아서 써줘",
+        "가사도 써서 넣어줘",
+        "가사도 만들어서 넣어줘",
+        "가사도 추가해서 넣어줘",
+        "가사도 넣어줘",
+        "가사를 넣어줘",
+        "가사 넣어줘",
+        "가사를 추가해줘",
+        "가사도 추가해줘",
+        "가사 추가해줘",
+        "가사를 써줘",
+        "가사도 써줘",
+        "가사 써줘",
+        "가사를 만들어줘",
+        "가사도 만들어줘",
+        "가사 만들어줘",
+        "가사를 지어줘",
+        "가사도 지어줘",
+        "가사 지어줘",
+        "가사를 작성해줘",
+        "가사 작성해줘",
+        "가사가 없는",
+        "가사 없는",
+        "가사가 없이",
+        "가사 없이",
         "노래 만들어서 들려줘", "노래 만들어서 틀어줘", "노래 만들어서 재생해줘",
         "노래 만들어줘", "노래 만들어 줘", "노래 좀 만들어줘", "노래 만들어",
         "음악 만들어줘", "음악 만들어 줘", "음악 만들어",
@@ -1400,14 +1508,19 @@ pub fn fallback_music_caption(request: &str) -> String {
         "만들어서 들려줘", "만들어서 틀어줘", "만들어줘", "만들어 줘", "만들어서", "만들어",
         "생성해줘", "생성해 줘", "생성해서", "생성해", "생성",
         "창작해줘", "창작해 줘", "창작해", "창작",
-        "지어줘", "지어 줘", "지어", "짜줘", "짜 줘",
+        "지어줘", "지어 줘", "지어서", "지어", "짜줘", "짜 줘",
+        "넣어줘", "넣어 줘", "넣어서", "넣어",
+        "추가해줘", "추가해 줘", "추가해서", "추가해",
+        "작성해줘", "작성해 줘", "작성해서", "작성해",
+        "써줘", "써 줘", "써서",
+        "알아서", "알아맞춰", "알아 맞춰",
         "들려줘", "들려 줘", "틀어줘", "틀어 줘", "재생해줘", "재생해 줘", "플레이해줘", "플레이해 줘",
         "틀어", "재생", "플레이", "들려",
         "make a song", "make me a song", "make music", "make a track", "create a song",
         "create music", "create a track", "generate a song", "generate music", "compose a song",
         "compose music", "write a song", "write me a song", "write music", "produce a song",
-        "can you", "could you", "please", "for me", "with lyrics", "no lyrics",
-        "가사 없이", "연주곡으로",
+        "can you", "could you", "please", "for me", "with lyrics", "without lyrics", "no lyrics",
+        "연주곡으로",
     ];
     for phrase in PHRASES {
         text = replace_ignore_case(&text, phrase, " ");
@@ -1415,13 +1528,18 @@ pub fn fallback_music_caption(request: &str) -> String {
     const STOPWORDS: &[&str] = &[
         "a", "an", "the", "song", "songs", "music", "track", "tune", "melody", "piece",
         "make", "makes", "create", "creates", "generate", "generates", "compose", "composing",
-        "write", "produce", "me", "my", "for", "to", "with", "of", "about", "and", "in", "on",
+        "write", "writes", "written", "produce", "me", "my", "your", "yourself", "own", "auto",
+        "automatically", "lyrics", "lyric", "for", "to", "with", "of", "about", "and", "in", "on",
         "at", "as", "that", "this", "one", "some", "please", "can", "you", "could", "i", "want",
         "would", "like", "listen", "play", "it", "new", "original", "ai",
         "노래", "음악", "곡", "하나", "한곡", "한", "새", "새로운", "새로", "좀", "제발",
         "부탁해", "부탁", "주세요", "줘", "해줘", "해", "만들어", "만들", "생성", "작곡",
-        "창작", "지어", "짜", "인공지능", "인공지능으로", "인공지능이", "가사",
-        "lyrics", "들려줘", "틀어줘", "재생해줘", "들려", "틀어", "재생", "플레이",
+        "창작", "지어", "짜", "인공지능", "인공지능으로", "인공지능이", "가사", "가사도",
+        "가사를", "가사는", "가사가", "노랫말", "노랫말도", "노랫말을", "너", "너가", "네가",
+        "니가", "당신", "알아서", "알아맞춰", "알아맞춰서", "적당히", "적절히", "넣어",
+        "넣어줘", "넣어서", "써", "써줘", "써서", "작성", "작성해", "작성해서", "추가",
+        "추가해", "추가해서", "지어줘", "지어서", "만들어서", "들려줘", "틀어줘", "재생해줘",
+        "들려", "틀어", "재생", "플레이",
     ];
     let kept: Vec<String> = text
         .split_whitespace()
@@ -1436,7 +1554,11 @@ pub fn fallback_music_caption(request: &str) -> String {
         .filter(|token| !is_duration_token(token))
         .filter(|token| {
             let lower = token.to_lowercase();
-            !STOPWORDS.contains(&lower.as_str())
+            if STOPWORDS.contains(&lower.as_str()) {
+                return false;
+            }
+            let stem = trim_particle(&lower);
+            !STOPWORDS.contains(&stem)
         })
         .collect();
     let caption = kept.join(" ");
@@ -1445,6 +1567,239 @@ pub fn fallback_music_caption(request: &str) -> String {
         DEFAULT_CAPTION.to_string()
     } else {
         caption.to_string()
+    }
+}
+
+/// True when the text contains at least one Hangul syllable or jamo.
+fn contains_hangul(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF)
+    })
+}
+
+/// Collapse spaces inside each line while keeping line breaks and at most one
+/// blank line between sections.
+fn clean_lyrics_text(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn truncate_lyrics(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max_chars).collect();
+    if let Some(pos) = cut.rfind('\n') {
+        if cut[..pos].chars().count() > max_chars / 2 {
+            cut.truncate(pos);
+        }
+    }
+    cut.trim_end().to_string()
+}
+
+fn is_section_tag(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3
+}
+
+/// Strip a leading "가사:" / "Lyrics:" label and return the rest of the line.
+fn strip_lyrics_label(line: &str) -> Option<String> {
+    let trimmed = line.trim().trim_start_matches(['*', '#', ' ']);
+    let (head, tail) = trimmed.split_once(':')?;
+    let head = head.trim().trim_matches('*').trim().to_lowercase();
+    const LABELS: &[&str] = &["가사", "노랫말", "lyrics", "lyric", "song lyrics"];
+    if LABELS.contains(&head.as_str()) {
+        Some(tail.trim().trim_matches('*').trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Clean the lyrics text the model produced (JSON, code fences, labels...).
+pub fn clean_generated_lyrics(text: &str) -> String {
+    let mut body = strip_code_fence(text);
+    let trimmed = body.trim();
+
+    // Some models still wrap the lyrics in a JSON object.
+    if trimmed.starts_with('{') {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(value) => {
+                let found = ["lyrics", "text", "content"]
+                    .iter()
+                    .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if found.trim().is_empty() {
+                    return String::new();
+                }
+                body = strip_code_fence(found);
+            }
+            Err(_) => return String::new(),
+        }
+    }
+
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let body = body
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'));
+
+    let mut lines: Vec<String> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim().to_string();
+        if line.is_empty() {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        if let Some(rest) = strip_lyrics_label(&line) {
+            if rest.is_empty() {
+                continue;
+            }
+            lines.push(rest);
+            continue;
+        }
+        lines.push(line);
+    }
+
+    // Drop a short intro line before the first section tag ("다음은 새 가사입니다:").
+    if let Some(tag_index) = lines.iter().position(|line| is_section_tag(line)) {
+        if tag_index > 0 {
+            let preamble = &lines[..tag_index];
+            let all_preamble = preamble.iter().all(|line| {
+                let t = line.trim();
+                let lower = t.to_lowercase();
+                t.is_empty()
+                    || t.ends_with(':')
+                    || lower.contains("가사")
+                    || lower.contains("lyrics")
+                    || lower.starts_with("here")
+                    || t.starts_with("다음")
+                    || t.starts_with("아래")
+                    || t.starts_with("요청")
+            }) && preamble.iter().all(|line| line.chars().count() <= 80);
+            if all_preamble {
+                lines.drain(..tag_index);
+            }
+        }
+    }
+
+    let cleaned = lines.join("\n");
+    let cleaned = cleaned
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .trim()
+        .to_string();
+    truncate_lyrics(&clean_lyrics_text(&cleaned), 1800)
+}
+
+/// Original, generic lyrics used when no AI is available to write them.
+fn local_fallback_lyrics(request: &str, seconds: f32) -> String {
+    let short = seconds > 0.0 && seconds <= 45.0;
+    if contains_hangul(request) {
+        if short {
+            "[Verse]\n바람이 불어오는 날\n작은 꿈을 그려봐\n\n[Chorus]\n다시 걸어가 우리\n이 노래와 함께"
+                .to_string()
+        } else {
+            "[Verse]\n창밖에는 바람이 불어와\n조용히 내 마음을 두드려\n지나간 계절을 떠올리며\n오늘도 작은 꿈을 그려봐\n\n[Chorus]\n다시 불어오는 이 바람에\n가벼운 발걸음으로 걸어가\n멀리 있어도 괜찮아\n우리의 노래는 계속될 거야\n\n[Outro]\n라라라 조용히 불러보는\n오늘의 이 노래"
+                .to_string()
+        }
+    } else if short {
+        "[Verse]\nSoft light on the morning road\nA quiet tune begins to flow\n\n[Chorus]\nSing it out into the sky\nThis little song will carry us high"
+            .to_string()
+    } else {
+        "[Verse]\nMorning light is falling soft and slow\nEvery little worry starts to go\nI can hear a melody begin\nCalling out the hope I keep within\n\n[Chorus]\nSing it out into the open sky\nLet the rhythm lift us up so high\nEvery road will lead us where we belong\nCarried by the feeling of this song\n\n[Outro]\nLa la la, we keep on singing\nLa la la, this song is ours"
+            .to_string()
+    }
+}
+
+/// Fill generic original lyrics on a generation step when the user asked for
+/// them and the plan has none yet. Returns true when lyrics were added.
+pub fn fill_local_lyrics(step: &mut AgentStep, request: &str) -> bool {
+    if step.kind != AgentStepKind::GenerateMusic {
+        return false;
+    }
+    if !step.lyrics.trim().is_empty() || !wants_generated_lyrics(request) {
+        return false;
+    }
+    let seconds = if step.seconds > 0.0 { step.seconds } else { 30.0 };
+    step.lyrics = local_fallback_lyrics(request, seconds);
+    true
+}
+
+/// Ask the provider to write original lyrics for a generated song.
+fn write_lyrics(
+    kind: ProviderKind,
+    account: &crate::settings::ProviderAccount,
+    request: &str,
+    caption: &str,
+    seconds: f32,
+) -> Result<ChatResponse, String> {
+    let seconds = if seconds > 0.0 { seconds } else { 30.0 };
+    let length_hint = if seconds <= 45.0 {
+        "[Verse] 2~4줄과 [Chorus] 2~4줄 정도의 짧은 가사"
+    } else {
+        "[Verse], [Chorus]를 포함해 약 8~16줄"
+    };
+    let language_hint = if contains_hangul(request) {
+        "한국어"
+    } else {
+        "요청에 사용된 언어 (영어 요청이면 영어)"
+    };
+    let prompt = format!(
+        r#"당신은 노래 작사가입니다. 아래 사용자 요청에 어울리는 새 노래의 원곡 가사만 써주세요.
+
+사용자 요청: "{request}"
+곡 스타일/분위기: {caption}
+곡 길이: 약 {seconds:.0}초
+
+규칙:
+- 기존 곡의 가사나 유명한 가사를 인용·표절하지 말고 완전히 새로운 가사를 쓰세요.
+- 언어: {language_hint}
+- 길이: {length_hint}
+- [Verse], [Chorus], [Outro] 같은 섹션 태그를 줄 앞에 붙이세요.
+- 가사 외의 설명, 인사, 제목, 따옴표, 코드블록은 절대 쓰지 마세요.
+- 자연스럽고 노래하기 좋은 짧은 문장으로 쓰세요."#
+    );
+    chat(
+        kind,
+        account,
+        ChatRequest {
+            prompt,
+            model: account.model.clone(),
+        },
+    )
+}
+
+/// Short chat reply for a song that is about to be generated.
+pub fn generation_reply(step: &AgentStep) -> String {
+    let title = step.title.trim();
+    let with_title = if title.is_empty() {
+        String::new()
+    } else {
+        format!(" '{title}'")
+    };
+    let ending = if step.autoplay {
+        "완성되면 바로 들려드릴게요."
+    } else {
+        "완성하면 다운로드 폴더에 저장됩니다."
+    };
+    if step.lyrics.trim().is_empty() {
+        format!("요청하신 분위기로 새 노래{with_title}를 만들게요. {ending}")
+    } else {
+        format!("요청하신 분위기로 가사도 새로 써서 새 노래{with_title}를 만들게요. {ending}")
     }
 }
 
@@ -1598,6 +1953,125 @@ pub fn apply_intent_fallback(request: &str, steps: &mut Vec<AgentStep>) {
     let seed = precision::similar_seed(request);
 
     let title = extract_title(request);
+
+    // Simple control intents: when the user clearly asked for a player action,
+    // make sure the plan contains it. This keeps the AI reliable even when the
+    // model misses an obvious control.
+    let asks_now_playing = looks_like_question
+        && has(&[
+            "지금", "뭐야", "뭐 재생", "뭐 틀", "뭐 듣", "무슨 노래", "무슨 곡", "어떤 노래",
+            "어떤 곡", "재생 중", "재생중", "뭐나와", "뭐 나와", "what's playing",
+            "what is playing", "now playing", "current song", "what song",
+        ])
+        && !wants_download
+        && !wants_auto;
+    let asks_library_summary = looks_like_question
+        && has(&[
+            "라이브러리", "내 음악", "내음악", "보관함", "몇 곡", "몇곡", "얼마나", "뭐 있어",
+            "뭐있어", "목록", "library", "how many songs",
+        ])
+        && !wants_download
+        && !wants_play_verb;
+    let asks_pause = !looks_like_question
+        && (has(&["일시정지", "일시 정지", "pause"]) || has(&["잠깐 멈", "잠시 멈"]))
+        && !has(&["그만 틀", "꺼줘", "끄자"]);
+    let asks_stop = !looks_like_question
+        && has(&["정지", "멈춰", "그만 틀", "그만해", "꺼줘", "끄자", "stop"])
+        && !asks_pause;
+    let asks_next = !looks_like_question
+        && (has(&["넘겨", "스킵", "skip", "next"])
+            || (has(&["다음 곡", "다음곡", "다음 노래", "다음노래"])
+                && has(&["틀어", "재생", "넘어", "가", "보여", "줘", "해"]))
+            || (has(&["다음"]) && has(&["넘어", "넘겨", "스킵"])))
+        && !has(&["다음에", "다음으로", "다음부터", "추천", "찾아", "받아", "다운"]);
+    let asks_previous = !looks_like_question
+        && has(&["이전 곡", "이전곡", "전 곡", "전곡", "이전 노래", "전 노래", "previous", "prev", "되돌"])
+        && !has(&["다음"]);
+    let asks_volume = has(&["볼륨", "소리", "음량", "volume", "mute", "음소거"]);
+    let asks_seek = precision::seek_from_request(request).is_some()
+        || (has(&["처음부터", "처음으로", "되감기", "되감"]) && !wants_download);
+
+    if asks_now_playing && !steps.iter().any(|s| s.kind == AgentStepKind::NowPlaying) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::NowPlaying,
+            ..Default::default()
+        });
+    }
+    if asks_library_summary && !steps.iter().any(|s| s.kind == AgentStepKind::LibrarySummary) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::LibrarySummary,
+            ..Default::default()
+        });
+    }
+    if asks_pause && !steps.iter().any(|s| s.kind == AgentStepKind::Pause) && !asks_stop {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Pause,
+            ..Default::default()
+        });
+    }
+    if asks_stop && !steps.iter().any(|s| s.kind == AgentStepKind::Stop) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Stop,
+            ..Default::default()
+        });
+    }
+    if asks_next && !steps.iter().any(|s| s.kind == AgentStepKind::Next) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Next,
+            ..Default::default()
+        });
+    }
+    if asks_previous && !steps.iter().any(|s| s.kind == AgentStepKind::Previous) {
+        steps.push(AgentStep {
+            kind: AgentStepKind::Previous,
+            ..Default::default()
+        });
+    }
+    if asks_volume && !steps.iter().any(|s| s.kind == AgentStepKind::Volume) {
+        let mut step = AgentStep {
+            kind: AgentStepKind::Volume,
+            ..Default::default()
+        };
+        if let Some(value) = precision::volume_from_request(request) {
+            step.value = value;
+        } else {
+            // "볼륨 올려/내려" without a number.
+            if has(&["올려", "키워", "크게", "up", "louder", "높여"]) {
+                step.mode = "up".into();
+                step.value = 0.1;
+            } else if has(&["내려", "줄여", "작게", "down", "quieter", "낮춰"]) {
+                step.mode = "down".into();
+                step.value = 0.1;
+            } else if has(&["음소거", "mute", "조용히", "꺼"]) {
+                step.value = 0.0;
+            }
+        }
+        if step.value > 0.0 || step.mode.is_empty() || has(&["음소거", "mute", "0"]) {
+            steps.push(step);
+        }
+    }
+    if asks_seek && !steps.iter().any(|s| s.kind == AgentStepKind::Seek) {
+        if let Some(seek) = precision::seek_from_request(request) {
+            let (value, mode) = match seek {
+                precision::SeekRequest::To(seconds) => (seconds.max(0.0) as f32, "absolute"),
+                precision::SeekRequest::Forward(delta) => (delta as f32, "relative"),
+                precision::SeekRequest::Back(delta) => (-(delta as f32), "relative"),
+            };
+            steps.push(AgentStep {
+                kind: AgentStepKind::Seek,
+                value,
+                mode: mode.into(),
+                ..Default::default()
+            });
+        } else if has(&["처음부터", "처음으로"]) {
+            steps.push(AgentStep {
+                kind: AgentStepKind::Seek,
+                value: 0.0,
+                mode: "absolute".into(),
+                ..Default::default()
+            });
+        }
+    }
 
     // Auto DJ / radio picks its own songs. The whole sentence ("오늘은 JPOP
     // 위주로 ...") is a description of the radio, never a song title.
@@ -2942,6 +3416,8 @@ mod tests {
             "make me a happy jazz song",
             "create a 30 second lofi track",
             "compose music",
+            "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런 노래 120초짜리 만들어줘 가사도 너가 알아서 만들어서 넣어줘",
+            "50초짜리 노래 만들어줘 가사도 넣어줘",
         ] {
             assert!(is_music_generation_request(request), "{request}");
         }
@@ -2982,6 +3458,116 @@ mod tests {
             fallback_music_caption("make a happy jazz piano song"),
             "happy jazz piano"
         );
+        assert_eq!(
+            fallback_music_caption(
+                "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런 노래 120초짜리 만들어줘 가사도 너가 알아서 만들어서 넣어줘"
+            ),
+            "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런"
+        );
+    }
+
+    #[test]
+    fn detects_requests_for_auto_written_lyrics() {
+        for request in [
+            "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런 노래 120초짜리 만들어줘 가사도 너가 알아서 만들어서 넣어줘",
+            "노래 만들어줘 가사도 써줘",
+            "신나는 노래 만들어줘 가사 포함해줘",
+            "노랫말도 지어서 넣어줘",
+            "make me a song with original lyrics",
+            "compose a track and write the lyrics",
+        ] {
+            assert!(wants_generated_lyrics(request), "{request}");
+        }
+        for request in [
+            "노래 만들어줘",
+            "노래 만들어줘 가사 없이",
+            "잔잔한 연주곡 만들어줘",
+            "노래 가사만 써줘",
+            "가사만 써줘",
+            "make an instrumental track",
+            "make a song without lyrics",
+            "make a song no lyrics",
+        ] {
+            assert!(!wants_generated_lyrics(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn cleans_generated_lyrics_text() {
+        assert_eq!(
+            clean_generated_lyrics(r#"{"lyrics":"[Verse]\nhello\n\n[Chorus]\nworld"}"#),
+            "[Verse]\nhello\n\n[Chorus]\nworld"
+        );
+        assert_eq!(
+            clean_generated_lyrics(
+                "```text\n가사:\n[Verse]\n  hello   world  \n\n\n[Chorus]\nagain\n```"
+            ),
+            "[Verse]\nhello world\n\n[Chorus]\nagain"
+        );
+        assert_eq!(
+            clean_generated_lyrics("Lyrics:\n\"[Verse]\nline\""),
+            "[Verse]\nline"
+        );
+        assert_eq!(
+            clean_generated_lyrics("다음은 새로 쓴 가사입니다:\n[Verse]\nhi"),
+            "[Verse]\nhi"
+        );
+        assert_eq!(clean_generated_lyrics("  \"\"  "), "");
+        assert_eq!(clean_generated_lyrics("{broken"), "");
+        let long = "가".repeat(3000);
+        assert!(clean_generated_lyrics(&long).chars().count() <= 1800);
+    }
+
+    #[test]
+    fn local_lyrics_match_language_and_length() {
+        let ko = local_fallback_lyrics("노래 만들어줘 가사도 써줘", 120.0);
+        assert!(ko.contains("[Verse]") && ko.contains("[Chorus]"));
+        assert!(contains_hangul(&ko));
+        let ko_short = local_fallback_lyrics("노래 만들어줘 가사도 써줘", 30.0);
+        assert!(ko_short.chars().count() < ko.chars().count());
+
+        let en = local_fallback_lyrics("make a song with lyrics", 120.0);
+        assert!(en.contains("[Verse]") && en.contains("[Chorus]"));
+        assert!(!contains_hangul(&en));
+
+        let mut step = AgentStep {
+            kind: AgentStepKind::GenerateMusic,
+            seconds: 30.0,
+            ..Default::default()
+        };
+        assert!(fill_local_lyrics(&mut step, "노래 만들어줘 가사도 써줘"));
+        assert!(step.lyrics.contains("[Verse]"));
+
+        let mut instrumental = AgentStep {
+            kind: AgentStepKind::GenerateMusic,
+            seconds: 30.0,
+            ..Default::default()
+        };
+        assert!(!fill_local_lyrics(&mut instrumental, "잔잔한 피아노 연주곡 만들어줘"));
+        assert!(instrumental.lyrics.is_empty());
+    }
+
+    #[test]
+    fn writes_generation_replies() {
+        let step = AgentStep {
+            kind: AgentStepKind::GenerateMusic,
+            title: "봄의 노래".into(),
+            lyrics: "[Verse]\nhi".into(),
+            autoplay: true,
+            ..Default::default()
+        };
+        let reply = generation_reply(&step);
+        assert!(reply.contains("'봄의 노래'"));
+        assert!(reply.contains("가사도"));
+        assert!(reply.contains("바로 들려드릴게요"));
+
+        let step = AgentStep {
+            kind: AgentStepKind::GenerateMusic,
+            ..Default::default()
+        };
+        let reply = generation_reply(&step);
+        assert!(reply.contains("새 노래를"));
+        assert!(reply.contains("다운로드 폴더"));
     }
 
     #[test]
@@ -3076,6 +3662,58 @@ mod tests {
         assert_eq!(steps[0].lyrics, "[Verse]\nhi");
         assert_eq!(steps[0].title, "Rain");
         assert_eq!(steps[0].seconds, 45.0);
+    }
+
+    #[test]
+    fn fallback_repairs_auto_written_lyrics_request() {
+        let request = "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런 노래 120초짜리 만들어줘 가사도 너가 알아서 만들어서 넣어줘";
+        assert!(is_music_generation_request(request));
+        assert!(wants_generated_lyrics(request));
+
+        // The model wrongly picked radio + search/download/play.
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::AutoDj,
+                enabled: true,
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "최유리 숲".into(),
+                id: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Download,
+                from: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::Play,
+                from: "r1".into(),
+                ..Default::default()
+            },
+        ];
+        apply_intent_fallback(request, &mut steps);
+        precision::enforce(request, &mut steps);
+
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].kind, AgentStepKind::GenerateMusic);
+        assert_eq!(
+            steps[0].query,
+            "진짜하고 봉이 떠오르는 체유리의 부른 숟같은 그런"
+        );
+        assert_eq!(steps[0].seconds, 120.0);
+        assert!(!steps[0].autoplay);
+        assert!(steps[0].lyrics.is_empty());
+
+        assert!(fill_local_lyrics(&mut steps[0], request));
+        assert!(steps[0].lyrics.contains("[Verse]"));
+        assert!(steps[0].lyrics.contains("[Chorus]"));
+        let filled = steps[0].lyrics.clone();
+        // Existing lyrics are never overwritten.
+        assert!(!fill_local_lyrics(&mut steps[0], request));
+        assert_eq!(steps[0].lyrics, filled);
     }
 }
 

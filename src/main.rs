@@ -1477,6 +1477,9 @@ impl MuserApp {
         {
             return false;
         }
+        for step in steps.iter_mut() {
+            providers::fill_local_lyrics(step, prompt);
+        }
         self.ai_tab.last_prompt = prompt.to_string();
         self.run_agent_plan(steps, String::new());
         true
@@ -2565,7 +2568,10 @@ impl MuserApp {
         let title = providers::extract_title(prompt);
         if let Some(seed) = providers::precision::similar_seed(prompt) {
             self.ai_tab.last_topic = seed;
-        } else if !providers::precision::is_theme_request(prompt) && !title.is_empty() {
+        } else if !providers::precision::is_theme_request(prompt)
+            && !providers::is_music_generation_request(prompt)
+            && !title.is_empty()
+        {
             self.ai_tab.last_topic = title;
         }
         if !prompt.trim().is_empty()
