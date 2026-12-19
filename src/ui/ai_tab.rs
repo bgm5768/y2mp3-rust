@@ -1,4 +1,4 @@
-//! Home tab: a chat with the AI DJ that controls the player and downloads.
+﻿//! Home tab: a chat with the AI DJ that controls the player and downloads.
 
 use egui::RichText;
 
@@ -85,6 +85,8 @@ pub enum AiAction {
     /// The user sent a request.
     Send(String),
     RefreshUsage,
+    /// Copy the whole conversation.
+    CopyChat,
     /// Apply the library clean-up plan.
     ApplyTidy,
     /// Stop the running request.
@@ -354,6 +356,15 @@ impl AiTabView<'_> {
                     actions.push(AiAction::RefreshUsage);
                 }
             }
+            if !self.state.messages.is_empty() {
+                if ui
+                    .add(egui::Button::new(RichText::new("대화 복사").size(12.0)).frame(false))
+                    .on_hover_text("대화 전체를 클립보드로 복사")
+                    .clicked()
+                {
+                    actions.push(AiAction::CopyChat);
+                }
+            }
             if !self.state.messages.is_empty()
                 && !self.state.busy
                 && ui
@@ -471,59 +482,73 @@ impl AiTabView<'_> {
 }
 
 /// One message as a bubble: mine on the right, the AI's on the left.
-/// Right-click copies the text.
+/// One message as a bubble: mine on the right, the AI's on the left.
+/// Text is selectable; right-click or the copy button copies the full message.
 fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage) {
     use crate::ui::common;
     let mine = message.role == ChatRole::User;
-    let pad = egui::vec2(12.0, 8.0);
     let max_w = (ui.available_width() * 0.75).min(620.0);
     let text_color = if mine { egui::Color32::WHITE } else { common::text_strong() };
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let galley = ui.fonts(|f| {
-        f.layout(message.text.clone(), font, text_color, max_w - pad.x * 2.0)
-    });
-    let header_h = if mine { 0.0 } else { 16.0 };
-    let size = egui::vec2(
-        galley.size().x.max(if mine { 0.0 } else { 40.0 }) + pad.x * 2.0,
-        galley.size().y + header_h + pad.y * 2.0,
-    );
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), size.y), egui::Sense::hover());
-    let left = if mine { row.right() - size.x } else { row.left() };
-    let rect = egui::Rect::from_min_size(egui::pos2(left, row.top()), size);
-    let response = ui.interact(rect, ui.id().with(("bubble", rect.min.x as i32, rect.min.y as i32)), egui::Sense::click());
+    let total_w = ui.available_width();
 
-    let (fill, stroke, rounding) = if mine {
-        (
-            common::accent(),
-            egui::Stroke::NONE,
-            egui::Rounding { nw: 14.0, ne: 4.0, sw: 14.0, se: 14.0 },
-        )
-    } else {
-        (
-            common::surface(),
-            egui::Stroke::new(1.0_f32, common::line()),
-            egui::Rounding { nw: 4.0, ne: 14.0, sw: 14.0, se: 14.0 },
-        )
-    };
-    ui.painter().rect(rect, rounding, fill, stroke);
-    let mut top = rect.top() + pad.y;
-    if !mine {
-        ui.painter().text(
-            egui::pos2(rect.left() + pad.x, top),
-            egui::Align2::LEFT_TOP,
-            "AI DJ",
-            egui::FontId::proportional(11.0),
-            common::accent(),
-        );
-        top += header_h;
-    }
-    ui.painter().galley(egui::pos2(rect.left() + pad.x, top), galley, text_color);
-
-    response.context_menu(|ui| {
-        if ui.button("복사").clicked() {
-            ui.ctx().copy_text(message.text.clone());
-            ui.close_menu();
+    ui.horizontal(|ui| {
+        if mine {
+            ui.add_space((total_w - max_w).max(0.0));
         }
+        let frame = egui::Frame::none()
+            .fill(if mine { common::accent() } else { common::surface() })
+            .stroke(if mine {
+                egui::Stroke::NONE
+            } else {
+                egui::Stroke::new(1.0_f32, common::line())
+            })
+            .rounding(if mine {
+                egui::Rounding { nw: 14.0, ne: 4.0, sw: 14.0, se: 14.0 }
+            } else {
+                egui::Rounding { nw: 4.0, ne: 14.0, sw: 14.0, se: 14.0 }
+            })
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0));
+        let response = frame
+            .show(ui, |ui| {
+                ui.set_max_width(max_w - 24.0);
+                ui.set_min_width(40.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        if !mine {
+                            ui.label(RichText::new("AI DJ").size(11.0).color(common::accent()));
+                        } else {
+                            ui.label(RichText::new("나").size(11.0).color(egui::Color32::from_white_alpha(210)));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let copy = ui
+                                .add(egui::Button::new(RichText::new("복사").size(10.0).color(if mine { egui::Color32::from_white_alpha(210) } else { common::muted() }))
+                                    .frame(false)
+                                    .small())
+                                .on_hover_text("메시지 복사");
+                            if copy.clicked() {
+                                ui.ctx().copy_text(message.text.clone());
+                            }
+                        });
+                    });
+                    let mut text = message.text.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .desired_width((max_w - 24.0).max(80.0))
+                            .frame(false)
+                            .interactive(true)
+                            .desired_rows(1)
+                            .text_color(text_color),
+                    );
+                });
+            })
+            .response;
+
+        response.context_menu(|ui| {
+            if ui.button("메시지 복사").clicked() {
+                ui.ctx().copy_text(message.text.clone());
+                ui.close_menu();
+            }
+        });
     });
 }
 

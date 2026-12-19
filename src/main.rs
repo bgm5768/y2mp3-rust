@@ -14,6 +14,7 @@ mod folders;
 mod fonts;
 mod library_ops;
 mod library;
+mod logging;
 mod media_keys;
 mod music;
 mod player;
@@ -1438,6 +1439,17 @@ impl MuserApp {
             duration,
             seed: None,
         };
+        logging::append(
+            "music",
+            format!(
+                "start caption='{}' lyrics_chars={} title='{}' duration={:.0}s autoplay={}",
+                request.caption,
+                request.lyrics.as_ref().map(|s| s.chars().count()).unwrap_or(0),
+                request.title.clone().unwrap_or_default(),
+                request.duration,
+                step.autoplay
+            ),
+        );
         let config = music::MusicConfig::from_settings(&self.settings);
         let autoplay = step.autoplay;
         let tx = self.worker_tx.clone();
@@ -1904,9 +1916,11 @@ impl MuserApp {
                     match result {
                         Ok((steps, reply, usage, _model)) => {
                             self.apply_usage_info(&usage);
+                            logging::append("ai", format!("plan ok: steps={} reply_len={}", steps.len(), reply.chars().count()));
                             self.run_agent_plan(steps, reply);
                         }
                         Err(e) => {
+                            logging::append("ai", format!("plan error: {}", e));
                             let prompt = self.ai_tab.last_prompt.clone();
                             if !self.plan_music_locally(&prompt) {
                                 self.ai_tab.busy = false;
@@ -2156,6 +2170,7 @@ impl MuserApp {
                     match result {
                         Ok(song) => {
                             let path = song.path.to_string_lossy().to_string();
+                            logging::append("music", format!("done title='{}' backend='{}' path='{}'", song.title, song.backend, song.path.display()));
                             let message = format!(
                                 "🎵 '{}' 생성 완료! ({})\n저장 위치: {}",
                                 song.title, song.backend, path
@@ -2181,6 +2196,7 @@ impl MuserApp {
                             self.show_toast(&format!("음악 저장 완료: {path}"), false);
                         }
                         Err(e) => {
+                            logging::append("music", format!("failed: {}", e));
                             let cancelled = e == music::CANCELLED_MESSAGE;
                             let message = if cancelled {
                                 e
@@ -2520,6 +2536,23 @@ impl MuserApp {
         };
 
         self.ai_tab.messages.push(ChatMessage::user(prompt));
+        let lower = prompt.to_lowercase();
+        let asks_log = ["로그", "log", "문제 파악", "왜 실패", "왜 안됐", "왜 안돼", "왜 안 됐", "왜 안 돼", "오류 원인", "디버그", "debug"]
+            .iter()
+            .any(|w| lower.contains(w));
+        if asks_log && !providers::is_music_generation_request(prompt) {
+            let tail = logging::read_tail(6000);
+            let path = logging::path();
+            let msg = if tail.trim().is_empty() {
+                format!("아직 저장된 로그가 없습니다.\n로그 파일: {}", path.display())
+            } else {
+                format!("최근 로그입니다 (파일: {}).\n\n{}", path.display(), tail)
+            };
+            logging::append("ai", format!("log requested: {}", prompt));
+            self.ai_tab.messages.push(ChatMessage::assistant(msg));
+            self.ai_tab.status = "로그를 표시했습니다.".into();
+            return;
+        }
         // If a download is still running, do not let a play/resume request
         // hijack it (e.g. "바로 틀어" resuming the previous, wrong track).
         let has_active_download = self
@@ -2660,6 +2693,10 @@ impl MuserApp {
             })
             .collect();
         history_parts.extend(recent);
+        let recent_log = logging::read_tail(1800);
+        if !recent_log.trim().is_empty() {
+            history_parts.push(format!("최근 앱 로그(문제 파악용):\n{}", recent_log));
+        }
         let history = history_parts.join("\n");
         let tx = self.worker_tx.clone();
         let id = self.next_request_id();
@@ -2678,6 +2715,15 @@ impl MuserApp {
     fn run_agent_plan(&mut self, steps: Vec<providers::AgentStep>, reply: String) {
         let radio_was_on = self.player_tab.auto_dj
             && self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs());
+        let plan_summary = steps
+            .iter()
+            .map(|s| format!("{:?}", s.kind))
+            .collect::<Vec<_>>()
+            .join(",");
+        logging::append(
+            "plan",
+            format!("steps=[{}] reply={}", plan_summary, reply.trim()),
+        );
         // The conversation shows the assistant's reply first.
         if !reply.is_empty() {
             self.ai_tab.messages.push(ChatMessage::assistant(reply));
@@ -5740,6 +5786,24 @@ impl eframe::App for MuserApp {
                         AiAction::Send(prompt) => self.start_ai_request(&prompt),
                         AiAction::ApplyTidy => self.apply_library_plan(),
                         AiAction::Cancel => self.cancel_ai_request(),
+                        AiAction::CopyChat => {
+                            let mut out = String::new();
+                            for msg in &self.ai_tab.messages {
+                                let who = match msg.role {
+                                    crate::ui::ai_tab::ChatRole::User => "사용자",
+                                    crate::ui::ai_tab::ChatRole::Assistant => "AI DJ",
+                                };
+                                out.push_str(who);
+                                out.push_str(": ");
+                                out.push_str(msg.text.trim());
+                                out.push_str("\n\n");
+                            }
+                            if out.trim().is_empty() {
+                                out = "(대화 없음)".to_string();
+                            }
+                            ui.ctx().copy_text(out);
+                            self.show_toast("대화를 클립보드에 복사했습니다.", false);
+                        }
                         AiAction::NewChat => {
                             self.ai_tab.messages.clear();
                             self.ai_tab.pending_tidy.clear();
