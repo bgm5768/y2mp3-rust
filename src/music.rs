@@ -1513,22 +1513,44 @@ pub fn check_status(cfg: &MusicConfig) -> MusicBackendStatus {
     let probe = probe_comfyui(&cfg.comfyui_url, &cfg.comfyui_model);
     let service = find_ace_service();
     let exe_path = find_ace_exe(&cfg.acemusic_path);
+    build_status(
+        &cfg.backend,
+        cfg.auto_install,
+        probe.ready,
+        probe.detail,
+        service,
+        exe_path,
+    )
+}
+
+/// Combine probe results into the backend selection and status summary.
+fn build_status(
+    backend: &str,
+    auto_install: bool,
+    comfyui_ready: bool,
+    comfyui_detail: String,
+    service: Option<String>,
+    exe_path: Option<PathBuf>,
+) -> MusicBackendStatus {
     let exe = exe_path.as_ref().map(|p| p.to_string_lossy().to_string());
     let ace_detail = match (&service, &exe_path) {
-        (Some(base), _) => format!("ACE Music 서비스 실행 중 ({base})"),
-        (None, Some(path)) => format!("ACE Music 설치됨 (서비스 시작 필요): {}", path.display()),
+        (Some(base), _) => format!("ACE Music 단독 서비스 실행 중 ({base})"),
+        (None, Some(path)) => format!(
+            "ACE Music 단독 프로그램 설치됨 (서비스 시작 필요): {}",
+            path.display()
+        ),
         (None, None) => {
-            if cfg.auto_install {
-                "ACE Music이 설치되어 있지 않습니다. 처음 생성할 때 자동으로 설치합니다.".into()
+            if auto_install {
+                "ACE Music 단독 프로그램이 설치되어 있지 않습니다. 처음 생성할 때 자동으로 설치합니다.".into()
             } else {
-                "ACE Music이 설치되어 있지 않습니다. 자동 설치가 꺼져 있습니다.".into()
+                "ACE Music 단독 프로그램이 설치되어 있지 않습니다. 자동 설치가 꺼져 있습니다.".into()
             }
         }
     };
-    let ace_available = service.is_some() || exe_path.is_some() || cfg.auto_install;
-    let selected = match cfg.backend.as_str() {
+    let ace_available = service.is_some() || exe_path.is_some() || auto_install;
+    let selected = match backend {
         "comfyui" => {
-            if probe.ready {
+            if comfyui_ready {
                 "comfyui"
             } else {
                 "none"
@@ -1542,7 +1564,7 @@ pub fn check_status(cfg: &MusicConfig) -> MusicBackendStatus {
             }
         }
         _ => {
-            if probe.ready {
+            if comfyui_ready {
                 "comfyui"
             } else if ace_available {
                 "ace"
@@ -1552,27 +1574,37 @@ pub fn check_status(cfg: &MusicConfig) -> MusicBackendStatus {
         }
     };
     let summary = match selected {
-        "comfyui" => "ComfyUI(ACE Music)로 음악을 생성합니다.".to_string(),
+        "comfyui" => "ComfyUI(ACE Music 모델)로 음악을 생성합니다.".to_string(),
         "ace" => {
             if service.is_some() {
-                "ACE Music 서비스로 음악을 생성합니다.".to_string()
+                "ACE Music 단독 서비스로 음악을 생성합니다.".to_string()
             } else if exe_path.is_some() {
-                "ACE Music으로 음악을 생성합니다. (필요할 때 서비스를 자동으로 시작)".to_string()
+                "ACE Music 단독 프로그램으로 음악을 생성합니다. (필요할 때 서비스를 자동으로 시작)"
+                    .to_string()
             } else {
-                "ACE Music을 자동으로 설치한 뒤 음악을 생성합니다.".to_string()
+                "ACE Music 단독 프로그램을 자동으로 설치한 뒤 음악을 생성합니다.".to_string()
             }
         }
         _ => {
-            if cfg.backend == "comfyui" {
-                format!("ComfyUI를 사용할 수 없습니다: {}", probe.detail)
+            if backend == "comfyui" {
+                format!("ComfyUI를 사용할 수 없습니다: {comfyui_detail}")
+            } else if backend == "ace" && comfyui_ready {
+                "ACE Music 단독 프로그램이 설치되어 있지 않습니다. \
+                 ComfyUI에 ACE Music 모델이 준비되어 있으니 백엔드를 '자동'으로 바꾸면 별도 설치 없이 바로 생성합니다."
+                    .to_string()
+            } else if backend == "ace" {
+                "ACE Music 단독 프로그램이 설치되어 있지 않습니다. \
+                 자동 설치를 켜거나 acemusic을 설치해 주세요."
+                    .to_string()
             } else {
-                "사용 가능한 음악 백엔드가 없습니다. ACE Music 자동 설치를 켜주세요.".to_string()
+                "사용 가능한 음악 백엔드가 없습니다. ACE Music 단독 자동 설치를 켜주세요."
+                    .to_string()
             }
         }
     };
     MusicBackendStatus {
-        comfyui_ready: probe.ready,
-        comfyui_detail: probe.detail,
+        comfyui_ready,
+        comfyui_detail,
         ace_service: service,
         ace_exe: exe,
         ace_detail,
@@ -1880,6 +1912,40 @@ mod tests {
         assert_eq!(parsed.status, "failed");
         assert_eq!(parsed.max_seq, 9);
         assert_eq!(parsed.error.as_deref(), Some("out of memory"));
+    }
+
+    #[test]
+    fn status_explains_standalone_ace_vs_comfyui() {
+        // Forced standalone ACE with ComfyUI ready: warn and point to auto.
+        let status = build_status(
+            "ace",
+            false,
+            true,
+            "ComfyUI 준비됨 · ace_music.safetensors".into(),
+            None,
+            None,
+        );
+        assert_eq!(status.selected, "none");
+        assert!(status.summary.contains("ACE Music 단독"));
+        assert!(status.summary.contains("'자동'"));
+        assert!(status.ace_detail.contains("ACE Music 단독 프로그램"));
+
+        // Auto picks ComfyUI without needing standalone ACE.
+        let status = build_status("auto", false, true, "ComfyUI 준비됨".into(), None, None);
+        assert_eq!(status.selected, "comfyui");
+        assert!(status.summary.contains("ComfyUI"));
+
+        // Auto falls back to standalone ACE if ComfyUI is down.
+        let exe = PathBuf::from(r"C:\tools\acemusic.exe");
+        let status = build_status("auto", false, false, "연결 실패".into(), None, Some(exe));
+        assert_eq!(status.selected, "ace");
+        assert!(status.summary.contains("ACE Music 단독 프로그램으로"));
+
+        // Auto with auto-install says it will install standalone ACE.
+        let status = build_status("ace", true, false, "연결 실패".into(), None, None);
+        assert_eq!(status.selected, "ace");
+        assert!(status.will_install());
+        assert!(status.summary.contains("자동으로 설치"));
     }
 
     #[test]

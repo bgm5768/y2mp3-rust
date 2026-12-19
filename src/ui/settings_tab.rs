@@ -211,7 +211,7 @@ impl SettingsTabView<'_> {
             ui,
             "AI 음악 생성",
             "채팅에서 \"노래 만들어줘\"라고 하면 로컬 AI가 곡을 만들고 다운로드 폴더에 자동 저장해요. \
-             ComfyUI(ACE Music)를 먼저 쓰고, 없으면 ACE Music을 자동으로 설치해 이어서 만들어요.",
+             ComfyUI의 ACE Music 모델을 먼저 쓰고, ComfyUI를 쓸 수 없을 때만 ACE Music 단독 프로그램을 자동으로 설치해 이어서 만들어요.",
         );
         ui.horizontal_wrapped(|ui| {
             ui.label("백엔드");
@@ -220,7 +220,9 @@ impl SettingsTabView<'_> {
                 "ace" => 2,
                 _ => 0,
             };
-            if let Some(i) = common::segmented(ui, &["자동", "ComfyUI", "ACE Music"], selected) {
+            if let Some(i) =
+                common::segmented(ui, &["자동", "ComfyUI", "ACE Music 단독"], selected)
+            {
                 let backend = match i {
                     0 => "auto",
                     1 => "comfyui",
@@ -238,21 +240,32 @@ impl SettingsTabView<'_> {
                 ui.label(RichText::new("확인 중...").small().color(common::muted()));
             }
         });
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "ACE Music 단독 = ComfyUI와 별개로 실행하는 acemusic 프로그램입니다. \
+                     ComfyUI 안의 ACE Music 모델은 '자동' 또는 'ComfyUI'를 선택하세요.",
+                )
+                .small()
+                .color(common::muted()),
+            )
+            .wrap(),
+        );
 
         if let Some(status) = self.state.music_status.clone() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if status.comfyui_ready {
-                    common::badge(ui, "ComfyUI 준비됨", common::ok_color());
+                    common::badge(ui, "ComfyUI(ACE Music) 준비됨", common::ok_color());
                 } else {
                     common::badge(ui, "ComfyUI 사용 불가", common::muted());
                 }
                 if status.ace_service.is_some() {
-                    common::badge(ui, "ACE Music 실행 중", common::ok_color());
+                    common::badge(ui, "ACE Music 단독 실행 중", common::ok_color());
                 } else if status.ace_exe.is_some() {
-                    common::badge(ui, "ACE Music 설치됨", common::ok_color());
+                    common::badge(ui, "ACE Music 단독 설치됨", common::ok_color());
                 } else {
-                    common::badge(ui, "ACE Music 없음", common::muted());
+                    common::badge(ui, "ACE Music 단독 없음", common::muted());
                 }
             });
             let summary_color = if status.selected == "none" {
@@ -278,7 +291,7 @@ impl SettingsTabView<'_> {
             );
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!("ACE Music: {}", status.ace_detail))
+                    RichText::new(format!("ACE Music 단독: {}", status.ace_detail))
                         .small()
                         .color(common::muted()),
                 )
@@ -291,11 +304,11 @@ impl SettingsTabView<'_> {
         if ui
             .checkbox(
                 &mut auto_install,
-                "ACE Music이 없으면 자동으로 설치 (ComfyUI를 쓸 수 없을 때)",
+                "ACE Music 단독 프로그램이 없으면 자동으로 설치 (ComfyUI를 쓸 수 없을 때)",
             )
             .on_hover_text(
-                "처음 한 번은 ACE Music 프로그램과 모델을 내려받아 앱 도구 폴더에 설치합니다. \
-                 설치 후에는 채팅에서 바로 음악을 만들 수 있어요.",
+                "처음 한 번은 ACE Music 단독 프로그램과 모델을 내려받아 앱 도구 폴더에 설치합니다. \
+                 ComfyUI가 이미 ACE Music 모델을 제공하면 설치하지 않아요.",
             )
             .changed()
         {
@@ -327,11 +340,11 @@ impl SettingsTabView<'_> {
                         .changed();
                 });
                 ui.horizontal(|ui| {
-                    ui.label("acemusic 경로");
+                    ui.label("ACE Music 단독 경로");
                     changed |= ui
                         .add(
                             egui::TextEdit::singleline(&mut *self.acemusic_path)
-                                .hint_text("비워두면 자동으로 찾기")
+                                .hint_text("acemusic.exe 또는 폴더 (비워두면 자동으로 찾기)")
                                 .desired_width(ui.available_width().max(120.0)),
                         )
                         .changed();
@@ -351,16 +364,17 @@ impl SettingsTabView<'_> {
                 .map(|s| s.ace_exe.is_some() || s.ace_service.is_some())
                 .unwrap_or(false);
             let label = if busy {
-                "ACE Music 설치 중..."
+                "ACE Music 단독 설치 중..."
             } else if installed {
-                "ACE Music 다시 설치/업데이트"
+                "ACE Music 단독 다시 설치/업데이트"
             } else {
-                "ACE Music 지금 설치"
+                "ACE Music 단독 지금 설치"
             };
             if ui
                 .add_enabled(!busy, common::primary_button(label))
                 .on_hover_text(
-                    "공식 ACE Music 설치 스크립트로 앱 도구 폴더에 설치합니다. \
+                    "공식 ACE Music 단독 설치 스크립트로 앱 도구 폴더에 설치합니다. \
+                     ComfyUI가 이미 ACE Music 모델을 제공하면 이 설치는 필요 없어요. \
                      처음에는 모델 다운로드로 시간이 걸려요.",
                 )
                 .clicked()
