@@ -267,6 +267,81 @@ fn time_in(text: &str) -> Option<f32> {
     }
 }
 
+/// Song length in seconds: "30초", "1분 30초", "45 second", "1 min".
+pub fn duration_from_request(request: &str) -> Option<f32> {
+    let lower = request.to_lowercase();
+    let mut total = 0.0f32;
+    let mut found = false;
+    let mut index = 0usize;
+    while index < lower.len() {
+        let Some(ch) = lower[index..].chars().next() else {
+            break;
+        };
+        if !ch.is_ascii_digit() {
+            index += ch.len_utf8();
+            continue;
+        }
+        if index > 0 {
+            let prev = lower[..index].chars().next_back().unwrap_or(' ');
+            if prev.is_alphabetic() {
+                index += ch.len_utf8();
+                continue;
+            }
+        }
+        let Some((number, len)) = leading_number(&lower[index..]) else {
+            index += ch.len_utf8();
+            continue;
+        };
+        let after = lower[index + len..].trim_start();
+        let mut multiplier: Option<f32> = None;
+        for (unit, mult) in [("시간", 3600.0f32), ("분", 60.0), ("초", 1.0)] {
+            if after.starts_with(unit) {
+                multiplier = Some(mult);
+                break;
+            }
+        }
+        if multiplier.is_none() {
+            let english: &[(&str, f32)] = &[
+                ("hours", 3600.0),
+                ("hour", 3600.0),
+                ("hrs", 3600.0),
+                ("hr", 3600.0),
+                ("minutes", 60.0),
+                ("minute", 60.0),
+                ("mins", 60.0),
+                ("min", 60.0),
+                ("seconds", 1.0),
+                ("second", 1.0),
+                ("secs", 1.0),
+                ("sec", 1.0),
+                ("s", 1.0),
+            ];
+            for (unit, mult) in english {
+                if let Some(rest) = after.strip_prefix(unit) {
+                    let boundary_ok = match rest.chars().next() {
+                        None => true,
+                        Some(next) => !next.is_ascii_alphabetic(),
+                    };
+                    if boundary_ok {
+                        multiplier = Some(*mult);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mult) = multiplier {
+            total += number * mult;
+            found = true;
+        }
+        index += len;
+    }
+    if found && total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 /// How the request wants to move in the song.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SeekRequest {
@@ -467,6 +542,7 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
     let asks_tidy = has(&["정리", "태그", "중복", "rename", "tidy", "분류", "나눠", "나누"]);
     let asks_clear = has(&["비워", "비우", "초기화", "지워", "clear"]);
     let asks_previous = has(&["이전", "전 곡", "전곡", "아까", "previous", "prev", "되돌"]);
+    let asks_generate = super::is_music_generation_request(request);
     steps.retain(|s| match s.kind {
         AgentStepKind::Volume => asks_volume,
         AgentStepKind::Seek => asks_seek,
@@ -475,6 +551,7 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
         AgentStepKind::Tidy => asks_tidy,
         AgentStepKind::QueueClear => asks_clear,
         AgentStepKind::Previous => asks_previous,
+        AgentStepKind::GenerateMusic => asks_generate,
         _ => true,
     });
 
@@ -498,6 +575,14 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
     if let Some(seek) = seek_from_request(request) {
         for s in steps.iter_mut().filter(|s| s.kind == AgentStepKind::Seek) {
             *s = seek_step(seek);
+        }
+    }
+    if let Some(duration) = duration_from_request(request) {
+        for s in steps
+            .iter_mut()
+            .filter(|s| s.kind == AgentStepKind::GenerateMusic)
+        {
+            s.seconds = duration;
         }
     }
 
@@ -891,5 +976,51 @@ mod tests {
         let number: serde_json::Value = serde_json::json!({"value": "0.7", "seconds": "30%"});
         assert_eq!(num_field(&number, "value"), Some(0.7));
         assert_eq!(num_field(&number, "seconds"), Some(30.0));
+    }
+
+    #[test]
+    fn reads_requested_song_duration() {
+        assert_eq!(duration_from_request("30초짜리 노래 만들어줘"), Some(30.0));
+        assert_eq!(duration_from_request("1분 30초 발라드 만들어줘"), Some(90.0));
+        assert_eq!(duration_from_request("2분짜리 재즈"), Some(120.0));
+        assert_eq!(duration_from_request("make a 45 second lofi song"), Some(45.0));
+        assert_eq!(duration_from_request("1 minute jazz tune"), Some(60.0));
+        assert_eq!(duration_from_request("2 min piano"), Some(120.0));
+        assert_eq!(duration_from_request("신나는 노래 만들어줘"), None);
+        assert_eq!(duration_from_request("3곡 받아줘"), None);
+    }
+
+    #[test]
+    fn keeps_generate_music_only_when_asked() {
+        let mut steps = vec![
+            AgentStep {
+                kind: AgentStepKind::SearchYoutube,
+                query: "jazz".into(),
+                id: "r1".into(),
+                ..Default::default()
+            },
+            AgentStep {
+                kind: AgentStepKind::GenerateMusic,
+                query: "jazz piano".into(),
+                seconds: 10.0,
+                ..Default::default()
+            },
+        ];
+        enforce("잔잔한 피아노 45초 만들어줘", &mut steps);
+        let generate: Vec<_> = steps
+            .iter()
+            .filter(|s| s.kind == AgentStepKind::GenerateMusic)
+            .collect();
+        assert_eq!(generate.len(), 1);
+        assert_eq!(generate[0].seconds, 45.0);
+        assert_eq!(generate[0].query, "jazz piano");
+
+        let mut steps = vec![AgentStep {
+            kind: AgentStepKind::GenerateMusic,
+            query: "jazz".into(),
+            ..Default::default()
+        }];
+        enforce("밤편지 틀어줘", &mut steps);
+        assert!(steps.is_empty());
     }
 }

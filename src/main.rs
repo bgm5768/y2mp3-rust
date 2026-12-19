@@ -15,6 +15,7 @@ mod fonts;
 mod library_ops;
 mod library;
 mod media_keys;
+mod music;
 mod player;
 mod providers;
 mod settings;
@@ -25,6 +26,7 @@ mod updater;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,17 @@ enum WorkerMessage {
     ToolInstalled(String, Result<String, String>),
     /// A YouTube thumbnail finished downloading.
     Thumbnail(String, Vec<u8>),
+    /// AI music generation progress (request id, status line).
+    MusicProgress(u64, String),
+    /// AI music generation finished: the saved song or an error, and whether
+    /// the user asked to hear it right away.
+    MusicDone(u64, Result<music::GeneratedSong, String>, bool),
+    /// Music backend probe finished.
+    MusicStatusChecked(music::MusicBackendStatus),
+    /// Progress line of the standalone ACE Music install.
+    MusicInstallProgress(String),
+    /// Standalone ACE Music install finished.
+    MusicInstallDone(Result<PathBuf, String>),
 }
 
 /// A song the assistant found on YouTube.
@@ -646,6 +659,8 @@ struct MuserApp {
     ai_request_id: u64,
     /// When the running request started (watchdog).
     ai_busy_since: Option<Instant>,
+    /// Cancel flag of the running AI music generation (kept while active).
+    music_cancel: Option<Arc<AtomicBool>>,
     /// Download jobs that should start playing as soon as they finish.
     agent_autoplay_jobs: std::collections::HashSet<usize>,
     /// Download jobs that should be added to the queue when they finish.
@@ -759,6 +774,7 @@ impl MuserApp {
             installing_tool: None,
             ai_request_id: 0,
             ai_busy_since: None,
+            music_cancel: None,
             agent_autoplay_jobs: std::collections::HashSet::new(),
             agent_queue_jobs: HashMap::new(),
             radio: None,
@@ -1360,6 +1376,112 @@ impl MuserApp {
         });
     }
 
+    /// Probe ComfyUI and the standalone ACE Music backend in the background.
+    fn check_music_status(&mut self) {
+        if self.settings_tab.music_checking {
+            return;
+        }
+        self.settings_tab.music_checking = true;
+        let config = music::MusicConfig::from_settings(&self.settings);
+        let tx = self.worker_tx.clone();
+        std::thread::spawn(move || {
+            let status = music::check_status(&config);
+            let _ = tx.send(WorkerMessage::MusicStatusChecked(status));
+        });
+    }
+
+    /// Download and install the standalone ACE Music backend.
+    fn install_ace_music(&mut self) {
+        if self.settings_tab.installing_music {
+            return;
+        }
+        self.settings_tab.installing_music = true;
+        self.settings_tab.music_message.clear();
+        self.settings_tab.music_progress = "ACE Music 설치를 준비하는 중...".into();
+        let tx = self.worker_tx.clone();
+        let progress_tx = tx.clone();
+        std::thread::spawn(move || {
+            let progress = move |line: String| {
+                let _ = progress_tx.send(WorkerMessage::MusicInstallProgress(line));
+            };
+            let cancel = AtomicBool::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                music::install_ace_standalone(&progress, &cancel)
+            }))
+            .unwrap_or_else(|_| Err("ACE Music 설치 중 오류가 발생했습니다.".to_string()));
+            let _ = tx.send(WorkerMessage::MusicInstallDone(result));
+        });
+    }
+
+    /// Generate an AI song in the background (ComfyUI first, ACE Music fallback).
+    fn start_music_generation(&mut self, step: &providers::AgentStep) {
+        if self.music_cancel.is_some() {
+            return;
+        }
+        let duration = if step.seconds > 0.0 {
+            step.seconds
+        } else {
+            music::DEFAULT_DURATION
+        };
+        let request = music::SongRequest {
+            caption: step.query.clone(),
+            lyrics: if step.lyrics.trim().is_empty() {
+                None
+            } else {
+                Some(step.lyrics.clone())
+            },
+            title: if step.title.trim().is_empty() {
+                None
+            } else {
+                Some(step.title.clone())
+            },
+            duration,
+            seed: None,
+        };
+        let config = music::MusicConfig::from_settings(&self.settings);
+        let autoplay = step.autoplay;
+        let tx = self.worker_tx.clone();
+        let id = self.next_request_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.music_cancel = Some(cancel.clone());
+        self.ai_tab.busy = true;
+        self.ai_busy_since = Some(Instant::now());
+        self.ai_tab.status = "음악을 생성하는 중...".into();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress = move |line: String| {
+                let _ = progress_tx.send(WorkerMessage::MusicProgress(id, line));
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                music::generate(&request, &config, &progress, &cancel)
+            }))
+            .unwrap_or_else(|_| Err("음악 생성 중 오류가 발생했습니다.".to_string()));
+            let _ = tx.send(WorkerMessage::MusicDone(id, result, autoplay));
+        });
+    }
+
+    /// Plan a music generation request locally (no AI account or model failure).
+    ///
+    /// Returns true when the request was a song-creation request and generation
+    /// has been started.
+    fn plan_music_locally(&mut self, prompt: &str) -> bool {
+        if !providers::is_music_generation_request(prompt) {
+            return false;
+        }
+        let mut steps: Vec<providers::AgentStep> = Vec::new();
+        providers::apply_intent_fallback(prompt, &mut steps);
+        providers::precision::enforce(prompt, &mut steps);
+        if !steps
+            .iter()
+            .any(|step| step.kind == providers::AgentStepKind::GenerateMusic)
+        {
+            return false;
+        }
+        self.ai_tab.last_prompt = prompt.to_string();
+        self.run_agent_plan(steps, String::new());
+        true
+    }
+
     /// The provider the AI downloader uses automatically.
     ///
     /// Whichever account is signed in (default account first) is used, so a
@@ -1782,10 +1904,13 @@ impl MuserApp {
                             self.run_agent_plan(steps, reply);
                         }
                         Err(e) => {
-                            self.ai_tab.busy = false;
-                            self.ai_tab.status = e.clone();
-                            self.ai_tab.messages.push(ChatMessage::assistant(e.clone()));
-                            self.show_toast(&e, true);
+                            let prompt = self.ai_tab.last_prompt.clone();
+                            if !self.plan_music_locally(&prompt) {
+                                self.ai_tab.busy = false;
+                                self.ai_tab.status = e.clone();
+                                self.ai_tab.messages.push(ChatMessage::assistant(e.clone()));
+                                self.show_toast(&e, true);
+                            }
                         }
                     }
                 }
@@ -2011,6 +2136,92 @@ impl MuserApp {
                             }
                         }
                     }
+                }
+                WorkerMessage::MusicProgress(id, line) => {
+                    if id == self.ai_request_id {
+                        self.ai_busy_since = Some(Instant::now());
+                        self.ai_tab.status = line;
+                    }
+                }
+                WorkerMessage::MusicDone(id, result, autoplay) => {
+                    if id != self.ai_request_id {
+                        continue;
+                    }
+                    self.music_cancel = None;
+                    self.ai_tab.busy = false;
+                    self.ai_busy_since = None;
+                    match result {
+                        Ok(song) => {
+                            let path = song.path.to_string_lossy().to_string();
+                            let message = format!(
+                                "🎵 '{}' 생성 완료! ({})\n저장 위치: {}",
+                                song.title, song.backend, path
+                            );
+                            self.ai_tab.status = format!("음악 생성 완료: {}", song.title);
+                            self.ai_tab.messages.push(ChatMessage::assistant(message));
+                            if autoplay {
+                                match self.player.play_file(&path) {
+                                    Ok(()) => {
+                                        self.remember_play(&path);
+                                        let note = format!("▶ 자동 재생: {}", song.title);
+                                        self.player_tab.status = note.clone();
+                                        self.ai_tab.status = note.clone();
+                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                    }
+                                    Err(e) => {
+                                        let note = format!("생성한 곡을 재생할 수 없습니다: {e}");
+                                        self.player_tab.status = note.clone();
+                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                    }
+                                }
+                            }
+                            self.show_toast(&format!("음악 저장 완료: {path}"), false);
+                        }
+                        Err(e) => {
+                            let cancelled = e == music::CANCELLED_MESSAGE;
+                            let message = if cancelled {
+                                e
+                            } else {
+                                format!("음악 생성 실패: {e}")
+                            };
+                            self.ai_tab.status = message.clone();
+                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                            if !cancelled {
+                                self.show_toast(&message, true);
+                            }
+                        }
+                    }
+                }
+                WorkerMessage::MusicStatusChecked(status) => {
+                    self.settings_tab.music_checking = false;
+                    self.settings_tab.music_status = Some(status);
+                }
+                WorkerMessage::MusicInstallProgress(line) => {
+                    self.settings_tab.music_progress = line;
+                }
+                WorkerMessage::MusicInstallDone(result) => {
+                    self.settings_tab.installing_music = false;
+                    match result {
+                        Ok(path) => {
+                            self.settings_tab.music_message =
+                                format!("ACE Music 설치 완료: {}", path.display());
+                            self.settings_tab.music_progress.clear();
+                            self.show_toast("ACE Music 설치 완료", false);
+                        }
+                        Err(e) => {
+                            let cancelled = e == music::CANCELLED_MESSAGE;
+                            let message = if cancelled {
+                                e
+                            } else {
+                                format!("ACE Music 설치 실패: {e}")
+                            };
+                            self.settings_tab.music_message = message.clone();
+                            if !cancelled {
+                                self.show_toast(&message, true);
+                            }
+                        }
+                    }
+                    self.check_music_status();
                 }
             }
         }
@@ -2260,6 +2471,9 @@ impl MuserApp {
 
     /// Stop the running request (the late result is ignored).
     fn cancel_ai_request(&mut self) {
+        if let Some(flag) = self.music_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.ai_request_id += 1;
         self.ai_tab.busy = false;
         self.ai_busy_since = None;
@@ -2286,6 +2500,10 @@ impl MuserApp {
             // Keep what they typed in the chat instead of losing it to a toast.
             self.ai_tab.messages.push(ChatMessage::user(prompt));
             self.ai_tab.last_prompt = prompt.to_string();
+            // AI music generation runs locally and does not need an AI account.
+            if self.plan_music_locally(prompt) {
+                return;
+            }
             self.ai_tab.messages.push(ChatMessage::assistant(
                 "AI 계정이 아직 연결되지 않았어요. 설정 탭에서 로그인하면 이 요청을 처리할게요.\n\
                  지금도 '다음 곡', '일시정지', '볼륨 30', '1분 30초로' 같은 짧은 명령은 바로 돼요.",
@@ -2772,6 +2990,19 @@ impl MuserApp {
                 providers::AgentStepKind::LibrarySummary => {
                     results.push(self.library_summary());
                 }
+                providers::AgentStepKind::GenerateMusic => {
+                    let seconds = if step.seconds > 0.0 {
+                        step.seconds
+                    } else {
+                        music::DEFAULT_DURATION
+                    };
+                    results.push(format!(
+                        "🎵 AI 음악을 생성합니다... (약 {:.0}초, 다운로드 폴더에 저장)",
+                        seconds
+                    ));
+                    self.start_music_generation(step);
+                    has_async = true;
+                }
                 providers::AgentStepKind::None => {}
             }
         }
@@ -2784,7 +3015,11 @@ impl MuserApp {
         let radio_started = steps
             .iter()
             .any(|step| step.kind == providers::AgentStepKind::AutoDj && step.enabled);
-        if self.player_tab.auto_dj && radio_fetches && radio_started {
+        if self.player_tab.auto_dj
+            && radio_fetches
+            && radio_started
+            && self.music_cancel.is_none()
+        {
             let idle = self.player.current_path().is_empty() && self.agent_autoplay_jobs.is_empty();
             let plays_own_song = steps.iter().any(|step| {
                 matches!(
@@ -2792,6 +3027,7 @@ impl MuserApp {
                     providers::AgentStepKind::Play
                         | providers::AgentStepKind::Download
                         | providers::AgentStepKind::QueueAdd
+                        | providers::AgentStepKind::GenerateMusic
                 )
             });
             // "더 좋은 노래 틀어줘 / 바로 틀어줘 / 시티팝으로 바꿔줘" while the
@@ -2807,6 +3043,7 @@ impl MuserApp {
         } else if self.player_tab.auto_dj
             && self.player.current_path().is_empty()
             && self.agent_autoplay_jobs.is_empty()
+            && self.music_cancel.is_none()
         {
             let blocked = self.auto_dj_blocked_paths();
             let track = self
@@ -5162,7 +5399,9 @@ impl eframe::App for MuserApp {
 
         // Auto DJ: when the track ends the assistant picks the next one.
         if self.player.take_finished() {
-            if self.player_tab.auto_dj {
+            if self.music_cancel.is_some() {
+                // An AI song is being generated: let it finish first.
+            } else if self.player_tab.auto_dj {
                 self.start_auto_dj();
             } else {
                 self.on_song_finished();
@@ -5170,18 +5409,23 @@ impl eframe::App for MuserApp {
         }
 
         // Watchdog: a request that never answers must not block the app.
+        // Music generation can take many minutes (model download, synthesis),
+        // so its own progress and cancel handle govern it instead.
         if self.ai_tab.busy {
-            let since = self.ai_busy_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(240) {
-                self.ai_request_id += 1;
-                self.ai_tab.busy = false;
-                self.ai_busy_since = None;
-                let message = "요청이 너무 오래 걸려 중단했습니다. 다시 시도해보세요.".to_string();
-                self.ai_tab.status = message.clone();
-                self.ai_tab
-                    .messages
-                    .push(ChatMessage::assistant(message.clone()));
-                self.show_toast(&message, true);
+            if self.music_cancel.is_none() {
+                let since = self.ai_busy_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(240) {
+                    self.ai_request_id += 1;
+                    self.ai_tab.busy = false;
+                    self.ai_busy_since = None;
+                    let message =
+                        "요청이 너무 오래 걸려 중단했습니다. 다시 시도해보세요.".to_string();
+                    self.ai_tab.status = message.clone();
+                    self.ai_tab
+                        .messages
+                        .push(ChatMessage::assistant(message.clone()));
+                    self.show_toast(&message, true);
+                }
             }
         } else {
             self.ai_busy_since = None;
@@ -5587,6 +5831,11 @@ impl eframe::App for MuserApp {
                 }
             }
             Tab::Settings => {
+                if self.settings_tab.music_status.is_none()
+                    && !self.settings_tab.music_checking
+                {
+                    self.check_music_status();
+                }
                 let mut view = SettingsTabView {
                     state: &mut self.settings_tab,
                     accounts: &self.settings.accounts,
@@ -5602,6 +5851,11 @@ impl eframe::App for MuserApp {
                     usage_by_account: &self.usage_by_account,
                     tool_status: &self.tool_status,
                     installing: self.installing_tool.as_deref(),
+                    music_backend: &mut self.settings.music_backend,
+                    comfyui_url: &mut self.settings.comfyui_url,
+                    comfyui_model: &mut self.settings.comfyui_model,
+                    acemusic_path: &mut self.settings.acemusic_path,
+                    music_auto_install: &mut self.settings.music_auto_install,
                 };
                 for action in view.show(ui) {
                     match action {
@@ -5693,6 +5947,23 @@ impl eframe::App for MuserApp {
                             let ctx = ui.ctx().clone();
                             self.set_light_theme(&ctx, light);
                         }
+                        SettingsAction::SetMusicBackend(backend) => {
+                            self.settings.music_backend = backend;
+                            self.save();
+                            self.settings_tab.music_status = None;
+                            self.settings_tab.music_message.clear();
+                        }
+                        SettingsAction::SetMusicAutoInstall(enabled) => {
+                            self.settings.music_auto_install = enabled;
+                            self.save();
+                            self.settings_tab.music_status = None;
+                        }
+                        SettingsAction::MusicSettingsChanged => {
+                            self.save();
+                            self.settings_tab.music_status = None;
+                        }
+                        SettingsAction::CheckMusicStatus => self.check_music_status(),
+                        SettingsAction::InstallAcemusic => self.install_ace_music(),
                     }
                 }
             }

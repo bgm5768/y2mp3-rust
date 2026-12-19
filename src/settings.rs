@@ -110,6 +110,13 @@ pub struct Settings {
     pub skip_sponsors: bool,
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
+    /// Local AI music backend: "auto", "comfyui" or "ace".
+    pub music_backend: String,
+    pub comfyui_url: String,
+    pub comfyui_model: String,
+    pub acemusic_path: String,
+    /// Install the standalone ACE Music backend automatically when missing.
+    pub music_auto_install: bool,
     pub accounts: Vec<ProviderAccount>,
     pub default_account_id: String,
     pub ai_limit: u32,
@@ -145,6 +152,11 @@ impl Default for Settings {
             skip_sponsors: true,
             ytdlp_path: String::new(),
             ffmpeg_path: String::new(),
+            music_backend: "auto".into(),
+            comfyui_url: "http://127.0.0.1:8188".into(),
+            comfyui_model: "ace_music_v1_flash_int8_convrot.safetensors".into(),
+            acemusic_path: String::new(),
+            music_auto_install: true,
             accounts: Vec::new(),
             default_account_id: String::new(),
             ai_limit: 5,
@@ -321,6 +333,19 @@ mod tests {
     fn old_settings_skip_sponsor_segments_by_default() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(settings.skip_sponsors);
+    }
+
+    #[test]
+    fn music_defaults_apply_to_old_settings() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.music_backend, "auto");
+        assert_eq!(settings.comfyui_url, "http://127.0.0.1:8188");
+        assert_eq!(
+            settings.comfyui_model,
+            "ace_music_v1_flash_int8_convrot.safetensors"
+        );
+        assert!(settings.acemusic_path.is_empty());
+        assert!(settings.music_auto_install);
     }
 
     #[test]

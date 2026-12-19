@@ -24,6 +24,12 @@ pub struct SettingsTabState {
     pub login_message: String,
     /// Text currently typed into the Gemini API key field.
     pub gemini_key_input: String,
+    /// Last probed state of the local AI music backends.
+    pub music_status: Option<crate::music::MusicBackendStatus>,
+    pub music_checking: bool,
+    pub installing_music: bool,
+    pub music_progress: String,
+    pub music_message: String,
 }
 
 impl Default for SettingsTabState {
@@ -32,6 +38,11 @@ impl Default for SettingsTabState {
             pending_login: None,
             login_message: String::new(),
             gemini_key_input: String::new(),
+            music_status: None,
+            music_checking: false,
+            installing_music: false,
+            music_progress: String::new(),
+            music_message: String::new(),
         }
     }
 }
@@ -59,6 +70,16 @@ pub enum SettingsAction {
     SetSkipSponsors(bool),
     /// Light (true) or dark (false) colours.
     SetLightTheme(bool),
+    /// Music backend: "auto", "comfyui" or "ace".
+    SetMusicBackend(String),
+    /// Auto-install standalone ACE Music when missing.
+    SetMusicAutoInstall(bool),
+    /// Music backend fields changed: save them.
+    MusicSettingsChanged,
+    /// Probe ComfyUI and ACE Music again.
+    CheckMusicStatus,
+    /// Install standalone ACE Music.
+    InstallAcemusic,
 }
 
 pub struct SettingsTabView<'a> {
@@ -76,6 +97,11 @@ pub struct SettingsTabView<'a> {
     pub usage_by_account: &'a [(String, String)],
     pub tool_status: &'a crate::deps::ToolStatus,
     pub installing: Option<&'a str>,
+    pub music_backend: &'a mut String,
+    pub comfyui_url: &'a mut String,
+    pub comfyui_model: &'a mut String,
+    pub acemusic_path: &'a mut String,
+    pub music_auto_install: &'a mut bool,
 }
 
 impl SettingsTabView<'_> {
@@ -92,6 +118,8 @@ impl SettingsTabView<'_> {
                 common::full_card(ui, |ui| self.show_accounts(ui, &mut actions));
                 ui.add_space(10.0);
                 common::full_card(ui, |ui| self.show_playback(ui, &mut actions));
+                ui.add_space(10.0);
+                common::full_card(ui, |ui| self.show_ai_music(ui, &mut actions));
                 ui.add_space(10.0);
                 common::full_card(ui, |ui| self.show_folders(ui, &mut actions));
                 ui.add_space(10.0);
@@ -175,6 +203,190 @@ impl SettingsTabView<'_> {
             )
             .wrap(),
         );
+    }
+
+    /// Local AI music generation backend selection and status.
+    fn show_ai_music(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        common::section_title(
+            ui,
+            "AI 음악 생성",
+            "채팅에서 \"노래 만들어줘\"라고 하면 로컬 AI가 곡을 만들고 다운로드 폴더에 자동 저장해요. \
+             ComfyUI(ACE Music)를 먼저 쓰고, 없으면 ACE Music을 자동으로 설치해 이어서 만들어요.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("백엔드");
+            let selected = match self.music_backend.trim().to_ascii_lowercase().as_str() {
+                "comfyui" => 1,
+                "ace" => 2,
+                _ => 0,
+            };
+            if let Some(i) = common::segmented(ui, &["자동", "ComfyUI", "ACE Music"], selected) {
+                let backend = match i {
+                    0 => "auto",
+                    1 => "comfyui",
+                    _ => "ace",
+                };
+                actions.push(SettingsAction::SetMusicBackend(backend.to_string()));
+            }
+            if ui
+                .add_enabled(!self.state.music_checking, egui::Button::new("상태 확인"))
+                .clicked()
+            {
+                actions.push(SettingsAction::CheckMusicStatus);
+            }
+            if self.state.music_checking {
+                ui.label(RichText::new("확인 중...").small().color(common::muted()));
+            }
+        });
+
+        if let Some(status) = self.state.music_status.clone() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if status.comfyui_ready {
+                    common::badge(ui, "ComfyUI 준비됨", common::ok_color());
+                } else {
+                    common::badge(ui, "ComfyUI 사용 불가", common::muted());
+                }
+                if status.ace_service.is_some() {
+                    common::badge(ui, "ACE Music 실행 중", common::ok_color());
+                } else if status.ace_exe.is_some() {
+                    common::badge(ui, "ACE Music 설치됨", common::ok_color());
+                } else {
+                    common::badge(ui, "ACE Music 없음", common::muted());
+                }
+            });
+            let summary_color = if status.selected == "none" {
+                common::warn_color()
+            } else {
+                common::subtle()
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(status.summary.clone())
+                        .small()
+                        .color(summary_color),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("ComfyUI: {}", status.comfyui_detail))
+                        .small()
+                        .color(common::muted()),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("ACE Music: {}", status.ace_detail))
+                        .small()
+                        .color(common::muted()),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(6.0);
+        let mut auto_install = *self.music_auto_install;
+        if ui
+            .checkbox(
+                &mut auto_install,
+                "ACE Music이 없으면 자동으로 설치 (ComfyUI를 쓸 수 없을 때)",
+            )
+            .on_hover_text(
+                "처음 한 번은 ACE Music 프로그램과 모델을 내려받아 앱 도구 폴더에 설치합니다. \
+                 설치 후에는 채팅에서 바로 음악을 만들 수 있어요.",
+            )
+            .changed()
+        {
+            actions.push(SettingsAction::SetMusicAutoInstall(auto_install));
+        }
+
+        egui::CollapsingHeader::new("백엔드 상세 설정")
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("ComfyUI 주소");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut *self.comfyui_url)
+                                .hint_text("http://127.0.0.1:8188")
+                                .desired_width(ui.available_width().max(120.0)),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("ComfyUI 모델");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut *self.comfyui_model)
+                                .hint_text("ace_music_v1_flash_int8_convrot.safetensors")
+                                .desired_width(ui.available_width().max(120.0)),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("acemusic 경로");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut *self.acemusic_path)
+                                .hint_text("비워두면 자동으로 찾기")
+                                .desired_width(ui.available_width().max(120.0)),
+                        )
+                        .changed();
+                });
+                if changed {
+                    actions.push(SettingsAction::MusicSettingsChanged);
+                }
+            });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let busy = self.state.installing_music;
+            let installed = self
+                .state
+                .music_status
+                .as_ref()
+                .map(|s| s.ace_exe.is_some() || s.ace_service.is_some())
+                .unwrap_or(false);
+            let label = if busy {
+                "ACE Music 설치 중..."
+            } else if installed {
+                "ACE Music 다시 설치/업데이트"
+            } else {
+                "ACE Music 지금 설치"
+            };
+            if ui
+                .add_enabled(!busy, common::primary_button(label))
+                .on_hover_text(
+                    "공식 ACE Music 설치 스크립트로 앱 도구 폴더에 설치합니다. \
+                     처음에는 모델 다운로드로 시간이 걸려요.",
+                )
+                .clicked()
+            {
+                actions.push(SettingsAction::InstallAcemusic);
+            }
+            if let Some(status) = &self.state.music_status {
+                if status.will_install() && !busy {
+                    ui.label(
+                        RichText::new("처음 생성할 때 자동으로 설치됩니다.")
+                            .small()
+                            .color(common::muted()),
+                    );
+                }
+            }
+        });
+        if self.state.installing_music && !self.state.music_progress.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(self.state.music_progress.clone()).small()).wrap(),
+            );
+        }
+        if !self.state.music_message.is_empty() {
+            ui.add(
+                egui::Label::new(RichText::new(self.state.music_message.clone()).small()).wrap(),
+            );
+        }
     }
 
     /// One card per account — never breaks, no matter how long the text is.
