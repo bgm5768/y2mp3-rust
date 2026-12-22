@@ -20,18 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Stop before anything is built or published: a release that reaches only
-      # one repository, or whose tag differs from the version inside the app
-      # (the app would install it again on every start), is worse than none.
-      - name: Check the release can finish
+      # The app would install a release again on every start if its tag were
+      # newer than the version inside it.
+      - name: Check the tag matches the version
         shell: pwsh
         env:
-          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if (-not $env:RELEASES_TOKEN) {
-            throw "RELEASES_TOKEN secret is missing. Add it under Settings > Secrets and variables > Actions."
-          }
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "v$version" }
           if ($tag -ne "v$version") {
@@ -105,8 +100,8 @@ jobs:
       # The app reads updates from a separate public repository that holds only
       # the built files, so the source repository can be private. 0.1.6 and
       # older look in the source repository, which is why both get the release.
-      # Needs the RELEASES_TOKEN secret: a fine-grained token with
-      # "Contents: Read and write" on bgm5768/y2mp3-rust-releases only.
+      # Without the RELEASES_TOKEN secret (a fine-grained token with "Contents:
+      # Read and write" on that repository only) this is done by hand: see README.
       - name: Publish to public release repository
         shell: pwsh
         env:
@@ -114,6 +109,10 @@ jobs:
           TAG: ${{ steps.package.outputs.TAG }}
           VERSION: ${{ steps.package.outputs.VERSION }}
         run: |
+          if (-not $env:GH_TOKEN) {
+            Write-Output "::warning::Not in y2mp3-rust-releases yet, so apps do not see this update. Copy the files as README describes."
+            exit 0
+          }
           $ghArgs = @(
             'release', 'create', $env:TAG,
             'dist/muser.exe',
