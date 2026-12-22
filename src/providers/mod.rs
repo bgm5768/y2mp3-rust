@@ -21,7 +21,7 @@ impl ProviderKind {
     pub fn label(&self) -> &'static str {
         match self {
             ProviderKind::Gemini => "Gemini",
-            ProviderKind::Codex => "Codex",
+            ProviderKind::Codex => "ChatGPT",
             ProviderKind::Claude => "Claude",
         }
     }
@@ -38,10 +38,13 @@ impl ProviderKind {
         [ProviderKind::Gemini, ProviderKind::Codex, ProviderKind::Claude]
     }
 
-    /// Providers offered on the sign-in buttons. Only Gemini: Codex and
-    /// Claude sign-in were removed from the app.
-    pub fn login_choices() -> [ProviderKind; 1] {
-        [ProviderKind::Gemini]
+    /// Providers with a browser sign-in. Claude connects with an API key only.
+    pub fn login_choices() -> Vec<ProviderKind> {
+        let mut choices = vec![ProviderKind::Codex];
+        if gemini::has_login_client() {
+            choices.insert(0, ProviderKind::Gemini);
+        }
+        choices
     }
 
     pub fn from_slug(slug: &str) -> Option<Self> {
@@ -143,19 +146,25 @@ pub struct LoginHandle {
 }
 
 /// Kick off a browser login for the given provider in a background thread.
-pub fn start_login(kind: ProviderKind) -> LoginHandle {
+/// `previous` is the signed-out account to sign in to again, if any.
+pub fn start_login(
+    kind: ProviderKind,
+    previous: Option<crate::settings::ProviderAccount>,
+) -> LoginHandle {
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
         let _ = tx.send(LoginEvent::Started { kind });
         let result = match kind {
             ProviderKind::Gemini => gemini::login(&tx),
-            ProviderKind::Codex => codex::login(&tx),
-            ProviderKind::Claude => claude::login(&tx),
+            ProviderKind::Codex => codex::login(&tx, previous.as_ref()),
+            ProviderKind::Claude => Err("Claude는 API 키로 연결해 주세요.".into()),
         };
         match result {
             Ok(account) => {
-                let message = if account.notice.is_empty() {
+                let message = if kind == ProviderKind::Codex {
+                    "ChatGPT 플랜을 사용해요. 이 앱의 AI 사용량은 내 ChatGPT 플랜에서 나가고, ChatGPT 설정에서 관리할 수 있어요.".into()
+                } else if account.notice.is_empty() {
                     format!("{} 로그인 완료", kind.label())
                 } else {
                     format!("{} 로그인됨 · Google 계정 확인이 필요해요", kind.label())
@@ -186,7 +195,7 @@ pub fn refresh_token(kind: ProviderKind, account: &mut crate::settings::Provider
     match kind {
         ProviderKind::Gemini => gemini::refresh(account),
         ProviderKind::Codex => codex::refresh(account),
-        ProviderKind::Claude => claude::refresh(account),
+        ProviderKind::Claude => false, // API keys do not expire
     }
 }
 

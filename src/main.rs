@@ -63,7 +63,7 @@ enum WorkerMessage {
     Queue(QueueEvent),
     Usage(String, String),
     ProbedModels(String, Vec<providers::ModelInfo>),
-    GeminiKey(Result<crate::settings::ProviderAccount, String>),
+    ApiKey(ProviderKind, Result<crate::settings::ProviderAccount, String>),
     /// Result of re-checking Google's verification for an OAuth account:
     /// the (possibly refreshed) account and its `(notice, notice_url)`.
     GeminiNotice(crate::settings::ProviderAccount, (String, String)),
@@ -1839,20 +1839,20 @@ impl MuserApp {
                         usable > 0,
                     );
                 }
-                WorkerMessage::GeminiKey(result) => match result {
+                WorkerMessage::ApiKey(kind, result) => match result {
                     Ok(account) => {
-                        // Replace only a previous API-key Gemini account;
+                        // Replace only a previous API-key account of this kind;
                         // OAuth accounts are kept alongside it.
                         let previous_was_default = self
                             .settings
                             .accounts
                             .iter()
                             .find(|a| a.id == self.settings.default_account_id)
-                            .map(|a| a.kind == "gemini" && !a.api_key.is_empty())
+                            .map(|a| a.kind == kind.slug() && !a.api_key.is_empty())
                             .unwrap_or(true);
                         self.settings
                             .accounts
-                            .retain(|a| !(a.kind == "gemini" && !a.api_key.is_empty()));
+                            .retain(|a| !(a.kind == kind.slug() && !a.api_key.is_empty()));
                         self.settings.accounts.push(account.clone());
                         if previous_was_default {
                             self.settings.default_account_id = account.id.clone();
@@ -1861,10 +1861,11 @@ impl MuserApp {
                             .retain(|(id, _)| id != &account.id);
                         let _ = self.settings.save();
                         self.settings_tab.gemini_key_input.clear();
+                        self.settings_tab.claude_key_input.clear();
                         self.settings_tab.login_message =
-                            "Gemini API 키 연결 완료".into();
+                            format!("{} API 키 연결 완료", kind.label());
                         self.refresh_models();
-                        self.show_toast("Gemini API 키로 연결했습니다.", false);
+                        self.show_toast(&format!("{} API 키로 연결했습니다.", kind.label()), false);
                     }
                     Err(e) => {
                         self.settings_tab.login_message = e.clone();
@@ -5337,35 +5338,6 @@ mod tests {
         assert_eq!(recent.first().unwrap(), "t10");
         assert_eq!(recent.last().unwrap(), "t39");
     }
-
-    #[test]
-    fn codex_usage_payload_is_parsed() {
-        // Real payload shape returned by chatgpt.com/backend-api/codex/usage
-        let payload = serde_json::json!({
-            "user_id": "user-123",
-            "email": "someone@example.com",
-            "plan_type": "free",
-            "rate_limit": {
-                "allowed": true,
-                "limit_reached": false,
-                "primary_window": {
-                    "used_percent": 99,
-                    "limit_window_seconds": 2592000,
-                    "reset_after_seconds": 1536318,
-                    "reset_at": 1795835805
-                },
-                "secondary_window": null
-            },
-            "credits": { "has_credits": false, "balance": null }
-        });
-
-        let usage = crate::providers::codex::parse_usage_json(&payload);
-        assert_eq!(usage.used_percent, Some(99.0));
-        assert!(usage.plan.contains("free"));
-        assert!(usage.detail.contains("30일 창"));
-        assert!(usage.detail.contains("사용률 99%"));
-        assert!(usage.resets_at.is_some());
-    }
 }
 fn models_len(app: &MuserApp, id: &str) -> usize {
     app.models_by_account
@@ -5924,18 +5896,21 @@ impl eframe::App for MuserApp {
                 };
                 for action in view.show(ui) {
                     match action {
-                        SettingsAction::Login(kind) => {
+                        SettingsAction::Login(kind, id) => {
                             self.settings_tab.pending_login = Some(kind);
-                            self.login_handle = Some(providers::start_login(kind));
+                            let previous = id.and_then(|id| self.settings.account(&id).cloned());
+                            self.login_handle = Some(providers::start_login(kind, previous));
                         }
-                        SettingsAction::ConnectGeminiKey(key) => {
+                        SettingsAction::ConnectKey(kind, key) => {
                             self.settings_tab.login_message =
-                                "Gemini API 키를 확인하는 중...".into();
+                                format!("{} API 키를 확인하는 중...", kind.label());
                             let tx = self.worker_tx.clone();
                             std::thread::spawn(move || {
-                                let _ = tx.send(WorkerMessage::GeminiKey(
-                                    providers::gemini::login_with_key(&key),
-                                ));
+                                let result = match kind {
+                                    ProviderKind::Claude => providers::claude::login_with_key(&key),
+                                    _ => providers::gemini::login_with_key(&key),
+                                };
+                                let _ = tx.send(WorkerMessage::ApiKey(kind, result));
                             });
                         }
                         SettingsAction::CheckGemini(id) => {

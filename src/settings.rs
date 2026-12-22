@@ -45,10 +45,11 @@ pub struct ProviderAccount {
     pub refresh_token: String,
     pub expires_at: u64,
     pub model: String,
-    /// API-key based sign-in (currently only Gemini). Empty for OAuth accounts.
+    /// API-key based connection (Gemini, Claude). Empty for OAuth accounts.
     #[serde(default)]
     pub api_key: String,
-    /// OAuth client that issued the tokens (e.g. `antigravity`). Empty for
+    /// OAuth client that issued the tokens (e.g. `antigravity`, or the id
+    /// ChatGPT issued to this app). Empty for
     /// accounts created before client tracking was added.
     #[serde(default)]
     pub client: String,
@@ -223,9 +224,13 @@ impl Settings {
                 }
             }
         }
-        // Only Gemini sign-in is offered now. Codex and Claude accounts
-        // saved by older versions are dropped so the app never picks them.
-        self.accounts.retain(|account| account.kind == "gemini");
+        // Versions up to 0.1.5 saved ChatGPT and Claude tokens that this app
+        // can no longer use: keep only the kinds of connection it offers now.
+        self.accounts.retain(|account| match account.kind.as_str() {
+            "codex" => !account.client.is_empty(),
+            "claude" => !account.api_key.is_empty(),
+            kind => kind == "gemini",
+        });
         if self.account(&self.default_account_id).is_none() {
             self.default_account_id.clear();
         }
@@ -289,9 +294,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_gemini_accounts_survive_loading() {
+    fn old_codex_and_claude_accounts_are_dropped() {
         let mut settings = super::Settings::default();
-        for (id, kind) in [("g", "gemini"), ("c", "codex"), ("a", "claude")] {
+        for (id, kind, key, client) in [
+            ("g", "gemini", "", ""),
+            ("c", "codex", "", ""),
+            ("a", "claude", "", ""),
+            ("c2", "codex", "", "oaiapp_1"),
+            ("a2", "claude", "key", ""),
+        ] {
             settings.accounts.push(super::ProviderAccount {
                 id: id.into(),
                 kind: kind.into(),
@@ -301,8 +312,8 @@ mod tests {
                 refresh_token: String::new(),
                 expires_at: 0,
                 model: String::new(),
-                api_key: String::new(),
-                client: String::new(),
+                api_key: key.into(),
+                client: client.into(),
                 notice: String::new(),
                 notice_url: String::new(),
                 usage: Default::default(),
@@ -310,8 +321,8 @@ mod tests {
         }
         settings.default_account_id = "c".into();
         settings.migrate();
-        let kinds: Vec<_> = settings.accounts.iter().map(|a| a.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["gemini"]);
+        let ids: Vec<_> = settings.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["g", "c2", "a2"]);
         assert!(settings.default_account_id.is_empty());
     }
 

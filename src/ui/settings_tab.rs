@@ -24,6 +24,7 @@ pub struct SettingsTabState {
     pub login_message: String,
     /// Text currently typed into the Gemini API key field.
     pub gemini_key_input: String,
+    pub claude_key_input: String,
     /// Last probed state of the local AI music backends.
     pub music_status: Option<crate::music::MusicBackendStatus>,
     pub music_checking: bool,
@@ -38,6 +39,7 @@ impl Default for SettingsTabState {
             pending_login: None,
             login_message: String::new(),
             gemini_key_input: String::new(),
+            claude_key_input: String::new(),
             music_status: None,
             music_checking: false,
             installing_music: false,
@@ -48,8 +50,9 @@ impl Default for SettingsTabState {
 }
 
 pub enum SettingsAction {
-    Login(ProviderKind),
-    ConnectGeminiKey(String),
+    /// Browser sign-in; the id names the signed-out account to sign in to again.
+    Login(ProviderKind, Option<String>),
+    ConnectKey(ProviderKind, String),
     Logout(String),
     Delete(String),
     SetDefault(String),
@@ -409,9 +412,9 @@ impl SettingsTabView<'_> {
             ui,
             "AI 계정",
             if google_login {
-                "Google 로그인 또는 무료 AI Studio API 키로 연결해요. 연결하면 사용량과 모델을 고를 수 있어요."
+                "Google·ChatGPT 로그인이나 API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
             } else {
-                "무료 AI Studio API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
+                "ChatGPT 로그인이나 API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
             },
         );
 
@@ -427,24 +430,24 @@ impl SettingsTabView<'_> {
         }
 
         ui.add_space(4.0);
-        if google_login {
-            ui.horizontal_wrapped(|ui| {
-                for kind in ProviderKind::login_choices() {
-                    let label = match self.state.pending_login {
-                        Some(k) if k == kind => format!("{} 로그인 중...", kind.label()),
-                        _ => format!("{} 로그인", kind.label()),
-                    };
-                    let busy = self.state.pending_login.is_some();
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(label))
-                        .on_hover_text("브라우저에서 로그인합니다")
-                        .clicked()
-                    {
-                        actions.push(SettingsAction::Login(kind));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            for kind in ProviderKind::login_choices() {
+                let label = match (self.state.pending_login, kind) {
+                    (Some(k), _) if k == kind => format!("{} 로그인 중...", kind.label()),
+                    // OpenAI asks for its "Continue with ChatGPT" wording.
+                    (_, ProviderKind::Codex) => "ChatGPT로 계속하기 (Codex)".into(),
+                    _ => format!("{} 로그인", kind.label()),
+                };
+                let busy = self.state.pending_login.is_some();
+                if ui
+                    .add_enabled(!busy, egui::Button::new(label))
+                    .on_hover_text("브라우저에서 로그인합니다")
+                    .clicked()
+                {
+                    actions.push(SettingsAction::Login(kind, None));
                 }
-            });
-        }
+            }
+        });
 
         // Free AI Studio API key. This is the reliable free path when Google
         // asks the account for verification or retires the OAuth login.
@@ -457,58 +460,31 @@ impl SettingsTabView<'_> {
         egui::CollapsingHeader::new("Gemini API 키로 연결 (무료)")
             .default_open(key_should_open)
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            if google_login {
-                                "Google 로그인이 '계정 확인 필요'로 막히면 무료 API 키로 바로 쓸 수 있어요. \
-                                 AI Studio 키는 결제 없이 무료 한도로 동작합니다."
-                            } else {
-                                "AI Studio 키는 결제 없이 무료 한도로 동작합니다."
-                            },
-                        )
-                        .small()
-                        .color(common::muted()),
-                    )
-                    .wrap(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "1. 아래 '무료 키 발급'을 누르고 Google 계정으로 로그인\n\
+                let intro = if google_login {
+                    "Google 로그인이 '계정 확인 필요'로 막히면 무료 API 키로 바로 쓸 수 있어요. \
+                     AI Studio 키는 결제 없이 무료 한도로 동작합니다."
+                } else {
+                    "AI Studio 키는 결제 없이 무료 한도로 동작합니다."
+                };
+                let steps = "1. 아래 '무료 키 발급'을 누르고 Google 계정으로 로그인\n\
                              2. 'Create API key'를 눌러 키 만들기\n\
-                             3. AIza... 로 시작하는 키를 복사해 아래에 붙여넣기",
-                        )
-                        .small()
-                        .color(common::muted()),
-                    )
-                    .wrap(),
-                );
-                // Full-width key field on its own row.
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.state.gemini_key_input)
-                        .password(true)
-                        .hint_text("AIza...")
-                        .desired_width(ui.available_width().max(120.0)),
-                );
-                // Buttons below the field, wrapped so they never leave the window.
-                let mut connect = false;
-                ui.horizontal_wrapped(|ui| {
-                    let ready = !self.state.gemini_key_input.trim().is_empty();
-                    if ui
-                        .add_enabled(ready, egui::Button::new("API 키로 연결"))
-                        .clicked()
-                    {
-                        connect = true;
-                    }
-                    if ui.button("무료 키 발급").clicked() {
-                        let _ = open::that("https://aistudio.google.com/apikey");
-                    }
-                });
-                if connect {
-                    actions.push(SettingsAction::ConnectGeminiKey(
-                        self.state.gemini_key_input.trim().to_string(),
-                    ));
+                             3. AIza... 로 시작하는 키를 복사해 아래에 붙여넣기";
+                let input = &mut self.state.gemini_key_input;
+                if key_form(ui, intro, steps, input, "AIza...", "무료 키 발급", "https://aistudio.google.com/apikey") {
+                    actions.push(SettingsAction::ConnectKey(ProviderKind::Gemini, input.trim().into()));
+                }
+            });
+        egui::CollapsingHeader::new("Claude API 키로 연결 (유료)")
+            .default_open(false)
+            .show(ui, |ui| {
+                let intro = "Claude Pro·Max 구독은 다른 앱에서 로그인해 쓸 수 없어서 API 키로 연결해요. \
+                             구독과 별개로 쓴 만큼 요금이 나갑니다.";
+                let steps = "1. 아래 '키 만들기'를 누르고 Claude Console에 로그인\n\
+                             2. 결제 수단이나 크레딧을 등록하고 키 만들기\n\
+                             3. sk-ant-... 로 시작하는 키를 복사해 아래에 붙여넣기";
+                let input = &mut self.state.claude_key_input;
+                if key_form(ui, intro, steps, input, "sk-ant-...", "키 만들기", "https://platform.claude.com/settings/keys") {
+                    actions.push(SettingsAction::ConnectKey(ProviderKind::Claude, input.trim().into()));
                 }
             });
 
@@ -663,7 +639,11 @@ impl SettingsTabView<'_> {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if logged {
-                        if ui.button("사용량").clicked() {
+                        if account.kind == "codex" {
+                            if ui.button("사용량 관리").clicked() {
+                                let _ = open::that(crate::providers::codex::USAGE_URL);
+                            }
+                        } else if ui.button("사용량").clicked() {
                             actions.push(SettingsAction::RefreshUsage(account.id.clone()));
                         }
                         if !account.notice.is_empty() && ui.button("다시 확인").clicked() {
@@ -675,13 +655,14 @@ impl SettingsTabView<'_> {
                         if ui.button("사용 가능 확인").clicked() {
                             actions.push(SettingsAction::ProbeModels(account.id.clone()));
                         }
-                        if ui.button("로그아웃").clicked() {
+                        // An API key has no session to end: it is removed with 삭제.
+                        if account.api_key.is_empty() && ui.button("로그아웃").clicked() {
                             actions.push(SettingsAction::Logout(account.id.clone()));
                         }
                     } else if ui.button("로그인").clicked() {
                         let kind = ProviderKind::from_slug(&account.kind)
                             .unwrap_or(ProviderKind::Gemini);
-                        actions.push(SettingsAction::Login(kind));
+                        actions.push(SettingsAction::Login(kind, Some(account.id.clone())));
                     }
                     if !is_default && logged && ui.button("기본으로").clicked() {
                         actions.push(SettingsAction::SetDefault(account.id.clone()));
@@ -824,4 +805,38 @@ impl SettingsTabView<'_> {
 /// Width for the account name label.
 fn name_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() * 0.45).clamp(120.0, 420.0)
+}
+
+/// Explanation, key field and buttons. Returns true when the user connects.
+fn key_form(
+    ui: &mut egui::Ui,
+    intro: &str,
+    steps: &str,
+    input: &mut String,
+    hint: &str,
+    issue: &str,
+    issue_url: &str,
+) -> bool {
+    for text in [intro, steps] {
+        ui.add(egui::Label::new(RichText::new(text).small().color(common::muted())).wrap());
+    }
+    // Full-width key field on its own row.
+    ui.add(
+        egui::TextEdit::singleline(input)
+            .password(true)
+            .hint_text(hint)
+            .desired_width(ui.available_width().max(120.0)),
+    );
+    // Buttons below the field, wrapped so they never leave the window.
+    ui.horizontal_wrapped(|ui| {
+        let ready = !input.trim().is_empty();
+        let connect = ui
+            .add_enabled(ready, egui::Button::new("API 키로 연결"))
+            .clicked();
+        if ui.button(issue).clicked() {
+            let _ = open::that(issue_url);
+        }
+        connect
+    })
+    .inner
 }

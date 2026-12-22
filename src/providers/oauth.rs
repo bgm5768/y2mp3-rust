@@ -1,6 +1,6 @@
 //! Shared OAuth 2.0 (Authorization Code + PKCE) plumbing.
 //!
-//! The app lets users sign in to Gemini / Codex / Claude with a normal browser
+//! The app lets users sign in to Gemini / ChatGPT with a normal browser
 //! login. We spin up a tiny loopback HTTP listener, open the system browser
 //! and wait for the authorization code to come back.
 
@@ -18,6 +18,8 @@ pub struct OAuthCallback {
     pub code: String,
     pub state: String,
     pub error: String,
+    /// Set by providers that register the app during sign-in (ChatGPT).
+    pub client_id: String,
 }
 
 /// PKCE verifier / challenge pair.
@@ -152,6 +154,7 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
             let mut code = String::new();
             let mut state = String::new();
             let mut error = String::new();
+            let mut client_id = String::new();
             for pair in query.split('&') {
                 let Some((k, v)) = pair.split_once('=') else {
                     continue;
@@ -160,6 +163,7 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
                     "code" => code = url_decode(v),
                     "state" => state = url_decode(v),
                     "error" => error = url_decode(v),
+                    "client_id" => client_id = url_decode(v),
                     _ => {}
                 }
             }
@@ -183,7 +187,7 @@ pub fn start_loopback_server() -> std::io::Result<(u16, Receiver<OAuthCallback>)
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
 
-            let _ = tx.send(OAuthCallback { code, state, error });
+            let _ = tx.send(OAuthCallback { code, state, error, client_id });
             break;
         }
     });

@@ -1,42 +1,13 @@
-//! Anthropic Claude OAuth integration.
-
-use std::sync::mpsc::Sender;
+//! Anthropic Claude, connected with an API key.
 
 use serde::Deserialize;
 
-use super::oauth::{self, Pkce};
-use super::{ChatRequest, ChatResponse, LoginEvent, ModelInfo, UsageInfo};
+use super::{ChatRequest, ChatResponse, ModelInfo, UsageInfo};
 use crate::settings::ProviderAccount;
 
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const AUTH_URL: &str = "https://claude.ai/oauth/authorize";
-const TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const API_BASE: &str = "https://api.anthropic.com/v1";
 
-pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: String,
-    #[serde(default)]
-    expires_in: i64,
-}
-
-#[derive(Deserialize)]
-struct AccountResponse {
-    #[serde(default)]
-    email: String,
-    #[serde(default)]
-    organization: Option<Organization>,
-}
-
-#[derive(Deserialize)]
-struct Organization {
-    #[serde(default)]
-    name: String,
-}
+pub const DEFAULT_MODEL: &str = "claude-haiku-5-5";
 
 #[derive(Deserialize)]
 struct MessageResponse {
@@ -67,98 +38,31 @@ fn client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-fn short_id(seed: &str) -> String {
-    oauth::base64_url_encode(seed.as_bytes())
-        .chars()
-        .take(8)
-        .collect()
-}
-
-pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
-    let pkce = Pkce::new();
-    let state = oauth::base64_url_encode(&rand::random::<[u8; 16]>());
-    let (port, rx) = oauth::start_loopback_server().map_err(|e| e.to_string())?;
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-
-    let query = oauth::build_query(&[
-        ("code", "true"),
-        ("client_id", CLIENT_ID),
-        ("response_type", "code"),
-        ("redirect_uri", &redirect_uri),
-        ("scope", "org:create_api_key user:profile user:inference"),
-        ("code_challenge", &pkce.challenge),
-        ("code_challenge_method", "S256"),
-        ("state", &state),
-    ]);
-
-    let url = format!("{AUTH_URL}?{query}");
-    let _ = events.send(LoginEvent::OpenedBrowser { url: url.clone() });
-    oauth::open_browser(&url);
-    let _ = events.send(LoginEvent::Waiting);
-
-    let callback = rx
-        .recv_timeout(std::time::Duration::from_secs(300))
-        .map_err(|_| "로그인 대기 시간이 초과되었습니다.".to_string())?;
-
-    if !callback.error.is_empty() {
-        return Err(format!("로그인 실패: {}", callback.error));
-    }
-    if !state.is_empty() && callback.state != state {
-        return Err("상태 값이 일치하지 않아 로그인을 중단했습니다.".into());
-    }
-
-    let http = client()?;
-    let response = http
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", CLIENT_ID),
-            ("code", &callback.code),
-            ("redirect_uri", &redirect_uri),
-            ("code_verifier", &pkce.verifier),
-            ("state", &state),
-        ])
+/// Connect with a Claude API key.
+///
+/// Anthropic does not let other apps offer the claude.ai (Pro/Max) sign-in, so
+/// there is none here. https://code.claude.com/docs/en/legal-and-compliance
+pub fn login_with_key(key: &str) -> Result<ProviderAccount, String> {
+    let response = client()?
+        .get(format!("{API_BASE}/models"))
+        .header("x-api-key", key.trim())
+        .header("anthropic-version", "2023-06-01")
         .send()
-        .map_err(|e| e.to_string())?;
-
+        .map_err(|e| format!("API 키 확인 실패: {e}"))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "토큰 교환 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
+        return Err(api_error(status.as_u16(), &response.text().unwrap_or_default()));
     }
-
-    let token: TokenResponse = response.json().map_err(|e| e.to_string())?;
-
-    let mut account = String::new();
-    if let Ok(info) = http
-        .get(format!("{API_BASE}/oauth/profile"))
-        .bearer_auth(&token.access_token)
-        .send()
-    {
-        if info.status().is_success() {
-            if let Ok(profile) = info.json::<AccountResponse>() {
-                account = if profile.email.is_empty() {
-                    profile.organization.map(|o| o.name).unwrap_or_default()
-                } else {
-                    profile.email
-                };
-            }
-        }
-    }
-
     Ok(ProviderAccount {
-        id: format!("claude:{}", short_id(&account)),
+        id: "claude:api-key".into(),
         kind: "claude".into(),
-        name: format!("Claude - {}", if account.is_empty() { "계정" } else { &account }),
-        account,
-        access_token: token.access_token,
-        refresh_token: token.refresh_token,
-        expires_at: super::gemini::now_secs() + token.expires_in.max(0) as u64,
+        name: "Claude (API 키)".into(),
+        account: "api-key".into(),
+        access_token: String::new(),
+        refresh_token: String::new(),
+        expires_at: 0,
         model: DEFAULT_MODEL.into(),
-        api_key: String::new(),
+        api_key: key.trim().to_string(),
         client: String::new(),
         notice: String::new(),
         notice_url: String::new(),
@@ -166,36 +70,13 @@ pub fn login(events: &Sender<LoginEvent>) -> Result<ProviderAccount, String> {
     })
 }
 
-pub fn refresh(account: &mut ProviderAccount) -> bool {
-    if account.refresh_token.is_empty() {
-        return false;
+fn api_error(status: u16, body: &str) -> String {
+    if status == 401 {
+        return "Claude API 키가 올바르지 않습니다. Claude Console에서 새 키를 만들어 주세요.".into();
     }
-    let Ok(http) = client() else {
-        return false;
-    };
-    let Ok(response) = http
-        .post(TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("refresh_token", &account.refresh_token),
-        ])
-        .send()
-    else {
-        return false;
-    };
-    if !response.status().is_success() {
-        return false;
-    }
-    let Ok(token) = response.json::<TokenResponse>() else {
-        return false;
-    };
-    account.access_token = token.access_token;
-    account.expires_at = super::gemini::now_secs() + token.expires_in.max(0) as u64;
-    if !token.refresh_token.is_empty() {
-        account.refresh_token = token.refresh_token;
-    }
-    true
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let detail = json["error"]["message"].as_str().unwrap_or(body);
+    format!("Claude 요청 실패 ({status}): {detail}")
 }
 
 #[derive(Deserialize)]
@@ -219,9 +100,8 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
     };
     let Ok(response) = http
         .get(format!("{API_BASE}/models"))
-        .bearer_auth(&account.access_token)
+        .header("x-api-key", &account.api_key)
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "oauth-2025-04-20")
         .send()
     else {
         return Vec::new();
@@ -247,36 +127,11 @@ pub fn list_models(account: &ProviderAccount) -> Vec<ModelInfo> {
         .collect()
 }
 
-pub fn fetch_usage(account: &ProviderAccount) -> Result<UsageInfo, String> {
-    let http = client()?;
-    let response = http
-        .get(format!("{API_BASE}/oauth/profile"))
-        .bearer_auth(&account.access_token)
-        .send()
-        .map_err(|e| e.to_string())?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "사용량 조회 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
-    }
-
-    let profile: AccountResponse = response.json().map_err(|e| e.to_string())?;
-    let plan = profile
-        .organization
-        .map(|o| o.name)
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Claude Pro/Max".into());
-
+pub fn fetch_usage(_account: &ProviderAccount) -> Result<UsageInfo, String> {
     Ok(UsageInfo {
-        plan: format!("{plan} 플랜"),
-        used_percent: None,
-        resets_at: None,
-        detail: "구독 사용률은 요청 응답의 rate limit 헤더로 확인됩니다 (사용 후 표시됨)"
-            .into(),
+        plan: "Claude API".into(),
+        detail: "쓴 만큼 요금이 나가요. 금액은 Claude Console에서 볼 수 있어요".into(),
+        ..Default::default()
     })
 }
 
@@ -328,15 +183,14 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
     let http = client()?;
     let body = serde_json::json!({
         "model": model,
-        "max_tokens": 2048,
+        "max_tokens": 8192,
         "messages": [{ "role": "user", "content": request.prompt }]
     });
 
     let response = http
         .post(format!("{API_BASE}/messages"))
-        .bearer_auth(&account.access_token)
+        .header("x-api-key", &account.api_key)
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "oauth-2025-04-20")
         .header("content-type", "application/json")
         .json(&body)
         .send()
@@ -344,11 +198,7 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!(
-            "요청 실패 ({}): {}",
-            status,
-            response.text().unwrap_or_default()
-        ));
+        return Err(api_error(status.as_u16(), &response.text().unwrap_or_default()));
     }
 
     let header_usage = parse_rate_limit_headers(response.headers());
@@ -387,4 +237,14 @@ pub fn chat(account: &ProviderAccount, request: ChatRequest) -> Result<ChatRespo
         output_tokens: usage.output_tokens,
         model: model.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn errors_say_what_to_do() {
+        assert!(super::api_error(401, "{}").contains("새 키"));
+        let body = r#"{"error":{"message":"Your credit balance is too low"}}"#;
+        assert!(super::api_error(400, body).contains("credit balance"));
+    }
 }

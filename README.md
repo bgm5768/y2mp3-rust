@@ -119,9 +119,11 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 - 대화형 UI (요청 / AI 답변), 중복 곡은 항상 자동으로 건너뜀, 예시 요청 클릭으로 입력
 - 채팅으로 시작한 다운로드는 대화창 **오른쪽 위**에 제목·진행률로 표시됩니다
 - ChatGPT처럼 **Enter 로 전송**, **Shift+Enter 로 줄바꿈**
-- AI 계정: **Gemini**
-  - 브라우저 로그인(OAuth 2.0 + PKCE)으로 연결합니다. API 키 없이 동작합니다.
-  - Codex·Claude 로그인은 v0.1.6부터 뺐습니다. 예전에 저장된 두 계정은 앱을 켤 때 지워집니다.
+- AI 계정: **Gemini · ChatGPT(Codex) · Claude**
+  - Gemini: 무료 AI Studio API 키 (Google 로그인은 클라이언트 값을 넣은 빌드에서만)
+  - ChatGPT: 브라우저 로그인. 내 ChatGPT 플랜의 사용량을 씁니다.
+  - Claude: Claude Console API 키 (유료). Pro·Max 구독 로그인은 Anthropic이 다른 앱에 허용하지 않습니다.
+  - v0.1.5 이하에서 저장한 Codex·Claude 로그인은 앱을 켤 때 지워집니다.
   - **로그인한 제공자가 자동으로 사용됩니다** (Gemini 로그인 → Gemini Google 로그인)
   - Google이 계정 확인을 요구하면(`Verify your account to continue`) 설정에 **계정 확인하기** 버튼이 나타납니다. 확인을 마친 뒤 **다시 확인**을 누르면 됩니다.
   - 확인이 끝나지 않아도 **무료 AI Studio API 키**로 바로 쓸 수 있습니다 (결제 없음).
@@ -217,9 +219,8 @@ cargo run --release
 **로그인한 제공자가 곧 자동으로 사용됩니다.** 방금 로그인한 계정이 기본 계정으로
 지정되고 AI DJ(채팅)가 그 계정을 그대로 사용합니다.
 
-- Codex(ChatGPT) 로그인 → Codex 응답 API 로 자동 접근
 - Gemini 로그인 → Gemini (Google 로그인) 으로 자동 접근
-- Claude 로그인 → Claude 응답 API 로 자동 접근
+- ChatGPT 로그인 → OpenAI Responses API 로 자동 접근 (내 ChatGPT 플랜 사용)
 
 ### Gemini 연결 (브라우저 로그인, API 키 불필요)
 
@@ -280,10 +281,24 @@ API 키는 결제 정보 없이 무료 한도로 동작하고, 앱이 키로 실
 `gemini-2.0-flash` 는 2026년 6월 서비스 종료되었습니다. Gemini 계정의 모델은
 설정을 불러올 때 항상 `gemini-3.1-flash-lite` 로 맞춰집니다.
 
-### Codex / Claude 로그인 참고
+### ChatGPT 로그인 (Codex와 같은 플랜)
 
-- 리다이렉트는 `http://127.0.0.1:<random>/oauth2callback` (loopback) 를 사용합니다.
-- 토큰 교환·갱신은 백그라운드 스레드에서 처리되고, 만료 2분 전에 자동 갱신됩니다.
+OpenAI가 오픈소스·로컬 앱용으로 공개한
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) 방식입니다.
+
+1. Settings 화면 → `ChatGPT로 계속하기 (Codex)`
+2. 브라우저에서 로그인하고 플랜 사용을 허용
+3. 사용량 확인과 앱별 한도는 계정 카드의 **사용량 관리** (ChatGPT 설정)에서 합니다
+
+- 첫 로그인 때 OpenAI가 이 앱에 클라이언트 ID를 발급합니다. 시크릿은 없고, Codex CLI의 ID를 빌려 쓰지 않습니다
+- 리다이렉트는 `http://127.0.0.1:<random>/auth/callback` (loopback) 입니다
+- 액세스 토큰은 1시간이라 만료 2분 전에 자동 갱신합니다
+
+### Claude API 키
+
+Anthropic은 다른 앱이 claude.ai(Pro·Max) 로그인을 제공하는 것을
+[허용하지 않습니다](https://code.claude.com/docs/en/legal-and-compliance). 그래서 API 키로만 연결합니다.
+요금은 구독과 별개로 쓴 만큼 나가며, 기본 모델은 가장 저렴한 축인 `claude-haiku-5-5` 입니다.
 
 ### 모델 목록 (하드코딩 아님)
 
@@ -291,7 +306,7 @@ API 키는 결제 정보 없이 무료 한도로 동작하고, 앱이 키로 실
 
 | 제공자 | 모델 목록 API |
 | --- | --- |
-| Codex | `GET https://chatgpt.com/backend-api/models` |
+| ChatGPT | `GET https://api.openai.com/v1/models` |
 | Gemini | 무료 모델 중 선택 (기본 `gemini-3.1-flash-lite`) |
 | Claude | `GET https://api.anthropic.com/v1/models` |
 
@@ -304,20 +319,13 @@ Settings 화면의 계정 행에서:
 - **사용 가능 확인** — 각 모델에 실제로 최소 요청을 보내서
   `사용 가능` / `사용 불가` 를 표시 (플랜/롤아웃에 따라 계정마다 다릅니다)
 
-요청이 `model_not_found` 로 거절되면, 해당 계정에서 실제로 되는 모델을
-API 목록 순서대로 자동 폴백합니다.
-
 ### 사용량 표시 기준
 
 | 제공자 | 표시 내용 |
 | --- | --- |
-| Codex (ChatGPT) | 구독 **사용률 %** (5시간 창 / 주간 창) · 초기화까지 남은 시간 · 요청당 토큰 |
+| ChatGPT | 요청당 토큰 (남은 양은 ChatGPT 설정에서 확인) |
 | Claude | 분당 토큰/요청 한도 **사용률 %** (1분마다 초기화) · 요청당 토큰 |
 | Gemini | 요청당 입력·출력 토큰 (로그인한 프로젝트 기준) |
-
-Codex 는 플랜에 따라 `gpt-5-codex` 를 쓸 수 없는 경우가 있어서, 요청이 거부되면
-`gpt-5` → `gpt-5-mini` → `codex-mini-latest` 순으로 자동 폴백하고,
-성공한 모델을 계정 설정에 자동 저장합니다.
 
 ## Home (AI 채팅) 사용법
 
@@ -377,8 +385,8 @@ muser/
     │   ├── mod.rs           # 제공자 공통 타입 (chat / pick_song / usage)
     │   ├── oauth.rs         # OAuth 2.0 + PKCE, loopback 콜백 서버
     │   ├── gemini.rs        # Google OAuth + Gemini 무료 경로 (API 키 폴백)
-    │   ├── codex.rs         # ChatGPT/Codex OAuth + Responses API
-    │   └── claude.rs        # Anthropic OAuth + Messages API
+    │   ├── codex.rs         # ChatGPT 로그인 + Responses API
+    │   └── claude.rs        # Claude API 키 + Messages API
     └── ui/
         ├── common.rs        # 색상 상수
         ├── player_tab.rs
