@@ -63,6 +63,7 @@ enum WorkerMessage {
     Queue(QueueEvent),
     Usage(String, String),
     ProbedModels(String, Vec<providers::ModelInfo>),
+    Models(String, Vec<providers::ModelInfo>),
     ApiKey(ProviderKind, Result<crate::settings::ProviderAccount, String>),
     /// Result of re-checking Google's verification for an OAuth account:
     /// the (possibly refreshed) account and its `(notice, notice_url)`.
@@ -112,6 +113,30 @@ struct PlannedItem {
     kind: providers::PlanKind,
     /// `Some(reason)` when the song was skipped (duplicate, not found, ...).
     skipped: Option<String>,
+}
+
+/// The model to ask `account`. `picked` may still belong to another account,
+/// so it only counts when this account can use it.
+fn model_for(
+    account: &settings::ProviderAccount,
+    picked: &str,
+    models: &[providers::ModelInfo],
+) -> String {
+    use providers::gemini::{is_free_tier_model, DEFAULT_MODEL};
+    if account.kind == "gemini" {
+        return [picked, account.model.as_str()]
+            .into_iter()
+            .find(|m| is_free_tier_model(m))
+            .unwrap_or(DEFAULT_MODEL)
+            .to_string();
+    }
+    if models.iter().any(|m| m.id == picked) {
+        return picked.to_string();
+    }
+    if !account.model.is_empty() {
+        return account.model.clone();
+    }
+    models.first().map(|m| m.id.clone()).unwrap_or_default()
 }
 
 /// Does the error message mean that the OAuth token is not valid any more?
@@ -812,6 +837,8 @@ impl MuserApp {
             toast: None,
         };
 
+        // A ChatGPT token lasts an hour: renew it before asking for the models.
+        app.refresh_expiring_tokens();
         // Restore the model list for already signed-in accounts.
         app.refresh_models();
         // The library root starts expanded.
@@ -1523,15 +1550,24 @@ impl MuserApp {
             })
     }
 
-    /// The model to ask: the one picked in the chat, when it is a free-tier
-    /// Gemini model; otherwise the account's saved model or the default.
+    /// Use this account from now on, in the chat as well as in the settings.
+    fn use_account(&mut self, id: String) {
+        self.ai_tab.selected_account = id.clone();
+        self.ai_tab.selected_model.clear();
+        self.settings.default_account_id = id;
+        self.save();
+    }
+
+    /// The model to ask: the one picked in the chat, otherwise the account's
+    /// saved model or its default.
     fn chosen_model(&self, account: &settings::ProviderAccount) -> String {
-        use providers::gemini::{is_free_tier_model, DEFAULT_MODEL};
-        [self.ai_tab.selected_model.as_str(), account.model.as_str()]
-            .into_iter()
-            .find(|m| is_free_tier_model(m))
-            .unwrap_or(DEFAULT_MODEL)
-            .to_string()
+        let models = self
+            .models_by_account
+            .iter()
+            .find(|(id, _)| id == &account.id)
+            .map(|(_, list)| list.as_slice())
+            .unwrap_or_default();
+        model_for(account, &self.ai_tab.selected_model, models)
     }
 
     fn start_jobs(&mut self, urls: &[String], mode: JobMode) {
@@ -1839,6 +1875,10 @@ impl MuserApp {
                         usable > 0,
                     );
                 }
+                WorkerMessage::Models(id, models) => {
+                    self.models_by_account.retain(|(other, _)| other != &id);
+                    self.models_by_account.push((id, models));
+                }
                 WorkerMessage::ApiKey(kind, result) => match result {
                     Ok(account) => {
                         // Replace only a previous API-key account of this kind;
@@ -1855,7 +1895,7 @@ impl MuserApp {
                             .retain(|a| !(a.kind == kind.slug() && !a.api_key.is_empty()));
                         self.settings.accounts.push(account.clone());
                         if previous_was_default {
-                            self.settings.default_account_id = account.id.clone();
+                            self.use_account(account.id.clone());
                         }
                         self.models_by_account
                             .retain(|(id, _)| id != &account.id);
@@ -2363,16 +2403,19 @@ impl MuserApp {
         self.login_handle = handle;
     }
 
+    /// Fetch the model lists in the background: a slow server must not freeze
+    /// the window.
     fn refresh_models(&mut self) {
-        let mut result = Vec::new();
-        for account in &self.settings.accounts {
+        for account in self.settings.accounts.clone() {
             let Some(kind) = ProviderKind::from_slug(&account.kind) else {
                 continue;
             };
-            let models = providers::list_models(kind, account);
-            result.push((account.id.clone(), models));
+            let tx = self.worker_tx.clone();
+            std::thread::spawn(move || {
+                let models = providers::list_models(kind, &account);
+                let _ = tx.send(WorkerMessage::Models(account.id, models));
+            });
         }
-        self.models_by_account = result;
     }
 
     /// Re-fetch the model list of a single account (from the provider API).
@@ -4215,24 +4258,7 @@ impl MuserApp {
             .collect();
 
         let mut account = account;
-        let account_model = if account.kind == "gemini" {
-            self.chosen_model(&account)
-        } else if !self.ai_tab.selected_model.is_empty() {
-            self.ai_tab.selected_model.clone()
-        } else if !account.model.is_empty() {
-            account.model.clone()
-        } else {
-            // Fall back to the first model the provider reports for this account.
-            self.models_by_account
-                .iter()
-                .find(|(id, _)| id == &account.id)
-                .and_then(|(_, list)| list.first())
-                .map(|m| m.id.clone())
-                .unwrap_or_default()
-        };
-        if !account_model.is_empty() {
-            account.model = account_model;
-        }
+        account.model = self.chosen_model(&account);
 
         let prompt = prompt.to_string();
         let id = self.next_request_id();
@@ -5338,6 +5364,25 @@ mod tests {
         assert_eq!(recent.first().unwrap(), "t10");
         assert_eq!(recent.last().unwrap(), "t39");
     }
+
+    #[test]
+    fn every_account_is_asked_for_its_own_model() {
+        let account = |kind: &str, model: &str| -> crate::settings::ProviderAccount {
+            serde_json::from_value(serde_json::json!({
+                "id": kind, "kind": kind, "name": "", "account": "", "access_token": "",
+                "refresh_token": "", "expires_at": 0, "model": model,
+                "usage": crate::settings::ProviderUsage::default()
+            }))
+            .unwrap()
+        };
+        let list = [crate::providers::ModelInfo::new("sonnet", ""), crate::providers::ModelInfo::new("opus", "")];
+        let gemini = crate::providers::gemini::DEFAULT_MODEL;
+        assert_eq!(super::model_for(&account("claude", "haiku"), "opus", &list), "opus");
+        assert_eq!(super::model_for(&account("claude", "haiku"), gemini, &list), "haiku");
+        assert_eq!(super::model_for(&account("codex", ""), gemini, &list), "sonnet");
+        assert_eq!(super::model_for(&account("codex", ""), "", &[]), "");
+        assert_eq!(super::model_for(&account("gemini", ""), "opus", &[]), gemini);
+    }
 }
 fn models_len(app: &MuserApp, id: &str) -> usize {
     app.models_by_account
@@ -5749,7 +5794,13 @@ impl eframe::App for MuserApp {
                     thumbnail_bytes: &self.thumbnail_bytes,
                     thumbnail_textures: &mut self.thumbnail_textures,
                 };
-                for action in view.show(ui) {
+                let account_before = view.state.selected_account.clone();
+                let actions = view.show(ui);
+                let account_picked = self.ai_tab.selected_account.clone();
+                if account_picked != account_before {
+                    self.use_account(account_picked);
+                }
+                for action in actions {
                     match action {
                         AiAction::Send(prompt) => self.start_ai_request(&prompt),
                         AiAction::ApplyTidy => self.apply_library_plan(),
@@ -5951,10 +6002,7 @@ impl eframe::App for MuserApp {
                             self.usage_by_account.retain(|(aid, _)| *aid != id);
                             self.save();
                         }
-                        SettingsAction::SetDefault(id) => {
-                            self.settings.default_account_id = id;
-                            self.save();
-                        }
+                        SettingsAction::SetDefault(id) => self.use_account(id),
                         SettingsAction::SetModel(id, model) => {
                             if let Some(account) = self.settings.account_mut(&id) {
                                 account.model = model;
