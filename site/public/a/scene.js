@@ -109,7 +109,7 @@ function size() {
   camera.aspect = w / h
   const d = (tall ? 7.1 : 8.7) / 2 / Math.tan(THREE.MathUtils.degToRad(13)) / Math.min(camera.aspect, 1.25)
   camera.position.set(0, d * 0.72, d * 0.69); camera.lookAt(0, 0, 0)
-  camera.setViewOffset(w, h, tall ? 0 : -w * 0.075, tall ? h * 0.27 : h * 0.1, w, h) // 앱 창이 놓일 자리를 비운다
+  camera.setViewOffset(w, h, tall ? 0 : -w * 0.13, tall ? h * 0.3 : h * 0.14, w, h) // 앱 창이 놓일 자리를 비운다
   camera.updateProjectionMatrix()
 }
 let raf = 0, before = 0, visible = true, until = 0

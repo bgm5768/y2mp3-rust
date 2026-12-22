@@ -38,13 +38,15 @@ DOOR = """<script>try {
 
 (OUT / 'a').mkdir(parents=True, exist_ok=True)
 for n in ('icon.svg', 'scene.js'): shutil.copy(HERE / 'src' / n, OUT / 'a' / n)
+shutil.copytree(HERE / 'src/shots', OUT / 'a', dirs_exist_ok=True)
 page, css = ((HERE / 'src' / n).read_text('utf8') for n in ('page.html', 'style.css'))
-version = hashlib.sha256(b''.join(p.read_bytes() for p in sorted((HERE / 'src').glob('*.*')))).hexdigest()[:8]
+version = hashlib.sha256(b''.join(p.read_bytes() for p in sorted((HERE / 'src').rglob('*.*')))).hexdigest()[:8]
 for code, w in WORDS.items():
     assert w.keys() == WORDS['ko'].keys(), (code, w.keys() ^ WORDS['ko'].keys())
     assert all(len(w[k]) == len(WORDS['ko'][k]) for k in w if isinstance(w[k], list)), code
     # 글은 {{이름}}, 목록은 {{이름.0}}, 스크립트에 넣을 것은 {{js:이름}}
-    v = {'code': code, 'url': url(code), 'v': version, 'css': css, 'lang': NAMES[code],
+    shot = 'ko' if code == 'ko' else 'en'  # 앱 글꼴에 없는 한자가 있어 일본어·중국어도 영어로 찍은 화면을 쓴다
+    v = {'code': code, 'shot': shot, 'shotSong': WORDS[shot]['songs'][0], 'shotArtist': WORDS[shot]['artists'][0], 'url': url(code), 'v': version, 'css': css, 'lang': NAMES[code],
          'bodyface': f'@font-face {{ font-family: Text; src: url(/a/text-{code}.woff2?{version}) format("woff2"); font-weight: 100 900; font-display: swap; }}' if code in ('ko', 'en') else '',
          'alternates': '\n'.join(f'<link rel="alternate" hreflang="{WORDS[c]["html"]}" href="{url(c)}">' for c in NAMES) + f'\n<link rel="alternate" hreflang="x-default" href="{url("en")}">',
          'langlinks': ''.join(f'<a href="/{c}/" lang="{WORDS[c]["html"]}" data-lang="{c}"{" aria-current=page" if c == code else ""}>{n}</a>' for c, n in NAMES.items())}

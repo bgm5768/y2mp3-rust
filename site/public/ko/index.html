@@ -20,8 +20,8 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/a/icon.svg" type="image/svg+xml">
 <style>
-@font-face { font-family: Head; src: url(/a/head-ko.woff2?af19a488) format("woff2"); font-display: swap; }
-@font-face { font-family: Text; src: url(/a/text-ko.woff2?af19a488) format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: Head; src: url(/a/head-ko.woff2?8d7184c6) format("woff2"); font-display: swap; }
+@font-face { font-family: Text; src: url(/a/text-ko.woff2?8d7184c6) format("woff2"); font-weight: 100 900; font-display: swap; }
 :root { --page: #0b0910; --panel: #19161f; --raise: #29243a; --lit: #2c2639; --line: #3a3350; --ink: #f3f0fa; --soft: #aea6bf; --accent: #b79dff; --on-accent: #1a0f38; --stage: linear-gradient(155deg, #7a45ee 0, #5427b8 46%, #2c1468 100%); }
 /* 뼈대: 둥근 판들이 화면을 채운다. 색은 page.html이 정한다. */
 * { box-sizing: border-box; margin: 0; }
@@ -100,7 +100,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 
-/* 예시 화면: 레코드판 위에 앱 창이 얹힌다. 앱의 실제 어두운 색을 쓴다. */
+/* 예시 화면: 레코드판 위에 예시 데이터로 켠 실제 앱 화면(src/shots)이 얹힌다. */
 .desk { position: relative; width: 100%; max-width: 980px; height: clamp(430px, 58cqw, 580px); font-size: clamp(13px, 1.55cqw, 15.5px); line-height: 1.5; }
 .disc { position: absolute; right: 0; top: 50%; width: min(66%, 580px); aspect-ratio: 1; margin-top: calc(min(66cqw, 580px) / -2); border-radius: 50%; background: repeating-radial-gradient(circle, #15111b 0 3px, #221c2b 3px 4px); box-shadow: 0 30px 70px rgb(15 4 45 / .5); animation: spin 5s linear infinite paused; }
 .disc::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(transparent 0 8%, rgb(255 255 255 / .13) 13%, transparent 18% 58%, rgb(255 255 255 / .13) 63%, transparent 68%); }
@@ -109,22 +109,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 .label span { align-self: end; margin-bottom: 14%; } .label i { align-self: start; margin-top: 14%; font-style: normal; font-weight: 500; font-size: .9em; }
 .spin .disc { animation-play-state: running; } .paused .disc { animation-play-state: paused; }
 @keyframes spin { to { rotate: 360deg; } }
-.app { position: absolute; left: 0; top: 4%; bottom: 4%; width: min(62%, 540px); border-radius: 18px; background: #18181e; box-shadow: 0 30px 70px rgb(15 4 45 / .6); display: flex; flex-direction: column; overflow: hidden; }
-.bar { padding: 1em 1.3em; font-weight: 650; display: flex; gap: .6em; align-items: center; border-bottom: 1px solid #282832; } .bar img { width: 22px; }
-.log { flex: 1; padding: 1em 1.3em; display: flex; flex-direction: column; gap: .65em; overflow: hidden; }
-.log > * { transition: opacity .35s, translate .35s; } .log > .off { opacity: 0; translate: 0 8px; }
-.me { align-self: flex-end; max-width: 88%; padding: .65em 1em; border-radius: 16px 16px 4px 16px; background: #7c4deb; color: #fff; }
-.find { color: #aaaab9; }
-.log ul { list-style: none; padding: 0; display: grid; gap: .3em; }
-.log li { display: grid; grid-template-columns: 1.4em 1fr auto; gap: .5em; padding: .5em .8em; border-radius: 10px; align-items: center; } .log li small { color: #aaaab9; font-size: .92em; margin-left: .5em; } .log li em { font-style: normal; color: #aaaab9; font-variant-numeric: tabular-nums; }
-.eq { display: flex; gap: 2px; align-items: end; height: 1em; } .eq i { width: 3px; height: 30%; background: #6d6880; border-radius: 1px; }
-.spin .log li:first-child { background: #2e2749; } .spin li:first-child .eq i { background: #b79dff; animation: eq .7s ease-in-out infinite alternate; } .eq i:nth-child(2) { animation-delay: -.3s !important; height: 60%; } .eq i:nth-child(3) { animation-delay: -.5s !important; }
-.paused .eq i { animation-play-state: paused !important; }
-@keyframes eq { to { height: 100%; } }
-.type { margin: 0 1.3em 1em; padding: .75em 1em; border: 1px solid #3c3c4c; border-radius: 14px; color: #aaaab9; }
-.play { padding: .9em 1.3em 1.1em; background: #0e0e13; } .play div { display: flex; justify-content: space-between; gap: 1em; } .play div > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .play small { color: #aaaab9; font-size: .95em; }
-.play i { display: block; margin-top: .7em; height: 4px; border-radius: 4px; background: #34343f; overflow: hidden; } .play i::before { content: ""; display: block; height: 100%; width: 100%; background: #b79dff; transform-origin: 0 0; scale: 0 1; }
-.spin .play i::before { scale: .16 1; transition: scale 7s linear; } .play { opacity: .35; transition: opacity .4s; } .spin .play { opacity: 1; }
+.app { position: absolute; left: 0; bottom: 4%; width: min(68%, 640px); aspect-ratio: 1280 / 1120; border-radius: 16px; background: #101014; box-shadow: 0 30px 70px rgb(15 4 45 / .6); overflow: hidden; }
+.app img { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; } .app .on { opacity: 1; }
 .pill { display: inline-flex; min-height: 50px; align-items: center; padding: .5em 1.2em; border-radius: 13px; border: 1.5px solid var(--line); font-weight: 650; }
 
 /* 폴더 정리: 카드 아홉 장이 세 폴더로 옮겨 간다 */
@@ -145,17 +131,15 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 
 /* 3D 턴테이블이 뒤에 놓이고, 앱 창은 그 앞에 뜬다 */
 .gl .desk { position: absolute; inset: 0; max-width: none; width: auto; height: auto; } .gl .disc { visibility: hidden; }
-.gl .app { left: 34px; right: auto; top: auto; bottom: 84px; width: clamp(300px, 45%, 430px); height: 448px; background: linear-gradient(#24212f, #17161d); box-shadow: 0 50px 80px -10px rgb(10 2 35 / .75), 0 10px 24px rgb(10 2 35 / .5), inset 0 1px 0 rgb(255 255 255 / .16); }
+.gl .app { left: 34px; bottom: 84px; width: clamp(300px, 62%, 660px); box-shadow: 0 50px 80px -10px rgb(10 2 35 / .75), 0 10px 24px rgb(10 2 35 / .5), 0 0 0 1px rgb(255 255 255 / .14); }
 @container (max-width: 620px) {
-  .desk { height: 590px; font-size: 14px; } .app { width: 100%; top: 150px; bottom: 0; } .disc { width: 300px; top: 0; right: 50%; translate: 50% 0; margin: 0; }
-}
-@container (max-width: 480px) {
-  .gl .app { left: 12px; right: 12px; width: auto; bottom: 76px; height: 432px; }
+  .desk { height: 590px; } .disc { width: 300px; top: 0; right: 50%; translate: 50% 0; margin: 0; }
+  .app, .gl .app { left: 50%; translate: -50% 0; bottom: 0; width: min(100%, 350px); aspect-ratio: 800 / 1000; } .gl .app { bottom: 70px; width: min(100% - 24px, 350px); }
 }
 @media (max-width: 1000px) { .sort { padding: 26px 18px; } .pile span { font-size: .84rem; padding: .5em .6em; } }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"}}</script>
-<script type="module" src="/a/scene.js?af19a488"></script>
+<script type="module" src="/a/scene.js?8d7184c6"></script>
 </head>
 <body class="ko">
 <main class="row">
@@ -177,17 +161,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
     <p class="alt">비 오는 날 들을 노래를 부탁하면, AI DJ가 내 음악에서 세 곡을 골라 틀어 주는 예시 화면</p>
     <div class="desk" aria-hidden="true">
       <div class="disc"><div class="label"><span>우산을 접고</span><i>해온</i></div></div>
-      <div class="app">
-        <div class="bar"><img src="/a/icon.svg" alt="">AI 대화</div>
-        <div class="log">
-          <div class="me" data-at="0">비 오는 날 듣기 좋은 노래 틀어 줘</div>
-          <div class="find" data-at="1">내 음악에서 찾는 중</div>
-          <div data-at="2">차분한 곡으로 세 곡 골랐습니다.</div>
-          <ul data-at="2"><li><span class="eq"><i></i><i></i><i></i></span><span>우산을 접고<small>해온</small></span><em>3:42</em></li><li><span class="eq"><i></i><i></i><i></i></span><span>창가의 오후<small>유월밴드</small></span><em>4:05</em></li><li><span class="eq"><i></i><i></i><i></i></span><span>느린 버스<small>도담</small></span><em>3:18</em></li></ul>
-        </div>
-        <div class="type">듣고 싶은 노래나 분위기를 적어 보세요</div>
-        <div class="play"><div><span>우산을 접고</span><small>다음 곡: 창가의 오후</small></div><i></i></div>
-      </div>
+      <div class="app"><picture><source media="(max-width: 660px)" srcset="/a/ko-m0.webp?8d7184c6"><img src="/a/ko-d0.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m1.webp?8d7184c6"><img src="/a/ko-d1.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m2.webp?8d7184c6"><img src="/a/ko-d2.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m3.webp?8d7184c6"><img src="/a/ko-d3.webp?8d7184c6" alt=""></picture></div>
     </div>
     <figcaption>듣고 싶은 분위기를 적습니다.</figcaption>
     <button class="pause" type="button" aria-label="움직임 멈추기"><svg class="p1" viewBox="0 0 16 16"><path d="M3 2h3.5v12H3zM9.5 2H13v12H9.5z"/></svg><svg class="p2" viewBox="0 0 16 16"><path d="M4 2l10 6-10 6z"/></svg></button>
@@ -218,20 +192,20 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 <footer><a href="https://bgmera.com/">© 2026 BGMera</a><a href="https://github.com/bgm5768/y2mp3-rust/issues">의견 보내기</a></footer>
 <script>
 // 3D가 뜨기 전에 평면 그림이 번쩍이지 않게 먼저 자리를 비운다. 8초 안에 못 뜨면 평면 그림을 보여 준다.
-if (window.WebGL2RenderingContext) { const s = document.getElementById('stage'); s.classList.add('gl'); setTimeout(() => { if (!s.querySelector('canvas')) s.classList.remove('gl') }, 8000) }
+if (document.createElement('canvas').getContext('webgl2')) { const s = document.getElementById('stage'); s.classList.add('gl'); setTimeout(() => { if (!s.querySelector('canvas')) s.classList.remove('gl') }, 8000) }
 </script>
 <script>
 for (const a of document.querySelectorAll('[data-lang]')) a.onclick = () => { try { localStorage.setItem('lang', a.dataset.lang) } catch {} }
 
-// 예시 화면: 0 부탁, 1 찾는 중, 2 고름, 3 재생
+// 실제 화면: 0 쓰는 중, 1 다 씀, 2 생각 중, 3 재생
 const stage = document.getElementById('stage'), $ = (s) => stage.querySelector(s), $$ = (s) => [...stage.querySelectorAll(s)]
-const caps = ["듣고 싶은 분위기를 적습니다.", "AI DJ가 내 음악에서 어울리는 곡을 고릅니다.", "바로 재생하고 다음 곡까지 이어 갑니다."], STAY = [2200, 2000, 2000, 7000]
+const caps = ["듣고 싶은 분위기를 적습니다.", "AI DJ가 내 음악에서 어울리는 곡을 고릅니다.", "바로 재생하고 다음 곡까지 이어 갑니다."], STAY = [900, 1700, 2200, 7000]
 let at = 0, timer
 function show(n) {
   at = stage.dataset.at = n
-  for (const e of $$('[data-at]')) e.classList.toggle('off', +e.dataset.at > n)
+  $$('.app img').forEach((e, i) => e.classList.toggle('on', i === n))
   stage.classList.toggle('spin', n === 3)
-  $('figcaption').textContent = caps[n === 0 ? 0 : n < 3 ? 1 : 2]
+  $('figcaption').textContent = caps[n < 2 ? 0 : n < 3 ? 1 : 2]
   stage.dispatchEvent(new CustomEvent('show', { detail: n }))
 }
 function run() { clearTimeout(timer); timer = setTimeout(() => { show((at + 1) % 4); run() }, STAY[at]) }
