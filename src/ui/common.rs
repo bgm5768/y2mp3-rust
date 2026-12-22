@@ -14,6 +14,8 @@ pub fn is_light() -> bool {
 /// Switch the theme and repaint everything in the new colours.
 pub fn set_light(ctx: &egui::Context, light: bool) {
     LIGHT.store(light, Ordering::Relaxed);
+    // Without this egui goes back to the Windows theme and drops our colours.
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     apply_theme(ctx);
 }
 
@@ -323,4 +325,23 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.indent = 16.0;
     style.spacing.interact_size.y = 26.0;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app's own theme has to win over the one Windows is set to.
+    #[test]
+    fn theme_ignores_the_system_setting() {
+        for (system, light) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+            let ctx = egui::Context::default();
+            set_light(&ctx, light);
+            let input = egui::RawInput { system_theme: Some(system), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                assert_eq!(ctx.style().visuals.dark_mode, !light);
+                assert_eq!(ctx.style().visuals.widgets.active.bg_fill, accent());
+            });
+        }
+    }
 }
