@@ -60,7 +60,7 @@ pub enum SettingsAction {
     /// Re-check Google's account verification for a Gemini OAuth account.
     CheckGemini(String),
     CheckUpdate,
-    ApplyUpdate,
+    RestartForUpdate,
     PickFolder(bool),
     /// Install / update `yt-dlp` or `ffmpeg`.
     InstallTool(&'static str),
@@ -88,7 +88,6 @@ pub struct SettingsTabView<'a> {
     pub default_account_id: &'a str,
     pub music_path: &'a mut String,
     pub video_path: &'a mut String,
-    pub auto_update: &'a mut bool,
     pub stream_mode: bool,
     pub skip_sponsors: bool,
     pub light_theme: bool,
@@ -766,9 +765,11 @@ impl SettingsTabView<'_> {
                 format!("현재 v{}", self.update_state.current_version),
                 common::subtle(),
             );
-            if self.update_state.latest_version.is_empty() {
+            if self.update_state.checking {
                 common::badge(ui, "최신 버전 확인 중", common::muted());
-            } else if self.update_state.update_available {
+            } else if self.update_state.latest_version.is_empty() {
+                // Nothing known: the message below says why.
+            } else if self.update_state.latest_version != self.update_state.current_version {
                 common::badge(
                     ui,
                     format!("새 버전 {}", self.update_state.latest_version),
@@ -780,15 +781,16 @@ impl SettingsTabView<'_> {
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if self.update_state.update_available && self.update_state.asset.is_some() {
-                if ui.add(common::primary_button("새 버전 설치")).clicked() {
-                    actions.push(SettingsAction::ApplyUpdate);
+            if self.update_state.ready.is_some() {
+                if ui.add(common::primary_button("다시 시작해서 업데이트")).clicked() {
+                    actions.push(SettingsAction::RestartForUpdate);
                 }
-            }
-            if ui.button("업데이트 확인").clicked() {
+            } else if ui
+                .add_enabled(!self.update_state.checking, egui::Button::new("업데이트 확인"))
+                .clicked()
+            {
                 actions.push(SettingsAction::CheckUpdate);
             }
-            ui.checkbox(self.auto_update, "시작할 때 자동 확인");
         });
 
         if !self.update_state.message.is_empty() {

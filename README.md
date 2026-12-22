@@ -155,7 +155,7 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 ### ⚙️ 설정
 - AI 계정 테이블 (이름 / 종류 / 상태 / 모델 / 사용량)
 - 음악·영상 저장 폴더 선택
-- GitHub Release 기반 자동 업데이트 (확인 + 설치 후 재시작)
+- GitHub Release 기반 자동 업데이트 (백그라운드에서 받아 두고 상단바에 "다시 시작" 버튼)
 
 ## 빌드
 
@@ -389,8 +389,8 @@ muser/
 
 ## 자동 업데이트
 
-`updater.rs` 가 공개 배포 저장소 [bgm5768/y2mp3-rust-releases](https://github.com/bgm5768/y2mp3-rust-releases) 의 Releases 를 주기적으로 확인하고, 새 버전이 있으면 실행 파일을 교체합니다.
+`updater.rs` 가 공개 배포 저장소 [bgm5768/y2mp3-rust-releases](https://github.com/bgm5768/y2mp3-rust-releases) 의 Releases 를 켤 때와 6시간마다 확인하고, 새 버전이 있으면 받아서 SHA-256 을 확인한 뒤 실행 파일을 교체해 둡니다. 준비되면 상단바에 "업데이트 준비됨 · 다시 시작" 버튼이 뜨고, 누르지 않아도 다음에 켤 때 새 버전으로 켜집니다.
 소스 저장소는 비공개라서 로그인 없이 릴리스를 읽을 수 없기 때문에, 배포 파일만 공개 저장소에 따로 올립니다.
 `Build and release` 워크플로가 두 저장소에 같은 릴리스를 만들며, 이를 위해 Actions 시크릿 `RELEASES_TOKEN`
 (y2mp3-rust-releases 저장소만 `Contents: Read and write` 권한을 준 fine-grained 토큰)이 필요합니다.
-릴리스 자산 이름이 `muser.exe` 와 동일하면 자동 교체되고, `.exe` / `.zip` 도 지원합니다.
+자동 업데이트는 릴리스 자산 중 `muser.exe` 만 받으므로 이 이름을 바꾸면 안 됩니다.
