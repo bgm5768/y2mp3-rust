@@ -20,6 +20,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Stop before anything is built or published: a release that reaches only
+      # one repository, or whose tag differs from the version inside the app
+      # (the app would install it again on every start), is worse than none.
+      - name: Check the release can finish
+        shell: pwsh
+        env:
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if (-not $env:RELEASES_TOKEN) {
+            throw "RELEASES_TOKEN secret is missing. Add it under Settings > Secrets and variables > Actions."
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "v$version" }
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match version $version in Cargo.toml."
+          }
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -84,8 +102,9 @@ jobs:
           )
           gh @ghArgs
 
-      # The source repository is private, so the app reads updates from a
-      # separate public repository that holds only the built files.
+      # The app reads updates from a separate public repository that holds only
+      # the built files, so the source repository can be private. 0.1.6 and
+      # older look in the source repository, which is why both get the release.
       # Needs the RELEASES_TOKEN secret: a fine-grained token with
       # "Contents: Read and write" on bgm5768/y2mp3-rust-releases only.
       - name: Publish to public release repository
@@ -95,9 +114,6 @@ jobs:
           TAG: ${{ steps.package.outputs.TAG }}
           VERSION: ${{ steps.package.outputs.VERSION }}
         run: |
-          if (-not $env:GH_TOKEN) {
-            throw "RELEASES_TOKEN secret is missing. Add it under Settings > Secrets and variables > Actions."
-          }
           $ghArgs = @(
             'release', 'create', $env:TAG,
             'dist/muser.exe',
