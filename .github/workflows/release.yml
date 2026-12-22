@@ -60,6 +60,8 @@ jobs:
           Copy-Item target/release/muser.exe "dist/muser.exe"
           if (Test-Path resources/bin) { Copy-Item resources/bin -Destination dist/bin -Recurse -Force }
           Compress-Archive -Path dist/* -DestinationPath "dist/muser-$version.zip" -Force
+          $hash = (Get-FileHash dist/muser.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  muser.exe" | Set-Content dist/muser.exe.sha256 -Encoding ascii
           "VERSION=$version" >> $env:GITHUB_OUTPUT
           "TAG=$tag" >> $env:GITHUB_OUTPUT
 
@@ -73,6 +75,7 @@ jobs:
           $ghArgs = @(
             'release', 'create', $env:TAG,
             'dist/muser.exe',
+            'dist/muser.exe.sha256',
             "dist/muser-$env:VERSION.zip",
             '--repo', $env:GITHUB_REPOSITORY,
             '--target', $env:GITHUB_SHA,
@@ -98,6 +101,7 @@ jobs:
           $ghArgs = @(
             'release', 'create', $env:TAG,
             'dist/muser.exe',
+            'dist/muser.exe.sha256',
             "dist/muser-$env:VERSION.zip",
             '--repo', 'bgm5768/y2mp3-rust-releases',
             '--title', $env:TAG,

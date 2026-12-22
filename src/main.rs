@@ -651,6 +651,10 @@ struct MuserApp {
     ai_tab: AiTabState,
     settings_tab: SettingsTabState,
     update_state: UpdateState,
+    update_wake: std::sync::mpsc::Sender<()>,
+    update_rx: std::sync::mpsc::Receiver<UpdateState>,
+    /// Start the updated program once this one has saved and closed.
+    restart_into: Option<std::path::PathBuf>,
     login_handle: Option<providers::LoginHandle>,
     models_by_account: Vec<(String, Vec<providers::ModelInfo>)>,
     usage_by_account: Vec<(String, String)>,
@@ -723,6 +727,7 @@ impl MuserApp {
         let saved_chat = settings.chat_history.clone();
         let player = Player::new()?;
         let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (update_wake, update_rx) = updater::start();
         let tracks = library::scan(&settings.audio_root());
         let tree = library::build_tree_with_dirs(
             &settings.audio_root(),
@@ -764,6 +769,9 @@ impl MuserApp {
                 ..AiTabState::default()
             },
             settings_tab: SettingsTabState::default(),
+            update_wake,
+            update_rx,
+            restart_into: None,
             update_state: UpdateState {
                 current_version: updater::current_version(),
                 ..Default::default()
@@ -4320,36 +4328,24 @@ impl MuserApp {
         });
     }
 
-    fn check_update(&mut self) {
-        self.update_state.checking = true;
-        self.update_state.error.clear();
-        self.update_state.message = "업데이트 확인 중...".into();
-
-        match updater::fetch_latest() {
-            Ok((version, url, assets)) => {
-                self.update_state.latest_version = version.clone();
-                self.update_state.release_url = url;
-                self.update_state.update_available =
-                    updater::is_newer(&version, &self.update_state.current_version);
-                self.update_state.message = if self.update_state.update_available {
-                    format!("새 버전 {version} 을 사용할 수 있습니다.")
-                } else {
-                    "최신 버전입니다.".into()
-                };
-                if self.update_state.update_available {
-                    if let Some(asset) = updater::pick_asset(&assets).cloned() {
-                        self.update_state.asset = Some(asset);
-                    }
-                }
-            }
-            Err(e) => {
-                self.update_state.error = e;
-                self.update_state.message = "업데이트 확인 실패".into();
-            }
+    /// The top bar button of an update that is downloaded and in place.
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        if self.update_state.ready.is_none() {
+            return;
         }
-        self.update_state.checking = false;
-        self.settings.last_update_check_at = updater::now_secs();
-        let _ = self.settings.save();
+        let label = format!("업데이트 준비됨 (v{}) · 다시 시작", self.update_state.latest_version);
+        if ui
+            .add(common::primary_button(label))
+            .on_hover_text("듣던 곡과 위치를 기억하고 새 버전으로 다시 켭니다")
+            .clicked()
+        {
+            self.restart_for_update(ui.ctx());
+        }
+    }
+
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
+        self.restart_into = self.update_state.ready.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn save(&mut self) {
@@ -4389,18 +4385,6 @@ impl MuserApp {
             },
             false,
         );
-    }
-
-    /// Download the new release and replace the running executable.
-    fn apply_update(&mut self) {
-        let Some(asset) = self.update_state.asset.clone() else {
-            self.show_toast("설치할 업데이트 파일이 없습니다.", true);
-            return;
-        };
-        self.update_state.message = "새 버전을 다운로드하는 중...".into();
-        std::thread::spawn(move || {
-            let _ = updater::download_and_apply(&asset);
-        });
     }
 }
 
@@ -5441,6 +5425,9 @@ impl eframe::App for MuserApp {
         // Remember what actually played so auto DJ can avoid repeats.
         self.track_play_history();
         self.poll_workers();
+        while let Ok(state) = self.update_rx.try_recv() {
+            self.update_state = state;
+        }
         // Fetch the YouTube thumbnail of whatever is playing right now.
         let current = self.player.current_path().to_string();
         if !current.is_empty() {
@@ -5648,7 +5635,16 @@ impl eframe::App for MuserApp {
                                 .small()
                                 .color(common::muted()),
                         );
+                        self.update_button(ui);
                     });
+                });
+            });
+        }
+        // The sidebar replaces the top bar, so an update brings its own.
+        if self.sidebar_open && self.update_state.ready.is_some() {
+            egui::TopBottomPanel::top("updatebar").show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.update_button(ui);
                 });
             });
         }
@@ -5912,7 +5908,6 @@ impl eframe::App for MuserApp {
                     default_account_id: &self.settings.default_account_id,
                     music_path: &mut self.settings.music_path,
                     video_path: &mut self.settings.video_path,
-                    auto_update: &mut self.settings.auto_update_enabled,
                     stream_mode: self.settings.stream_mode,
                     skip_sponsors: self.settings.skip_sponsors,
                     light_theme: self.settings.light_theme,
@@ -5994,8 +5989,10 @@ impl eframe::App for MuserApp {
                         SettingsAction::RefreshUsage(id) => self.refresh_usage(&id),
                         SettingsAction::RefreshModels(id) => self.refresh_models_for(&id),
                         SettingsAction::ProbeModels(id) => self.probe_models_for(&id),
-                        SettingsAction::CheckUpdate => self.check_update(),
-                        SettingsAction::ApplyUpdate => self.apply_update(),
+                        SettingsAction::CheckUpdate => {
+                            let _ = self.update_wake.send(());
+                        }
+                        SettingsAction::RestartForUpdate => self.restart_for_update(ctx),
                         SettingsAction::PickFolder(audio) => {
                             if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                 let path = path.to_string_lossy().to_string();
@@ -6057,6 +6054,9 @@ impl eframe::App for MuserApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
+        if let Some(exe) = self.restart_into.take() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
     }
 }
 

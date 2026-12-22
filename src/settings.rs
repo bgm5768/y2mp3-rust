@@ -101,9 +101,6 @@ pub struct Settings {
     pub light_theme: bool,
     /// The last messages of the AI chat, so it survives a restart.
     pub chat_history: Vec<crate::ui::ai_tab::ChatMessage>,
-    pub auto_update_enabled: bool,
-    pub last_update_check_at: u64,
-    pub applied_update_version: String,
     /// Play YouTube songs directly instead of downloading them first.
     pub stream_mode: bool,
     /// Skip ad/sponsor segments inside YouTube songs while streaming.
@@ -145,9 +142,6 @@ impl Default for Settings {
             media_keys: true,
             light_theme: false,
             chat_history: Vec::new(),
-            auto_update_enabled: true,
-            last_update_check_at: 0,
-            applied_update_version: String::new(),
             stream_mode: true,
             skip_sponsors: true,
             ytdlp_path: String::new(),
