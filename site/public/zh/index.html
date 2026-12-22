@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>音乐助理：想听什么，说一声就播放</title>
-<meta name="description" content="用一句话查找、播放和整理自己电脑里音乐的 Windows 程序。正在制作中。">
+<meta name="description" content="用一句话查找、播放和整理自己电脑里音乐的免费 Windows 程序。">
 <link rel="canonical" href="https://muser.bgmera.com/zh/">
 <link rel="alternate" hreflang="en" href="https://muser.bgmera.com/">
 <link rel="alternate" hreflang="ko" href="https://muser.bgmera.com/ko/">
@@ -15,12 +15,12 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://muser.bgmera.com/zh/">
 <meta property="og:title" content="音乐助理：想听什么，说一声就播放">
-<meta property="og:description" content="用一句话查找、播放和整理自己电脑里音乐的 Windows 程序。正在制作中。">
+<meta property="og:description" content="用一句话查找、播放和整理自己电脑里音乐的免费 Windows 程序。">
 <meta property="og:image" content="https://muser.bgmera.com/a/og-zh.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/a/icon.svg" type="image/svg+xml">
 <style>
-@font-face { font-family: Head; src: url(/a/head-zh.woff2?8d7184c6) format("woff2"); font-display: swap; }
+@font-face { font-family: Head; src: url(/a/head-zh.woff2?ef0f6506) format("woff2"); font-display: swap; }
 
 :root { --page: #0b0910; --panel: #19161f; --raise: #29243a; --lit: #2c2639; --line: #3a3350; --ink: #f3f0fa; --soft: #aea6bf; --accent: #b79dff; --on-accent: #1a0f38; --stage: linear-gradient(155deg, #7a45ee 0, #5427b8 46%, #2c1468 100%); }
 /* 뼈대: 둥근 판들이 화면을 채운다. 색은 page.html이 정한다. */
@@ -111,7 +111,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 @keyframes spin { to { rotate: 360deg; } }
 .app { position: absolute; left: 0; bottom: 4%; width: min(68%, 640px); aspect-ratio: 1280 / 1120; border-radius: 16px; background: #101014; box-shadow: 0 30px 70px rgb(15 4 45 / .6); overflow: hidden; }
 .app img { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; } .app .on { opacity: 1; }
-.pill { display: inline-flex; min-height: 50px; align-items: center; padding: .5em 1.2em; border-radius: 13px; border: 1.5px solid var(--line); font-weight: 650; }
+.news { list-style: none; padding: 0; margin: 26px 0; display: grid; gap: 20px; }
+.news b { margin-right: .7em; } .news time { color: var(--soft); } .news p { font-family: system-ui, "Malgun Gothic", sans-serif; color: var(--soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* 폴더 정리: 카드 아홉 장이 세 폴더로 옮겨 간다 */
 .sort { background: radial-gradient(110% 100% at 20% 0, #f6f2ff, #cbbcf0); color: #1d1430; position: relative; display: flex; flex-direction: column; gap: 22px; font-size: 16px; }
@@ -139,7 +140,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 @media (max-width: 1000px) { .sort { padding: 26px 18px; } .pile span { font-size: .84rem; padding: .5em .6em; } }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"}}</script>
-<script type="module" src="/a/scene.js?8d7184c6"></script>
+<script type="module" src="/a/scene.js?ef0f6506"></script>
 </head>
 <body class="zh">
 <main class="row">
@@ -152,8 +153,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
     <div class="say">
       <h1>想听什么<br>说一声<br>就好</h1>
       <p class="soft">想不起歌名也没关系。说出心情，AI DJ 就从你自己的音乐里挑歌播放。</p>
-      <span class="pill">还在制作中</span>
-      <p class="meta">Windows 版，将免费提供</p>
+      <a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>下载 Windows 版</a>
+      <p class="meta"><span id="ver"></span>免费</p>
     </div>
     <a class="maker" href="https://bgmera.com/">BGMera</a>
   </div>
@@ -161,7 +162,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
     <p class="alt">示例：想听适合雨天的歌，AI DJ 从你的音乐里挑出三首播放</p>
     <div class="desk" aria-hidden="true">
       <div class="disc"><div class="label"><span>Folding the Umbrella</span><i>Haon</i></div></div>
-      <div class="app"><picture><source media="(max-width: 660px)" srcset="/a/en-m0.webp?8d7184c6"><img src="/a/en-d0.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m1.webp?8d7184c6"><img src="/a/en-d1.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m2.webp?8d7184c6"><img src="/a/en-d2.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m3.webp?8d7184c6"><img src="/a/en-d3.webp?8d7184c6" alt=""></picture></div>
+      <div class="app"><picture><source media="(max-width: 660px)" srcset="/a/en-m0.webp?ef0f6506"><img src="/a/en-d0.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m1.webp?ef0f6506"><img src="/a/en-d1.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m2.webp?ef0f6506"><img src="/a/en-d2.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/en-m3.webp?ef0f6506"><img src="/a/en-d3.webp?ef0f6506" alt=""></picture></div>
     </div>
     <figcaption>写下想听的感觉。</figcaption>
     <button class="pause" type="button" aria-label="暂停动画"><svg class="p1" viewBox="0 0 16 16"><path d="M3 2h3.5v12H3zM9.5 2H13v12H9.5z"/></svg><svg class="p2" viewBox="0 0 16 16"><path d="M4 2l10 6-10 6z"/></svg></button>
@@ -184,10 +185,12 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 
 <section class="row two">
   <div class="panel"><h2>不用离开键盘</h2><dl class="keys"><div><dt>播放和暂停</dt><dd><kbd>Space</kbd></dd></div><div><dt>跳转 5 秒</dt><dd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>上一首、下一首</dt><dd><kbd>Ctrl</kbd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>音量</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd></div><div><dt>搜索歌曲</dt><dd><kbd>Ctrl</kbd><kbd>F</kbd></dd></div></dl><p class="soft" style="margin-top:22px">窗口在后台时，键盘上的媒体键也能用。</p></div>
-  <div class="panel"><h2>使用前请了解</h2><ul class="know"><li>还在制作中，暂时不能下载。发布后，这里会出现下载按钮。</li><li>要用说的来操作，需要连接你在用的 AI。播放和整理文件夹不需要 AI。</li><li>可播放 mp3、m4a、aac、wav、ogg、flac，暂不支持 opus。</li><li>挑的歌不一定都合你心意，说一声就会换。程序界面目前只有韩语。</li></ul></div>
+  <div class="panel"><h2>使用前请了解</h2><ul class="know"><li>程序没有签名，第一次打开时 Windows 可能会显示警告。</li><li>要用说的来操作，需要连接你在用的 AI。播放和整理文件夹不需要 AI。</li><li>可播放 mp3、m4a、aac、wav、ogg、flac，暂不支持 opus。</li><li>挑的歌不一定都合你心意，说一声就会换。程序界面目前只有韩语。</li></ul></div>
 </section>
 
-<section class="panel end"><h2>很快就能听到</h2><p>Windows 版，将免费提供</p></section>
+<section class="panel"><h2>更新内容</h2><ol class="news" id="news" aria-live="polite"></ol><a href="https://github.com/bgm5768/y2mp3-rust-releases/releases">查看全部</a></section>
+
+<section class="panel end"><h2>想听什么<br>说说看</h2><a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>下载 Windows 版</a><p class="meta">免费</p></section>
 </main>
 <footer><a href="https://bgmera.com/">© 2026 BGMera</a><a href="https://github.com/bgm5768/y2mp3-rust/issues">发送反馈</a></footer>
 <script>
@@ -235,6 +238,21 @@ function lay(sorted) {
 }
 sort.onclick = () => lay(!pile.classList.contains('sorted'))
 lay(false)
+
+// 버전과 바뀐 점은 배포된 릴리스에서 바로 읽는다.
+const news = document.getElementById('news')
+fetch('https://api.github.com/repos/bgm5768/y2mp3-rust-releases/releases?per_page=4').then((r) => r.ok ? r.json() : Promise.reject()).then((list) => {
+  if (!list.length) throw 0
+  document.getElementById('ver').textContent = list[0].tag_name + ', '
+  for (const r of list) {
+    const li = document.createElement('li'), b = document.createElement('b'), time = document.createElement('time'), p = document.createElement('p')
+    b.textContent = r.tag_name; time.dateTime = r.published_at
+    time.textContent = new Date(r.published_at).toLocaleDateString(document.documentElement.lang, { dateStyle: 'medium' })
+    p.textContent = (r.body || '').replace(/^[#\-*\s]+|\*\*|`/gm, '').trim()
+    if (/[가-힣]/.test(p.textContent)) p.lang = 'ko'
+    li.append(b, time, p); news.append(li)
+  }
+}).catch(() => { news.replaceChildren(Object.assign(document.createElement('li'), { textContent: "无法加载更新内容。" })) })
 </script>
 </body>
 </html>

@@ -31,7 +31,8 @@
 @keyframes spin { to { rotate: 360deg; } }
 .app { position: absolute; left: 0; bottom: 4%; width: min(68%, 640px); aspect-ratio: 1280 / 1120; border-radius: 16px; background: #101014; box-shadow: 0 30px 70px rgb(15 4 45 / .6); overflow: hidden; }
 .app img { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; } .app .on { opacity: 1; }
-.pill { display: inline-flex; min-height: 50px; align-items: center; padding: .5em 1.2em; border-radius: 13px; border: 1.5px solid var(--line); font-weight: 650; }
+.news { list-style: none; padding: 0; margin: 26px 0; display: grid; gap: 20px; }
+.news b { margin-right: .7em; } .news time { color: var(--soft); } .news p { font-family: system-ui, "Malgun Gothic", sans-serif; color: var(--soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* 폴더 정리: 카드 아홉 장이 세 폴더로 옮겨 간다 */
 .sort { background: radial-gradient(110% 100% at 20% 0, #f6f2ff, #cbbcf0); color: #1d1430; position: relative; display: flex; flex-direction: column; gap: 22px; font-size: 16px; }
@@ -72,8 +73,8 @@
     <div class="say">
       <h1>{{h1}}</h1>
       <p class="soft">{{lead}}</p>
-      <span class="pill">{{soon}}</span>
-      <p class="meta">{{meta}}</p>
+      <a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>{{get}}</a>
+      <p class="meta"><span id="ver"></span>{{meta}}</p>
     </div>
     <a class="maker" href="https://bgmera.com/">BGMera</a>
   </div>
@@ -107,7 +108,9 @@
   <div class="panel"><h2>{{knowT}}</h2><ul class="know"><li>{{know.0}}</li><li>{{know.1}}</li><li>{{know.2}}</li><li>{{know.3}}</li></ul></div>
 </section>
 
-<section class="panel end"><h2>{{endT}}</h2><p>{{meta}}</p></section>
+<section class="panel"><h2>{{newsT}}</h2><ol class="news" id="news" aria-live="polite"></ol><a href="https://github.com/bgm5768/y2mp3-rust-releases/releases">{{newsAll}}</a></section>
+
+<section class="panel end"><h2>{{endT}}</h2><a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>{{get}}</a><p class="meta">{{meta}}</p></section>
 </main>
 <footer><a href="https://bgmera.com/">© 2026 BGMera</a><a href="https://github.com/bgm5768/y2mp3-rust/issues">{{feedback}}</a></footer>
 <script>
@@ -155,6 +158,21 @@ function lay(sorted) {
 }
 sort.onclick = () => lay(!pile.classList.contains('sorted'))
 lay(false)
+
+// 버전과 바뀐 점은 배포된 릴리스에서 바로 읽는다.
+const news = document.getElementById('news')
+fetch('https://api.github.com/repos/bgm5768/y2mp3-rust-releases/releases?per_page=4').then((r) => r.ok ? r.json() : Promise.reject()).then((list) => {
+  if (!list.length) throw 0
+  document.getElementById('ver').textContent = list[0].tag_name + ', '
+  for (const r of list) {
+    const li = document.createElement('li'), b = document.createElement('b'), time = document.createElement('time'), p = document.createElement('p')
+    b.textContent = r.tag_name; time.dateTime = r.published_at
+    time.textContent = new Date(r.published_at).toLocaleDateString(document.documentElement.lang, { dateStyle: 'medium' })
+    p.textContent = (r.body || '').replace(/^[#\-*\s]+|\*\*|`/gm, '').trim()
+    if (/[가-힣]/.test(p.textContent)) p.lang = 'ko'
+    li.append(b, time, p); news.append(li)
+  }
+}).catch(() => { news.replaceChildren(Object.assign(document.createElement('li'), { textContent: {{js:newsNo}} })) })
 </script>
 </body>
 </html>

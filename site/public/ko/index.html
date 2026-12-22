@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>음악 비서: 듣고 싶은 걸 말하면 틀어 줍니다</title>
-<meta name="description" content="내 PC의 음악을 말로 찾고, 틀고, 정리하는 Windows 프로그램. 만드는 중입니다.">
+<meta name="description" content="내 PC의 음악을 말로 찾고, 틀고, 정리하는 무료 Windows 프로그램.">
 <link rel="canonical" href="https://muser.bgmera.com/ko/">
 <link rel="alternate" hreflang="en" href="https://muser.bgmera.com/">
 <link rel="alternate" hreflang="ko" href="https://muser.bgmera.com/ko/">
@@ -15,13 +15,13 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://muser.bgmera.com/ko/">
 <meta property="og:title" content="음악 비서: 듣고 싶은 걸 말하면 틀어 줍니다">
-<meta property="og:description" content="내 PC의 음악을 말로 찾고, 틀고, 정리하는 Windows 프로그램. 만드는 중입니다.">
+<meta property="og:description" content="내 PC의 음악을 말로 찾고, 틀고, 정리하는 무료 Windows 프로그램.">
 <meta property="og:image" content="https://muser.bgmera.com/a/og-ko.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/a/icon.svg" type="image/svg+xml">
 <style>
-@font-face { font-family: Head; src: url(/a/head-ko.woff2?8d7184c6) format("woff2"); font-display: swap; }
-@font-face { font-family: Text; src: url(/a/text-ko.woff2?8d7184c6) format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: Head; src: url(/a/head-ko.woff2?ef0f6506) format("woff2"); font-display: swap; }
+@font-face { font-family: Text; src: url(/a/text-ko.woff2?ef0f6506) format("woff2"); font-weight: 100 900; font-display: swap; }
 :root { --page: #0b0910; --panel: #19161f; --raise: #29243a; --lit: #2c2639; --line: #3a3350; --ink: #f3f0fa; --soft: #aea6bf; --accent: #b79dff; --on-accent: #1a0f38; --stage: linear-gradient(155deg, #7a45ee 0, #5427b8 46%, #2c1468 100%); }
 /* 뼈대: 둥근 판들이 화면을 채운다. 색은 page.html이 정한다. */
 * { box-sizing: border-box; margin: 0; }
@@ -111,7 +111,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 @keyframes spin { to { rotate: 360deg; } }
 .app { position: absolute; left: 0; bottom: 4%; width: min(68%, 640px); aspect-ratio: 1280 / 1120; border-radius: 16px; background: #101014; box-shadow: 0 30px 70px rgb(15 4 45 / .6); overflow: hidden; }
 .app img { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; } .app .on { opacity: 1; }
-.pill { display: inline-flex; min-height: 50px; align-items: center; padding: .5em 1.2em; border-radius: 13px; border: 1.5px solid var(--line); font-weight: 650; }
+.news { list-style: none; padding: 0; margin: 26px 0; display: grid; gap: 20px; }
+.news b { margin-right: .7em; } .news time { color: var(--soft); } .news p { font-family: system-ui, "Malgun Gothic", sans-serif; color: var(--soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* 폴더 정리: 카드 아홉 장이 세 폴더로 옮겨 간다 */
 .sort { background: radial-gradient(110% 100% at 20% 0, #f6f2ff, #cbbcf0); color: #1d1430; position: relative; display: flex; flex-direction: column; gap: 22px; font-size: 16px; }
@@ -139,7 +140,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 @media (max-width: 1000px) { .sort { padding: 26px 18px; } .pile span { font-size: .84rem; padding: .5em .6em; } }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"}}</script>
-<script type="module" src="/a/scene.js?8d7184c6"></script>
+<script type="module" src="/a/scene.js?ef0f6506"></script>
 </head>
 <body class="ko">
 <main class="row">
@@ -152,8 +153,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
     <div class="say">
       <h1>듣고 싶은 걸<br>말하면<br>됩니다</h1>
       <p class="soft">곡 이름이 생각나지 않아도 괜찮습니다. 분위기만 말하면 AI DJ가 내 음악에서 골라 틉니다.</p>
-      <span class="pill">아직 만드는 중입니다</span>
-      <p class="meta">Windows용, 무료로 나옵니다</p>
+      <a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Windows용 받기</a>
+      <p class="meta"><span id="ver"></span>무료</p>
     </div>
     <a class="maker" href="https://bgmera.com/">BGMera</a>
   </div>
@@ -161,7 +162,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
     <p class="alt">비 오는 날 들을 노래를 부탁하면, AI DJ가 내 음악에서 세 곡을 골라 틀어 주는 예시 화면</p>
     <div class="desk" aria-hidden="true">
       <div class="disc"><div class="label"><span>우산을 접고</span><i>해온</i></div></div>
-      <div class="app"><picture><source media="(max-width: 660px)" srcset="/a/ko-m0.webp?8d7184c6"><img src="/a/ko-d0.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m1.webp?8d7184c6"><img src="/a/ko-d1.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m2.webp?8d7184c6"><img src="/a/ko-d2.webp?8d7184c6" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m3.webp?8d7184c6"><img src="/a/ko-d3.webp?8d7184c6" alt=""></picture></div>
+      <div class="app"><picture><source media="(max-width: 660px)" srcset="/a/ko-m0.webp?ef0f6506"><img src="/a/ko-d0.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m1.webp?ef0f6506"><img src="/a/ko-d1.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m2.webp?ef0f6506"><img src="/a/ko-d2.webp?ef0f6506" alt=""></picture><picture><source media="(max-width: 660px)" srcset="/a/ko-m3.webp?ef0f6506"><img src="/a/ko-d3.webp?ef0f6506" alt=""></picture></div>
     </div>
     <figcaption>듣고 싶은 분위기를 적습니다.</figcaption>
     <button class="pause" type="button" aria-label="움직임 멈추기"><svg class="p1" viewBox="0 0 16 16"><path d="M3 2h3.5v12H3zM9.5 2H13v12H9.5z"/></svg><svg class="p2" viewBox="0 0 16 16"><path d="M4 2l10 6-10 6z"/></svg></button>
@@ -184,10 +185,12 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px
 
 <section class="row two">
   <div class="panel"><h2>손은 키보드에</h2><dl class="keys"><div><dt>재생과 일시정지</dt><dd><kbd>Space</kbd></dd></div><div><dt>5초 이동</dt><dd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>이전 곡, 다음 곡</dt><dd><kbd>Ctrl</kbd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>볼륨</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd></div><div><dt>곡 검색</dt><dd><kbd>Ctrl</kbd><kbd>F</kbd></dd></div></dl><p class="soft" style="margin-top:22px">키보드의 미디어 키는 창이 뒤에 있어도 됩니다.</p></div>
-  <div class="panel"><h2>알아둘 점</h2><ul class="know"><li>아직 만드는 중이라 내려받을 수 없습니다. 나오면 이 자리에 받기 버튼이 생깁니다.</li><li>말로 시키려면 쓰고 있는 AI를 연결해야 합니다. 재생과 폴더 정리는 AI 없이도 됩니다.</li><li>mp3, m4a, aac, wav, ogg, flac 파일을 재생합니다. opus는 아직 안 됩니다.</li><li>AI가 고른 곡이 늘 마음에 들지는 않을 수 있습니다. 다시 말하면 바꿔 틉니다.</li></ul></div>
+  <div class="panel"><h2>알아둘 점</h2><ul class="know"><li>프로그램에 서명이 없어서, 처음 켤 때 Windows가 경고를 띄울 수 있습니다.</li><li>말로 시키려면 쓰고 있는 AI를 연결해야 합니다. 재생과 폴더 정리는 AI 없이도 됩니다.</li><li>mp3, m4a, aac, wav, ogg, flac 파일을 재생합니다. opus는 아직 안 됩니다.</li><li>AI가 고른 곡이 늘 마음에 들지는 않을 수 있습니다. 다시 말하면 바꿔 틉니다.</li></ul></div>
 </section>
 
-<section class="panel end"><h2>곧 들려드리겠습니다</h2><p>Windows용, 무료로 나옵니다</p></section>
+<section class="panel"><h2>바뀐 점</h2><ol class="news" id="news" aria-live="polite"></ol><a href="https://github.com/bgm5768/y2mp3-rust-releases/releases">모두 보기</a></section>
+
+<section class="panel end"><h2>듣고 싶은 걸<br>말해 보세요</h2><a class="btn" href="https://bgmera.com/download/muser"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>Windows용 받기</a><p class="meta">무료</p></section>
 </main>
 <footer><a href="https://bgmera.com/">© 2026 BGMera</a><a href="https://github.com/bgm5768/y2mp3-rust/issues">의견 보내기</a></footer>
 <script>
@@ -235,6 +238,21 @@ function lay(sorted) {
 }
 sort.onclick = () => lay(!pile.classList.contains('sorted'))
 lay(false)
+
+// 버전과 바뀐 점은 배포된 릴리스에서 바로 읽는다.
+const news = document.getElementById('news')
+fetch('https://api.github.com/repos/bgm5768/y2mp3-rust-releases/releases?per_page=4').then((r) => r.ok ? r.json() : Promise.reject()).then((list) => {
+  if (!list.length) throw 0
+  document.getElementById('ver').textContent = list[0].tag_name + ', '
+  for (const r of list) {
+    const li = document.createElement('li'), b = document.createElement('b'), time = document.createElement('time'), p = document.createElement('p')
+    b.textContent = r.tag_name; time.dateTime = r.published_at
+    time.textContent = new Date(r.published_at).toLocaleDateString(document.documentElement.lang, { dateStyle: 'medium' })
+    p.textContent = (r.body || '').replace(/^[#\-*\s]+|\*\*|`/gm, '').trim()
+    if (/[가-힣]/.test(p.textContent)) p.lang = 'ko'
+    li.append(b, time, p); news.append(li)
+  }
+}).catch(() => { news.replaceChildren(Object.assign(document.createElement('li'), { textContent: "바뀐 점을 불러오지 못했습니다." })) })
 </script>
 </body>
 </html>
