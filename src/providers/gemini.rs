@@ -38,6 +38,11 @@ fn client_secret() -> Result<String, String> {
         .ok_or_else(|| NO_OAUTH_CLIENT.to_string())
 }
 
+/// Whether this build can offer Google login at all.
+pub fn has_login_client() -> bool {
+    client_id().is_ok() && client_secret().is_ok()
+}
+
 /// Scopes to request. The Antigravity client and a user-supplied Desktop
 /// client both accept this set.
 fn scopes() -> String {

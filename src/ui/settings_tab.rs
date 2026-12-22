@@ -404,15 +404,20 @@ impl SettingsTabView<'_> {
 
     /// One card per account — never breaks, no matter how long the text is.
     fn show_accounts(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
+        let google_login = crate::providers::gemini::has_login_client();
         common::section_title(
             ui,
             "AI 계정",
-            "Google 로그인 또는 무료 AI Studio API 키로 연결해요. 연결하면 사용량과 모델을 고를 수 있어요.",
+            if google_login {
+                "Google 로그인 또는 무료 AI Studio API 키로 연결해요. 연결하면 사용량과 모델을 고를 수 있어요."
+            } else {
+                "무료 AI Studio API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
+            },
         );
 
         if self.accounts.is_empty() {
             ui.label(
-                RichText::new("연결된 계정이 없습니다. 아래 버튼으로 로그인해주세요.")
+                RichText::new("연결된 계정이 없습니다. 아래에서 연결해 주세요.")
                     .color(common::muted()),
             );
         }
@@ -422,22 +427,24 @@ impl SettingsTabView<'_> {
         }
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            for kind in ProviderKind::login_choices() {
-                let label = match self.state.pending_login {
-                    Some(k) if k == kind => format!("{} 로그인 중...", kind.label()),
-                    _ => format!("{} 로그인", kind.label()),
-                };
-                let busy = self.state.pending_login.is_some();
-                if ui
-                    .add_enabled(!busy, egui::Button::new(label))
-                    .on_hover_text("브라우저에서 로그인합니다")
-                    .clicked()
-                {
-                    actions.push(SettingsAction::Login(kind));
+        if google_login {
+            ui.horizontal_wrapped(|ui| {
+                for kind in ProviderKind::login_choices() {
+                    let label = match self.state.pending_login {
+                        Some(k) if k == kind => format!("{} 로그인 중...", kind.label()),
+                        _ => format!("{} 로그인", kind.label()),
+                    };
+                    let busy = self.state.pending_login.is_some();
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(label))
+                        .on_hover_text("브라우저에서 로그인합니다")
+                        .clicked()
+                    {
+                        actions.push(SettingsAction::Login(kind));
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Free AI Studio API key. This is the reliable free path when Google
         // asks the account for verification or retires the OAuth login.
@@ -453,8 +460,12 @@ impl SettingsTabView<'_> {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Google 로그인이 '계정 확인 필요'로 막히면 무료 API 키로 바로 쓸 수 있어요. \
-                             AI Studio 키는 결제 없이 무료 한도로 동작합니다.",
+                            if google_login {
+                                "Google 로그인이 '계정 확인 필요'로 막히면 무료 API 키로 바로 쓸 수 있어요. \
+                                 AI Studio 키는 결제 없이 무료 한도로 동작합니다."
+                            } else {
+                                "AI Studio 키는 결제 없이 무료 한도로 동작합니다."
+                            },
                         )
                         .small()
                         .color(common::muted()),
