@@ -1,0 +1,9 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  // muser.bgmera.com. 올리기: python site/build.py 다음 site 폴더에서 npx wrangler deploy
+  "name": "muser-site",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public" },
+  "workers_dev": false,
+  "routes": [{ "pattern": "muser.bgmera.com", "custom_domain": true }]
+}

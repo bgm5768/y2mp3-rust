@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>try {
+  const l = [localStorage.getItem('lang'), ...navigator.languages.map((l) => l.slice(0, 2))].find((l) => ['en', 'ko', 'ja', 'zh'].includes(l))
+  if (l && l !== 'en') location.replace('/' + l + '/')
+} catch {}</script>
+<title>Muser: say what you want to hear, and it plays</title>
+<meta name="description" content="A Windows app that finds, plays and sorts the music on your PC when you ask. In the making.">
+<link rel="canonical" href="https://muser.bgmera.com/">
+<link rel="alternate" hreflang="en" href="https://muser.bgmera.com/">
+<link rel="alternate" hreflang="ko" href="https://muser.bgmera.com/ko/">
+<link rel="alternate" hreflang="ja" href="https://muser.bgmera.com/ja/">
+<link rel="alternate" hreflang="zh-Hans" href="https://muser.bgmera.com/zh/">
+<link rel="alternate" hreflang="x-default" href="https://muser.bgmera.com/">
+<meta name="theme-color" content="#0b0910">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://muser.bgmera.com/">
+<meta property="og:title" content="Muser: say what you want to hear, and it plays">
+<meta property="og:description" content="A Windows app that finds, plays and sorts the music on your PC when you ask. In the making.">
+<meta property="og:image" content="https://muser.bgmera.com/a/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/a/icon.svg" type="image/svg+xml">
+<style>
+@font-face { font-family: Head; src: url(/a/head-en.woff2?af19a488) format("woff2"); font-display: swap; }
+@font-face { font-family: Text; src: url(/a/text-en.woff2?af19a488) format("woff2"); font-weight: 100 900; font-display: swap; }
+:root { --page: #0b0910; --panel: #19161f; --raise: #29243a; --lit: #2c2639; --line: #3a3350; --ink: #f3f0fa; --soft: #aea6bf; --accent: #b79dff; --on-accent: #1a0f38; --stage: linear-gradient(155deg, #7a45ee 0, #5427b8 46%, #2c1468 100%); }
+/* 뼈대: 둥근 판들이 화면을 채운다. 색은 page.html이 정한다. */
+* { box-sizing: border-box; margin: 0; }
+html { background: var(--page); color: var(--ink); scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body { font: 400 17px/1.6 Text, "Hiragino Sans", "Yu Gothic UI", "Microsoft YaHei", system-ui, sans-serif; padding: 10px; display: grid; gap: 10px; word-break: keep-all; overflow-wrap: anywhere; }
+.ja, .zh { word-break: normal; line-break: strict; }
+a { color: inherit; }
+h1, h2 { font-family: Head, serif; font-weight: 400; letter-spacing: -.03em; line-height: 1.16; text-wrap: balance; }
+.ja h1, .ja h2, .zh h1, .zh h2 { letter-spacing: 0; }
+h1 { font-size: clamp(2.6rem, 3.7vw, 3.9rem); }
+h2 { font-size: clamp(2rem, 3.3vw, 3.3rem); }
+h3 { font-size: 1.05rem; font-weight: 650; }
+p { text-wrap: pretty; }
+.soft { color: var(--soft); }
+.panel { background: linear-gradient(168deg, var(--lit), var(--panel) 46%); box-shadow: inset 0 1px 0 rgb(255 255 255 / .11), inset 0 0 0 1px rgb(255 255 255 / .035); border-radius: 24px; padding: clamp(26px, 3.4vw, 52px); overflow: hidden; min-width: 0; }
+.row { display: grid; gap: 10px; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+
+.btn { display: inline-flex; align-items: center; gap: .55em; min-height: 50px; padding: .6em 1.3em; border: 0; border-radius: 13px; background: linear-gradient(rgb(255 255 255 / .34), transparent 70%), var(--accent); box-shadow: 0 14px 26px -8px rgb(0 0 0 / .55), inset 0 1px 0 rgb(255 255 255 / .6), inset 0 -2px 0 rgb(0 0 0 / .16); color: var(--on-accent); font: inherit; font-weight: 650; text-decoration: none; cursor: pointer; }
+.btn:hover { filter: brightness(1.08); } .btn:active { translate: 0 2px; }
+::selection { background: var(--accent); color: var(--on-accent); }
+.btn svg { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* 첫 화면 */
+.hero { grid-template-columns: minmax(340px, 29fr) 71fr; min-height: calc(100svh - 20px); }
+.pitch { display: flex; flex-direction: column; padding: 30px 34px; overflow: visible; position: relative; z-index: 1; }
+.top { display: flex; align-items: center; justify-content: space-between; }
+.mark { display: flex; align-items: center; gap: .55em; font-weight: 700; font-size: 1.15rem; text-decoration: none; }
+.mark img { width: 34px; height: 34px; }
+.lang { position: relative; font-size: .92rem; }
+.lang summary { list-style: none; cursor: pointer; padding: .5em .2em; color: var(--soft); }
+.lang summary::-webkit-details-marker { display: none; }
+.lang div { position: absolute; right: 0; top: 100%; display: grid; min-width: 9em; padding: 6px; border-radius: 14px; background: var(--raise); box-shadow: 0 14px 40px rgb(0 0 0 / .4); z-index: 5; }
+.lang a { padding: .5em .8em; border-radius: 9px; text-decoration: none; }
+.lang a:hover, .lang [aria-current] { background: var(--line); }
+.say { margin: auto 0; padding: 40px 0; display: grid; gap: 22px; justify-items: start; }
+.say .soft { font-size: 1.08rem; }
+.meta { font-size: .92rem; color: var(--soft); }
+.maker { font-size: .92rem; color: var(--soft); }
+
+.stage { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; padding: 34px; background: var(--stage); container-type: inline-size; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.alt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.gl { min-height: 620px; } .gl figcaption { position: absolute; bottom: 30px; left: 0; right: 0; }
+.stage figcaption { min-height: 1.6em; font-size: 1.05rem; text-align: center; padding: 0 60px; }
+.pause { position: absolute; right: 22px; bottom: 22px; width: 44px; height: 44px; border: 0; border-radius: 50%; background: rgb(0 0 0 / .28); color: #fff; cursor: pointer; }
+.pause svg { width: 16px; height: 16px; fill: currentColor; display: block; margin: auto; }
+.pause .p2, .paused .pause .p1 { display: none; }
+.paused .pause .p2 { display: block; }
+
+.two { grid-template-columns: 1fr 1fr; }
+.three { grid-template-columns: repeat(3, 1fr); }
+.text { display: flex; flex-direction: column; justify-content: center; gap: 20px; }
+.tile { display: flex; flex-direction: column; justify-content: space-between; gap: 34px; padding: 34px; }
+.tile h2 { font-size: clamp(1.7rem, 2.3vw, 2.3rem); margin-bottom: 14px; }
+.steps, .know { padding: 0; list-style: none; display: grid; gap: 20px; margin-top: 26px; }
+.steps { counter-reset: s; }
+.steps li { counter-increment: s; display: grid; grid-template-columns: 2.2em 1fr; }
+.steps li::before { content: counter(s); font: 400 1.5rem/1.2 Head, serif; color: var(--accent); }
+.steps p { color: var(--soft); }
+.know li { padding-left: 1.2em; position: relative; }
+.know li::before { content: ""; position: absolute; left: 0; top: .62em; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); }
+.end { background: var(--stage); display: grid; justify-items: center; text-align: center; gap: 26px; padding-block: clamp(60px, 9vw, 120px); }
+.end h2 { font-size: clamp(2.4rem, 5vw, 4.6rem); }
+footer { display: flex; justify-content: space-between; gap: 20px; padding: 18px 24px 22px; color: var(--soft); font-size: .92rem; }
+
+@media (max-width: 1000px) {
+  .hero, .two { grid-template-columns: 1fr; }
+  .three { grid-template-columns: 1fr; }
+  .hero { min-height: 0; }
+  .pitch { padding: 22px 24px; }
+  .say { padding: 46px 0 30px; }
+  h1 { font-size: clamp(2.7rem, 11vw, 4rem); }
+  .stage { padding: 16px 12px 24px; gap: 18px; }
+  .gl { min-height: min(680px, 190vw); } .gl figcaption { bottom: 22px; padding: 0 70px 0 20px; text-align: left; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
+
+/* 예시 화면: 레코드판 위에 앱 창이 얹힌다. 앱의 실제 어두운 색을 쓴다. */
+.desk { position: relative; width: 100%; max-width: 980px; height: clamp(430px, 58cqw, 580px); font-size: clamp(13px, 1.55cqw, 15.5px); line-height: 1.5; }
+.disc { position: absolute; right: 0; top: 50%; width: min(66%, 580px); aspect-ratio: 1; margin-top: calc(min(66cqw, 580px) / -2); border-radius: 50%; background: repeating-radial-gradient(circle, #15111b 0 3px, #221c2b 3px 4px); box-shadow: 0 30px 70px rgb(15 4 45 / .5); animation: spin 5s linear infinite paused; }
+.disc::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(transparent 0 8%, rgb(255 255 255 / .13) 13%, transparent 18% 58%, rgb(255 255 255 / .13) 63%, transparent 68%); }
+.label { position: absolute; inset: 32%; border-radius: 50%; background: #ffcf7d; color: #2a1650; display: grid; place-items: center; text-align: center; font-weight: 700; padding: 8%; line-height: 1.25; }
+.label::after { content: ""; position: absolute; left: 50%; top: 50%; width: 9%; aspect-ratio: 1; translate: -50% -50%; border-radius: 50%; background: #15111b; }
+.label span { align-self: end; margin-bottom: 14%; } .label i { align-self: start; margin-top: 14%; font-style: normal; font-weight: 500; font-size: .9em; }
+.spin .disc { animation-play-state: running; } .paused .disc { animation-play-state: paused; }
+@keyframes spin { to { rotate: 360deg; } }
+.app { position: absolute; left: 0; top: 4%; bottom: 4%; width: min(62%, 540px); border-radius: 18px; background: #18181e; box-shadow: 0 30px 70px rgb(15 4 45 / .6); display: flex; flex-direction: column; overflow: hidden; }
+.bar { padding: 1em 1.3em; font-weight: 650; display: flex; gap: .6em; align-items: center; border-bottom: 1px solid #282832; } .bar img { width: 22px; }
+.log { flex: 1; padding: 1em 1.3em; display: flex; flex-direction: column; gap: .65em; overflow: hidden; }
+.log > * { transition: opacity .35s, translate .35s; } .log > .off { opacity: 0; translate: 0 8px; }
+.me { align-self: flex-end; max-width: 88%; padding: .65em 1em; border-radius: 16px 16px 4px 16px; background: #7c4deb; color: #fff; }
+.find { color: #aaaab9; }
+.log ul { list-style: none; padding: 0; display: grid; gap: .3em; }
+.log li { display: grid; grid-template-columns: 1.4em 1fr auto; gap: .5em; padding: .5em .8em; border-radius: 10px; align-items: center; } .log li small { color: #aaaab9; font-size: .92em; margin-left: .5em; } .log li em { font-style: normal; color: #aaaab9; font-variant-numeric: tabular-nums; }
+.eq { display: flex; gap: 2px; align-items: end; height: 1em; } .eq i { width: 3px; height: 30%; background: #6d6880; border-radius: 1px; }
+.spin .log li:first-child { background: #2e2749; } .spin li:first-child .eq i { background: #b79dff; animation: eq .7s ease-in-out infinite alternate; } .eq i:nth-child(2) { animation-delay: -.3s !important; height: 60%; } .eq i:nth-child(3) { animation-delay: -.5s !important; }
+.paused .eq i { animation-play-state: paused !important; }
+@keyframes eq { to { height: 100%; } }
+.type { margin: 0 1.3em 1em; padding: .75em 1em; border: 1px solid #3c3c4c; border-radius: 14px; color: #aaaab9; }
+.play { padding: .9em 1.3em 1.1em; background: #0e0e13; } .play div { display: flex; justify-content: space-between; gap: 1em; } .play div > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .play small { color: #aaaab9; font-size: .95em; }
+.play i { display: block; margin-top: .7em; height: 4px; border-radius: 4px; background: #34343f; overflow: hidden; } .play i::before { content: ""; display: block; height: 100%; width: 100%; background: #b79dff; transform-origin: 0 0; scale: 0 1; }
+.spin .play i::before { scale: .16 1; transition: scale 7s linear; } .play { opacity: .35; transition: opacity .4s; } .spin .play { opacity: 1; }
+.pill { display: inline-flex; min-height: 50px; align-items: center; padding: .5em 1.2em; border-radius: 13px; border: 1.5px solid var(--line); font-weight: 650; }
+
+/* 폴더 정리: 카드 아홉 장이 세 폴더로 옮겨 간다 */
+.sort { background: radial-gradient(110% 100% at 20% 0, #f6f2ff, #cbbcf0); color: #1d1430; position: relative; display: flex; flex-direction: column; gap: 22px; font-size: 16px; }
+.pile { position: relative; flex: 1; min-height: 340px; }
+.pile h3 { position: absolute; top: 0; width: 31.5%; transition: opacity .4s; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .pile .one { width: 100%; }
+.pile section { position: absolute; top: 38px; bottom: 0; width: 31.5%; border-radius: 16px; background: #b9a6e6; box-shadow: inset 0 6px 16px rgb(50 20 110 / .28), 0 1px 0 rgb(255 255 255 / .7); transition: opacity .5s; }
+.pile span { position: absolute; width: 27.5%; padding: .65em .8em; border-radius: 10px; background: linear-gradient(170deg, rgb(255 255 255 / .28), transparent 55%), var(--c); color: #fff; font-size: .92rem; line-height: 1.35; min-height: 3.6em; display: flex; align-items: center; left: var(--x); top: var(--y); rotate: var(--r); transition: left .7s cubic-bezier(.3, .8, .3, 1), top .7s cubic-bezier(.3, .8, .3, 1), rotate .7s; transition-delay: calc(var(--i) * 45ms); box-shadow: 0 14px 22px -4px rgb(40 15 90 / .45), 0 3px 5px rgb(40 15 90 / .25), inset 0 1px 0 rgb(255 255 255 / .45); }
+.pile:not(.sorted) :is(section, .each), .sorted .one { opacity: 0; }
+.sort .btn { align-self: flex-start; background: #5427b8; color: #fff; } .sort :focus-visible { outline-color: #1d1430; }
+
+.vis { height: 150px; }
+.rows { display: grid; gap: 7px; align-content: end; } .rows span { display: flex; gap: .8em; padding: .55em 1em; border-radius: 11px; background: linear-gradient(#3a3352, #28233a); box-shadow: 0 10px 18px rgb(0 0 0 / .4), inset 0 1px 0 rgb(255 255 255 / .16); } .rows svg { width: 1.3em; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.flow { display: flex; align-items: end; gap: 0; } .flow span { flex: 1; aspect-ratio: 1; max-width: 118px; border-radius: 50%; margin-right: -22px; background: radial-gradient(circle, #19161f 0 4%, var(--c) 5% 31%, #0b0910 32% 68%, #29243a 69%); border: 0; box-shadow: -8px 18px 26px rgb(0 0 0 / .6), inset 0 1px 1px rgb(255 255 255 / .35); position: relative; }
+.flow span::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(from 20deg, transparent 0 6%, rgb(255 255 255 / .28) 12%, transparent 19% 55%, rgb(255 255 255 / .2) 62%, transparent 70%); mask: radial-gradient(circle, transparent 32%, #000 33%); }
+.path { display: grid; align-content: end; gap: 6px; } .path span { padding: .5em 1em; border-radius: 10px; background: linear-gradient(#3a3352, #28233a); box-shadow: 0 10px 18px rgb(0 0 0 / .4), inset 0 1px 0 rgb(255 255 255 / .16); margin-left: calc(var(--n) * 24px); }
+.keys { margin-top: 26px; display: grid; gap: 14px; } .keys div { display: flex; justify-content: space-between; align-items: center; gap: 1em; } .keys dd { margin: 0; display: flex; gap: 5px; } kbd { font: 600 .9rem/1 Text, system-ui, sans-serif; padding: .6em .8em; border-radius: 9px; background: linear-gradient(#4a4263, #322b46); box-shadow: 0 5px 0 #15111f, 0 12px 16px rgb(0 0 0 / .5), inset 0 1px 0 rgb(255 255 255 / .28); white-space: nowrap; }
+
+/* 3D 턴테이블이 뒤에 놓이고, 앱 창은 그 앞에 뜬다 */
+.gl .desk { position: absolute; inset: 0; max-width: none; width: auto; height: auto; } .gl .disc { visibility: hidden; }
+.gl .app { left: 34px; right: auto; top: auto; bottom: 84px; width: clamp(300px, 45%, 430px); height: 448px; background: linear-gradient(#24212f, #17161d); box-shadow: 0 50px 80px -10px rgb(10 2 35 / .75), 0 10px 24px rgb(10 2 35 / .5), inset 0 1px 0 rgb(255 255 255 / .16); }
+@container (max-width: 620px) {
+  .desk { height: 590px; font-size: 14px; } .app { width: 100%; top: 150px; bottom: 0; } .disc { width: 300px; top: 0; right: 50%; translate: 50% 0; margin: 0; }
+}
+@container (max-width: 480px) {
+  .gl .app { left: 12px; right: 12px; width: auto; bottom: 76px; height: 432px; }
+}
+@media (max-width: 1000px) { .sort { padding: 26px 18px; } .pile span { font-size: .84rem; padding: .5em .6em; } }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"}}</script>
+<script type="module" src="/a/scene.js?af19a488"></script>
+</head>
+<body class="en">
+<main class="row">
+<section class="row hero">
+  <div class="panel pitch">
+    <header class="top">
+      <a class="mark" href="#"><img src="/a/icon.svg" alt="" width="34" height="34">Muser</a>
+      <details class="lang"><summary aria-label="Language: English">English</summary><div><a href="/en/" lang="en" data-lang="en" aria-current=page>English</a><a href="/ko/" lang="ko" data-lang="ko">한국어</a><a href="/ja/" lang="ja" data-lang="ja">日本語</a><a href="/zh/" lang="zh-Hans" data-lang="zh">中文</a></div></details>
+    </header>
+    <div class="say">
+      <h1>Just say what<br>you want<br>to hear</h1>
+      <p class="soft">You do not need the title. Describe a mood, and the AI DJ picks from your own music and plays it.</p>
+      <span class="pill">Still in the making</span>
+      <p class="meta">For Windows, and it will be free</p>
+    </div>
+    <a class="maker" href="https://bgmera.com/">BGMera</a>
+  </div>
+  <figure class="panel stage" id="stage">
+    <p class="alt">Example: asked for songs for a rainy day, the AI DJ picks three from your music and plays them</p>
+    <div class="desk" aria-hidden="true">
+      <div class="disc"><div class="label"><span>Folding the Umbrella</span><i>Haon</i></div></div>
+      <div class="app">
+        <div class="bar"><img src="/a/icon.svg" alt="">AI chat</div>
+        <div class="log">
+          <div class="me" data-at="0">Play something nice for a rainy day</div>
+          <div class="find" data-at="1">Looking through your music</div>
+          <div data-at="2">I picked three quiet songs.</div>
+          <ul data-at="2"><li><span class="eq"><i></i><i></i><i></i></span><span>Folding the Umbrella<small>Haon</small></span><em>3:42</em></li><li><span class="eq"><i></i><i></i><i></i></span><span>Window Seat<small>June Band</small></span><em>4:05</em></li><li><span class="eq"><i></i><i></i><i></i></span><span>The Slow Bus<small>Dodam</small></span><em>3:18</em></li></ul>
+        </div>
+        <div class="type">Write a song or a mood</div>
+        <div class="play"><div><span>Folding the Umbrella</span><small>Up next: Window Seat</small></div><i></i></div>
+      </div>
+    </div>
+    <figcaption>Write the mood you are in.</figcaption>
+    <button class="pause" type="button" aria-label="Pause the animation"><svg class="p1" viewBox="0 0 16 16"><path d="M3 2h3.5v12H3zM9.5 2H13v12H9.5z"/></svg><svg class="p2" viewBox="0 0 16 16"><path d="M4 2l10 6-10 6z"/></svg></button>
+  </figure>
+</section>
+
+<section class="row two">
+  <div class="panel text"><h2>Mixed-up folders,<br>sorted at once</h2><p class="soft">Ask it to sort by artist, and it reads the titles and tags, makes the folders and moves the songs. It never overwrites a file with the same name.</p></div>
+  <div class="panel sort">
+    <div class="pile"><h3 class="one">All music</h3><h3 class="each" style="left:0">Haon</h3><h3 class="each" style="left:34.2%">June Band</h3><h3 class="each" style="left:68.4%">Dodam</h3><section style="left:0"></section><section style="left:34.2%"></section><section style="left:68.4%"></section><span style="--i:0">Folding the Umbrella</span><span style="--i:1">Window Seat</span><span style="--i:2">The Slow Bus</span><span style="--i:3">First Train</span><span style="--i:4">End of June</span><span style="--i:5">Side Street</span><span style="--i:6">Long Rain</span><span style="--i:7">Summer Night</span><span style="--i:8">The Way Back</span></div>
+    <button class="btn" type="button">Sort by artist</button>
+  </div>
+</section>
+
+<section class="row three">
+  <div class="panel tile"><div><h2>Leave the next<br>song to it</h2><p class="soft">Turn on Auto DJ, and the AI picks a fitting song each time one ends. It skips what you have just heard.</p></div><div class="vis flow" aria-hidden="true"><span style="--c:#ffcf7d"></span><span style="--c:#b79dff"></span><span style="--c:#ff9a86"></span><span style="--c:#8fd6c4"></span></div></div>
+  <div class="panel tile"><div><h2>Favorites<br>stay close</h2><p class="soft">Favorites, recent songs and most played songs are kept for you. Move a song and its history goes with it.</p></div><div class="vis rows"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20S4 15 4 9a4 4 0 0 1 8-1 4 4 0 0 1 8 1c0 6-8 11-8 11z"/></svg>Favorites</span><span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Recently played</span><span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-9M12 20V4M19 20v-6"/></svg>Most played</span></div></div>
+  <div class="panel tile"><div><h2>Your music<br>stays yours</h2><p class="soft">Songs stay as files in your own folders. Remove the app and the music is still there.</p></div><div class="vis path" aria-hidden="true"><span style="--n:0">All music</span><span style="--n:1">June Band</span><span style="--n:2">Window Seat.mp3</span></div></div>
+</section>
+
+<section class="row two">
+  <div class="panel"><h2>Keep your hands on the keys</h2><dl class="keys"><div><dt>Play and pause</dt><dd><kbd>Space</kbd></dd></div><div><dt>Skip 5 seconds</dt><dd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>Previous and next song</dt><dd><kbd>Ctrl</kbd><kbd>←</kbd><kbd>→</kbd></dd></div><div><dt>Volume</dt><dd><kbd>↑</kbd><kbd>↓</kbd></dd></div><div><dt>Search</dt><dd><kbd>Ctrl</kbd><kbd>F</kbd></dd></div></dl><p class="soft" style="margin-top:22px">Media keys work even when the window is in the background.</p></div>
+  <div class="panel"><h2>Good to know</h2><ul class="know"><li>It is still in the making, so there is nothing to download yet. The button will appear here.</li><li>To ask in words, you connect the AI you use. Playing and sorting folders work without one.</li><li>It plays mp3, m4a, aac, wav, ogg and flac. Not opus yet.</li><li>You may not like every pick. Say so, and it plays something else. The app is in Korean for now.</li></ul></div>
+</section>
+
+<section class="panel end"><h2>Playing soon</h2><p>For Windows, and it will be free</p></section>
+</main>
+<footer><a href="https://bgmera.com/">© 2026 BGMera</a><a href="https://github.com/bgm5768/y2mp3-rust/issues">Send feedback</a></footer>
+<script>
+// 3D가 뜨기 전에 평면 그림이 번쩍이지 않게 먼저 자리를 비운다. 8초 안에 못 뜨면 평면 그림을 보여 준다.
+if (window.WebGL2RenderingContext) { const s = document.getElementById('stage'); s.classList.add('gl'); setTimeout(() => { if (!s.querySelector('canvas')) s.classList.remove('gl') }, 8000) }
+</script>
+<script>
+for (const a of document.querySelectorAll('[data-lang]')) a.onclick = () => { try { localStorage.setItem('lang', a.dataset.lang) } catch {} }
+
+// 예시 화면: 0 부탁, 1 찾는 중, 2 고름, 3 재생
+const stage = document.getElementById('stage'), $ = (s) => stage.querySelector(s), $$ = (s) => [...stage.querySelectorAll(s)]
+const caps = ["Write the mood you are in.", "The AI DJ picks songs that fit from your own music.", "It starts playing and keeps going."], STAY = [2200, 2000, 2000, 7000]
+let at = 0, timer
+function show(n) {
+  at = stage.dataset.at = n
+  for (const e of $$('[data-at]')) e.classList.toggle('off', +e.dataset.at > n)
+  stage.classList.toggle('spin', n === 3)
+  $('figcaption').textContent = caps[n === 0 ? 0 : n < 3 ? 1 : 2]
+  stage.dispatchEvent(new CustomEvent('show', { detail: n }))
+}
+function run() { clearTimeout(timer); timer = setTimeout(() => { show((at + 1) % 4); run() }, STAY[at]) }
+const button = $('.pause')
+function pause(stop) {
+  stage.classList.toggle('paused', stop)
+  button.setAttribute('aria-label', stop ? "Play the animation" : "Pause the animation")
+  if (stop) clearTimeout(timer); else run()
+  stage.dispatchEvent(new Event('wake'))
+}
+button.onclick = () => pause(!stage.classList.contains('paused'))
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+show(still ? 3 : 0)
+pause(still)
+
+// 곡 순서대로 가수가 돌아간다: 0, 1, 2번 가수. 섞인 자리는 고정해 둔다.
+const pile = document.querySelector('.pile'), sort = document.querySelector('.sort .btn')
+const MIX = [[36, 12, -5], [2, 14, 4], [69, 9, 6], [12, 37, -3], [66, 38, -6], [40, 42, 3], [4, 66, 5], [34, 72, -4], [70, 67, 3]]
+function lay(sorted) {
+  pile.classList.toggle('sorted', sorted)
+  pile.querySelectorAll('span').forEach((e, i) => {
+    const [x, y, r] = sorted ? [(i % 3) * 34.2 + 2, 16 + Math.floor(i / 3) * 27, 0] : MIX[i]
+    e.style.setProperty('--x', x + '%'); e.style.setProperty('--y', y + '%'); e.style.setProperty('--r', r + 'deg')
+    e.style.setProperty('--c', ['#7a3fc4', '#a8406e', '#3c5fb4'][i % 3])
+  })
+  sort.textContent = sorted ? "Mix again" : "Sort by artist"
+}
+sort.onclick = () => lay(!pile.classList.contains('sorted'))
+lay(false)
+</script>
+</body>
+</html>
