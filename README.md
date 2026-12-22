@@ -122,7 +122,7 @@ JSON 계획으로 답합니다. 아래 규칙은 모델이 "찾아볼게요"라�
 - AI 계정: **Gemini · ChatGPT(Codex) · Claude**
   - Gemini: 무료 AI Studio API 키 (Google 로그인은 클라이언트 값을 넣은 빌드에서만)
   - ChatGPT: 브라우저 로그인. 내 ChatGPT 플랜의 사용량을 씁니다.
-  - Claude: Claude Console API 키 (유료). Pro·Max 구독 로그인은 Anthropic이 다른 앱에 허용하지 않습니다.
+  - Claude: 이 PC에 설치된 Claude Code를 통해 내 구독으로, 또는 Claude Console API 키(유료)로
   - v0.1.5 이하에서 저장한 Codex·Claude 로그인은 앱을 켤 때 지워집니다.
   - **로그인한 제공자가 자동으로 사용됩니다** (Gemini 로그인 → Gemini Google 로그인)
   - Google이 계정 확인을 요구하면(`Verify your account to continue`) 설정에 **계정 확인하기** 버튼이 나타납니다. 확인을 마친 뒤 **다시 확인**을 누르면 됩니다.
@@ -294,10 +294,16 @@ OpenAI가 오픈소스·로컬 앱용으로 공개한
 - 리다이렉트는 `http://127.0.0.1:<random>/auth/callback` (loopback) 입니다
 - 액세스 토큰은 1시간이라 만료 2분 전에 자동 갱신합니다
 
+### Claude 구독 (Claude Code)
+
+`설치된 Claude Code로 연결 (구독)`을 누르면 앱이 이 PC의 공식 [Claude Code](https://code.claude.com/docs/en/setup)에
+질문을 넘기고 답만 받습니다. 로그인은 Claude Code가 직접 하고, 이 앱은 토큰을 보거나 저장하지 않습니다.
+사용량 한도는 Claude Code와 같이 씁니다. 파일·명령 도구는 모두 끄고 부릅니다.
+
 ### Claude API 키
 
-Anthropic은 다른 앱이 claude.ai(Pro·Max) 로그인을 제공하는 것을
-[허용하지 않습니다](https://code.claude.com/docs/en/legal-and-compliance). 그래서 API 키로만 연결합니다.
+Anthropic은 다른 앱이 claude.ai(Pro·Max) 로그인을 직접 제공하는 것을
+[허용하지 않습니다](https://code.claude.com/docs/en/legal-and-compliance). Claude Code 없이 쓰려면 API 키로 연결합니다.
 요금은 구독과 별개로 쓴 만큼 나가며, 기본 모델은 가장 저렴한 축인 `claude-haiku-5-5` 입니다.
 
 ### 모델 목록 (하드코딩 아님)
@@ -307,6 +313,7 @@ Anthropic은 다른 앱이 claude.ai(Pro·Max) 로그인을 제공하는 것을
 | 제공자 | 모델 목록 API |
 | --- | --- |
 | ChatGPT | `GET https://api.openai.com/v1/models` |
+| Claude Code | `haiku` / `sonnet` / `opus` (실제 모델은 Claude Code가 고름) |
 | Gemini | 무료 모델 중 선택 (기본 `gemini-3.1-flash-lite`) |
 | Claude | `GET https://api.anthropic.com/v1/models` |
 
@@ -324,7 +331,8 @@ Settings 화면의 계정 행에서:
 | 제공자 | 표시 내용 |
 | --- | --- |
 | ChatGPT | 요청당 토큰 (남은 양은 ChatGPT 설정에서 확인) |
-| Claude | 분당 토큰/요청 한도 **사용률 %** (1분마다 초기화) · 요청당 토큰 |
+| Claude Code | 요청당 토큰 |
+| Claude API | 분당 토큰/요청 한도 **사용률 %** (1분마다 초기화) · 요청당 토큰 |
 | Gemini | 요청당 입력·출력 토큰 (로그인한 프로젝트 기준) |
 
 ## Home (AI 채팅) 사용법
@@ -411,3 +419,7 @@ muser/
 Actions 시크릿 `RELEASES_TOKEN`(y2mp3-rust-releases 저장소만 `Contents: Read and write` 권한을 준 fine-grained 토큰)을 등록하면 2번도 자동으로 됩니다.
 
 자동 업데이트는 릴리스 자산 중 `muser.exe` 만 받으므로 이 이름을 바꾸면 안 됩니다.
+
+## 라이선스
+
+[MIT](LICENSE)

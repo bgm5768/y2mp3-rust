@@ -412,9 +412,9 @@ impl SettingsTabView<'_> {
             ui,
             "AI 계정",
             if google_login {
-                "Google·ChatGPT 로그인이나 API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
+                "Google·ChatGPT 로그인, Claude Code, API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
             } else {
-                "ChatGPT 로그인이나 API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
+                "ChatGPT 로그인, Claude Code, API 키로 연결해요. 연결하면 모델을 고를 수 있어요."
             },
         );
 
@@ -436,12 +436,16 @@ impl SettingsTabView<'_> {
                     (Some(k), _) if k == kind => format!("{} 로그인 중...", kind.label()),
                     // OpenAI asks for its "Continue with ChatGPT" wording.
                     (_, ProviderKind::Codex) => "ChatGPT로 계속하기 (Codex)".into(),
+                    (_, ProviderKind::Claude) => "설치된 Claude Code로 연결 (구독)".into(),
                     _ => format!("{} 로그인", kind.label()),
                 };
                 let busy = self.state.pending_login.is_some();
                 if ui
                     .add_enabled(!busy, egui::Button::new(label))
-                    .on_hover_text("브라우저에서 로그인합니다")
+                    .on_hover_text(match kind {
+                        ProviderKind::Claude => "이 PC의 Claude Code에 질문을 넘기고, 거기 로그인된 구독을 씁니다",
+                        _ => "브라우저에서 로그인합니다",
+                    })
                     .clicked()
                 {
                     actions.push(SettingsAction::Login(kind, None));
@@ -477,8 +481,7 @@ impl SettingsTabView<'_> {
         egui::CollapsingHeader::new("Claude API 키로 연결 (유료)")
             .default_open(false)
             .show(ui, |ui| {
-                let intro = "Claude Pro·Max 구독은 다른 앱에서 로그인해 쓸 수 없어서 API 키로 연결해요. \
-                             구독과 별개로 쓴 만큼 요금이 나갑니다.";
+                let intro = "구독 없이 API 키로 쓰는 방법이에요. 쓴 만큼 요금이 나갑니다.";
                 let steps = "1. 아래 '키 만들기'를 누르고 Claude Console에 로그인\n\
                              2. 결제 수단이나 크레딧을 등록하고 키 만들기\n\
                              3. sk-ant-... 로 시작하는 키를 복사해 아래에 붙여넣기";
@@ -655,8 +658,10 @@ impl SettingsTabView<'_> {
                         if ui.button("사용 가능 확인").clicked() {
                             actions.push(SettingsAction::ProbeModels(account.id.clone()));
                         }
-                        // An API key has no session to end: it is removed with 삭제.
-                        if account.api_key.is_empty() && ui.button("로그아웃").clicked() {
+                        // Only tokens this app holds can be signed out; the rest is removed with 삭제.
+                        let has_session =
+                            !account.access_token.is_empty() || !account.refresh_token.is_empty();
+                        if has_session && ui.button("로그아웃").clicked() {
                             actions.push(SettingsAction::Logout(account.id.clone()));
                         }
                     } else if ui.button("로그인").clicked() {

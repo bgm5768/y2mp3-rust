@@ -68,6 +68,7 @@ impl ProviderAccount {
         !self.api_key.is_empty()
             || !self.access_token.is_empty()
             || !self.refresh_token.is_empty()
+            || crate::providers::claude_code::is_claude_code(self)
     }
 }
 
@@ -228,7 +229,10 @@ impl Settings {
         // can no longer use: keep only the kinds of connection it offers now.
         self.accounts.retain(|account| match account.kind.as_str() {
             "codex" => !account.client.is_empty(),
-            "claude" => !account.api_key.is_empty(),
+            "claude" => {
+                !account.api_key.is_empty()
+                    || crate::providers::claude_code::is_claude_code(account)
+            }
             kind => kind == "gemini",
         });
         if self.account(&self.default_account_id).is_none() {
@@ -302,6 +306,7 @@ mod tests {
             ("a", "claude", "", ""),
             ("c2", "codex", "", "oaiapp_1"),
             ("a2", "claude", "key", ""),
+            ("a3", "claude", "", "claude-code"),
         ] {
             settings.accounts.push(super::ProviderAccount {
                 id: id.into(),
@@ -322,7 +327,7 @@ mod tests {
         settings.default_account_id = "c".into();
         settings.migrate();
         let ids: Vec<_> = settings.accounts.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, ["g", "c2", "a2"]);
+        assert_eq!(ids, ["g", "c2", "a2", "a3"]);
         assert!(settings.default_account_id.is_empty());
     }
 

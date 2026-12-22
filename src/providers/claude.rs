@@ -40,8 +40,8 @@ fn client() -> Result<reqwest::blocking::Client, String> {
 
 /// Connect with a Claude API key.
 ///
-/// Anthropic does not let other apps offer the claude.ai (Pro/Max) sign-in, so
-/// there is none here. https://code.claude.com/docs/en/legal-and-compliance
+/// A Claude subscription goes through `claude_code` instead: Anthropic does not
+/// let other apps offer the claude.ai sign-in themselves.
 pub fn login_with_key(key: &str) -> Result<ProviderAccount, String> {
     let response = client()?
         .get(format!("{API_BASE}/models"))

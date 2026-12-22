@@ -1,6 +1,7 @@
 //! Provider abstraction: Gemini / Codex / Claude sign-in, models and usage.
 
 pub mod claude;
+pub mod claude_code;
 pub mod codex;
 pub mod gemini;
 pub mod oauth;
@@ -38,9 +39,9 @@ impl ProviderKind {
         [ProviderKind::Gemini, ProviderKind::Codex, ProviderKind::Claude]
     }
 
-    /// Providers with a browser sign-in. Claude connects with an API key only.
+    /// Providers with a sign-in button. API keys have their own form.
     pub fn login_choices() -> Vec<ProviderKind> {
-        let mut choices = vec![ProviderKind::Codex];
+        let mut choices = vec![ProviderKind::Codex, ProviderKind::Claude];
         if gemini::has_login_client() {
             choices.insert(0, ProviderKind::Gemini);
         }
@@ -158,7 +159,7 @@ pub fn start_login(
         let result = match kind {
             ProviderKind::Gemini => gemini::login(&tx),
             ProviderKind::Codex => codex::login(&tx, previous.as_ref()),
-            ProviderKind::Claude => Err("Claude는 API 키로 연결해 주세요.".into()),
+            ProviderKind::Claude => claude_code::login(&tx),
         };
         match result {
             Ok(account) => {
@@ -195,7 +196,7 @@ pub fn refresh_token(kind: ProviderKind, account: &mut crate::settings::Provider
     match kind {
         ProviderKind::Gemini => gemini::refresh(account),
         ProviderKind::Codex => codex::refresh(account),
-        ProviderKind::Claude => false, // API keys do not expire
+        ProviderKind::Claude => false, // nothing here expires
     }
 }
 
@@ -206,6 +207,7 @@ pub fn list_models(kind: ProviderKind, account: &crate::settings::ProviderAccoun
     match kind {
         ProviderKind::Gemini => gemini::list_models(account),
         ProviderKind::Codex => codex::list_models(account),
+        ProviderKind::Claude if claude_code::is_claude_code(account) => claude_code::list_models(),
         ProviderKind::Claude => claude::list_models(account),
     }
 }
@@ -254,6 +256,7 @@ pub fn fetch_usage(
     match kind {
         ProviderKind::Gemini => gemini::fetch_usage(account),
         ProviderKind::Codex => codex::fetch_usage(account),
+        ProviderKind::Claude if claude_code::is_claude_code(account) => Ok(claude_code::fetch_usage()),
         ProviderKind::Claude => claude::fetch_usage(account),
     }
 }
@@ -267,6 +270,7 @@ pub fn chat(
     match kind {
         ProviderKind::Gemini => gemini::chat(account, request),
         ProviderKind::Codex => codex::chat(account, request),
+        ProviderKind::Claude if claude_code::is_claude_code(account) => claude_code::chat(account, request),
         ProviderKind::Claude => claude::chat(account, request),
     }
 }
