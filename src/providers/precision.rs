@@ -175,6 +175,29 @@ pub fn requested_count(request: &str) -> Option<usize> {
     None
 }
 
+/// "첫 번째", "두 번째", "2번", "second" -> 0-based index (0..=9).
+pub fn ordinal_index(request: &str) -> Option<usize> {
+    let lower = request.to_lowercase();
+    const PATTERNS: &[(&[&str], usize)] = &[
+        (&["첫 번째", "첫번째", "첫 곡", "첫곡", "1번", "1번째", "first", "1st"], 0),
+        (&["두 번째", "두번째", "2번", "2번째", "second", "2nd"], 1),
+        (&["세 번째", "세번째", "3번", "3번째", "third", "3rd"], 2),
+        (&["네 번째", "네번째", "4번", "4번째", "fourth", "4th"], 3),
+        (&["다섯 번째", "다섯번째", "5번", "5번째", "fifth", "5th"], 4),
+    ];
+    // "11번" is not "1번".
+    let named = |word: &str| {
+        lower.match_indices(word).any(|(at, _)| {
+            !word.starts_with(|c: char| c.is_ascii_digit())
+                || !lower[..at].ends_with(|c: char| c.is_ascii_digit())
+        })
+    };
+    PATTERNS
+        .iter()
+        .find(|(words, _)| words.iter().any(|w| named(w)))
+        .map(|(_, idx)| *idx)
+}
+
 /// Text inside quotes: '밤편지', "Love wins all", 「 」, “ ”.
 pub fn quoted_title(request: &str) -> Option<String> {
     let pairs = [('\'', '\''), ('"', '"'), ('‘', '’'), ('“', '”'), ('「', '」'), ('『', '』')];
@@ -205,20 +228,34 @@ fn leading_number(text: &str) -> Option<(f32, usize)> {
     text[..end].parse::<f32>().ok().map(|n| (n, end))
 }
 
-/// "볼륨 30", "소리 50%", "음량을 70으로" -> 0.3 / 0.5 / 0.7.
+/// "볼륨 30", "소리 50%", "음량을 70으로", "볼륨 절반", "volume 70" -> 0.0..=1.0.
 pub fn volume_from_request(request: &str) -> Option<f32> {
     let lower = request.to_lowercase();
-    if has_any(&lower, &["음소거", "mute"]) {
+    if has_any(&lower, &["음소거", "무음", "mute"]) && !has_any(&lower, &["해제", "풀어", "unmute"]) {
         return Some(0.0);
     }
-    if lower.contains("최대") && has_any(&lower, &["볼륨", "소리", "음량"]) {
+    let has_vol_word = has_any(&lower, &["볼륨", "소리", "음량", "volume"]);
+    let has_word = |words: &[&str]| super::has_ascii_word(&lower, words);
+    if has_vol_word
+        && (has_any(&lower, &["최대", "만땅", "풀로", "풀볼륨", "풀 볼륨"]) || has_word(&["max", "full"]))
+    {
         return Some(1.0);
+    }
+    if has_vol_word && (has_any(&lower, &["절반", "반으로", "반만"]) || has_word(&["half"])) {
+        return Some(0.5);
+    }
+    if has_vol_word && (lower.contains("최소") || has_word(&["min"])) {
+        return Some(0.0);
     }
     for key in ["볼륨", "소리", "음량", "volume"] {
         let Some(pos) = lower.find(key) else { continue };
         let rest = &lower[pos + key.len()..];
-        // Skip particles and spaces: "볼륨을 30으로", "볼륨 30%".
-        let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '을' || c == '를' || c == '은' || c == '는');
+        // Skip particles, prepositions and spaces: "볼륨을 30으로", "set volume to 70%".
+        let rest = rest
+            .trim_start_matches(|c: char| c == ' ' || c == '을' || c == '를' || c == '은' || c == '는' || c == ':')
+            .trim_start();
+        let rest = rest.strip_prefix("to").map(|s| s.trim_start()).unwrap_or(rest);
+        let rest = rest.strip_prefix("at").map(|s| s.trim_start()).unwrap_or(rest);
         if let Some((n, _)) = leading_number(rest) {
             let value = if n > 1.0 { n / 100.0 } else { n };
             return Some(value.clamp(0.0, 1.0));
@@ -229,30 +266,112 @@ pub fn volume_from_request(request: &str) -> Option<f32> {
 
 /// "볼륨 올려 / 키워 / 크게" -> +1, "내려 / 줄여 / 작게" -> -1.
 fn volume_direction(text: &str) -> Option<i8> {
+    if has_any(text, &["louder"]) {
+        return Some(1);
+    }
+    if has_any(text, &["quieter", "softer"]) {
+        return Some(-1);
+    }
     if !has_any(text, &["볼륨", "소리", "음량", "volume"]) {
         return None;
     }
-    if has_any(text, &["올려", "키워", "크게", "높여", "up"]) {
+    if has_any(text, &["올려", "키워", "크게", "높여", "더 크게", "up"]) {
         Some(1)
-    } else if has_any(text, &["내려", "줄여", "작게", "낮춰", "down"]) {
+    } else if has_any(text, &["내려", "줄여", "작게", "낮춰", "더 작게", "down"]) {
         Some(-1)
     } else {
         None
     }
 }
 
-/// A time in the request: "1분 30초", "90초", "2분".
+/// Relative volume step size from adjectives ("조금" -> 0.05, "많이" -> 0.2).
+pub fn volume_delta(text: &str) -> f32 {
+    if has_any(text, &["조금", "살짝", "약간", "쪼금", "little", "slightly", "bit"]) {
+        0.05
+    } else if has_any(text, &["많이", "확", "대폭", "훨씬", "훨", "lot", "much"]) {
+        0.2
+    } else {
+        0.1
+    }
+}
+
+/// "1:30" or "01:02:03" timestamp inside `text`, and the text after it.
+fn colon_time_in(text: &str) -> Option<(f32, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut parts: Vec<f32> = Vec::new();
+        let mut ok = true;
+        loop {
+            let d_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == d_start {
+                ok = false;
+                break;
+            }
+            let val = text[d_start..i].parse::<f32>().ok().unwrap_or(-1.0);
+            if val < 0.0 {
+                ok = false;
+                break;
+            }
+            parts.push(val);
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if ok && (parts.len() == 2 || parts.len() == 3) {
+            let valid_tail = parts[1..].iter().all(|&p| p < 60.0);
+            if valid_tail {
+                let total = if parts.len() == 2 {
+                    parts[0] * 60.0 + parts[1]
+                } else {
+                    parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+                };
+                return Some((total, &text[i..]));
+            }
+        }
+        if i == start {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// A time in the request: "1분 30초", "90초", "2분", "1:30", "30s", "1 min".
 fn time_in(text: &str) -> Option<f32> {
+    if let Some((secs, _)) = colon_time_in(text) {
+        return Some(secs);
+    }
     let mut minutes = None;
     let mut seconds = None;
+    let mut hours = None;
     let mut rest = text;
     while !rest.is_empty() {
         if let Some((n, len)) = leading_number(rest) {
             let after = rest[len..].trim_start();
-            if after.starts_with('분') {
+            if after.starts_with("시간") || after.starts_with("hr") || after.starts_with("hour") {
+                hours = Some(n);
+            } else if after.starts_with('분') || after.starts_with("min") {
                 minutes = Some(n);
-            } else if after.starts_with('초') {
+            } else if after.starts_with('초') || after.starts_with("sec") {
                 seconds = Some(n);
+            } else if let Some(tail) = after.strip_prefix('s') {
+                if tail.chars().next().map(|c| !c.is_ascii_alphabetic()).unwrap_or(true) {
+                    seconds = Some(n);
+                }
+            } else if let Some(tail) = after.strip_prefix('m') {
+                if tail.chars().next().map(|c| !c.is_ascii_alphabetic()).unwrap_or(true) {
+                    minutes = Some(n);
+                }
             }
             rest = &rest[len..];
         } else {
@@ -261,9 +380,9 @@ fn time_in(text: &str) -> Option<f32> {
             rest = chars.as_str();
         }
     }
-    match (minutes, seconds) {
-        (None, None) => None,
-        (m, s) => Some(m.unwrap_or(0.0) * 60.0 + s.unwrap_or(0.0)),
+    match (hours, minutes, seconds) {
+        (None, None, None) => None,
+        (h, m, s) => Some(h.unwrap_or(0.0) * 3600.0 + m.unwrap_or(0.0) * 60.0 + s.unwrap_or(0.0)),
     }
 }
 
@@ -350,34 +469,47 @@ pub enum SeekRequest {
     Back(f32),
 }
 
-/// "1분 30초로", "30초 앞으로", "10초 뒤로", "처음부터".
+/// "1분 30초로", "1:30으로", "30초 앞으로", "10초 뒤로", "처음부터", "skip 30s".
 pub fn seek_from_request(request: &str) -> Option<SeekRequest> {
     let lower = request.to_lowercase();
-    if has_any(&lower, &["처음부터", "처음으로", "맨 앞으로"]) {
+    if has_any(
+        &lower,
+        &["처음부터", "처음으로", "맨 앞으로", "맨처음", "초반으로", "from the beginning", "from start"],
+    ) {
         return Some(SeekRequest::To(0.0));
     }
     let time = time_in(&lower)?;
+    // "1:30으로", or nothing but the time. "새벽 2:30에 어울리는 노래" is no jump.
+    let names_spot = colon_time_in(&lower).is_some_and(|(_, tail)| {
+        let tail = tail.trim();
+        tail.is_empty()
+            || ["으로", "로", "부터", "지점", "에서"].iter().any(|w| tail.starts_with(w))
+    });
     // "1분 30초로 넘겨" names the spot, so it is not a jump forward.
-    if has_any(&lower, &["초로", "분으로", "초부터", "분부터", "초 지점", "분 지점", "초에서", "분에서"]) {
+    if has_any(
+        &lower,
+        &["초로", "분으로", "초부터", "분부터", "초 지점", "분 지점", "초에서", "분에서", "jump to", "go to", "seek to"],
+    ) || names_spot
+    {
         return Some(SeekRequest::To(time));
     }
-    if has_any(&lower, &["앞으로", "넘겨", "건너", "빨리"]) {
+    if has_any(&lower, &["앞으로", "넘겨", "건너", "뛰어", "빨리", "스킵", "forward", "skip", "ahead"]) {
         return Some(SeekRequest::Forward(time));
     }
-    if has_any(&lower, &["뒤로", "되감", "전으로", "돌려"]) {
+    if has_any(&lower, &["뒤로", "되감", "전으로", "돌려", "감아", "back", "rewind"]) {
         return Some(SeekRequest::Back(time));
     }
-    if lower.contains("이동") {
+    if has_any(&lower, &["이동", "seek", "jump"]) {
         return Some(SeekRequest::To(time));
     }
     None
 }
 
-fn seek_step(seek: SeekRequest) -> AgentStep {
+pub fn seek_step(seek: SeekRequest) -> AgentStep {
     let (seconds, mode) = match seek {
-        SeekRequest::To(s) => (s, ""),
-        SeekRequest::Forward(s) => (s, "forward"),
-        SeekRequest::Back(s) => (s, "back"),
+        SeekRequest::To(s) => (s.max(0.0), ""),
+        SeekRequest::Forward(s) => (s.max(0.0), "forward"),
+        SeekRequest::Back(s) => (s.max(0.0), "back"),
     };
     AgentStep {
         kind: AgentStepKind::Seek,
@@ -402,9 +534,19 @@ fn bare_command(request: &str) -> String {
         text = text
             .trim_end_matches(|c: char| c.is_ascii_punctuation() || c == '~' || c == '…' || c.is_whitespace())
             .to_string();
-        for ending in ["해주세요", "해 주세요", "주세요", "해줘요", "해 줘", "해줘", "줘요", "줘", "해요", "요"] {
+        for ending in [
+            "해주세요", "해 주세요", "해줄래요", "해줄래", "줄래요", "줄래", "주세요", "부탁해요",
+            "부탁해", "부탁", "해줘요", "해 줘", "해줘", "해줘라", "줘라", "주라", "줘요", "줘",
+            "해봐", "봐줘", "해라", "하라", "해요", "요", "please",
+        ] {
             if let Some(head) = text.strip_suffix(ending) {
                 text = head.trim_end().to_string();
+                break;
+            }
+        }
+        for filler in ["좀 ", "제발 ", "잠시만 ", "이제 "] {
+            if let Some(rest) = text.strip_prefix(filler) {
+                text = rest.trim_start().to_string();
                 break;
             }
         }
@@ -412,7 +554,30 @@ fn bare_command(request: &str) -> String {
             break;
         }
     }
-    text.trim_start_matches("좀 ").trim().to_string()
+    text.trim().to_string()
+}
+
+/// True when the request only forbids something. "영상은 받지 말고 음악만 받아줘"
+/// still asks for a download, so it does not count.
+fn refused(lower: &str, negations: &[&str], verbs: &[&str]) -> bool {
+    let mut rest = lower.to_string();
+    for negation in negations {
+        rest = rest.replace(negation, " ");
+    }
+    rest != lower && !has_any(&rest, verbs)
+}
+
+/// "받지 마", "don't download": nothing may be downloaded.
+pub fn refuses_download(lower: &str) -> bool {
+    refused(
+        lower,
+        &[
+            "다운받지 마", "다운받지 말", "다운로드하지 마", "다운로드하지 말", "저장하지 마",
+            "저장하지 말", "내려받지 마", "내려받지 말", "받지 마", "받지 말", "받지마",
+            "don't download", "do not download",
+        ],
+        &["받아", "받고", "받기", "다운로드", "다운해", "저장", "download"],
+    )
 }
 
 /// Short, clear player commands handled without the model.
@@ -421,38 +586,52 @@ fn bare_command(request: &str) -> String {
 /// moods and longer sentences still go to the assistant.
 pub fn local_command(request: &str) -> Option<Vec<AgentStep>> {
     let text = bare_command(request);
-    if text.is_empty() || text.chars().count() > 24 {
+    if text.is_empty() || text.chars().count() > 28 {
         return None;
     }
     let is = |options: &[&str]| options.iter().any(|option| text == *option);
 
-    if is(&["일시정지", "일시 정지", "일시정지 해", "멈춰", "잠깐 멈춰", "잠시 멈춰", "잠깐만", "pause"]) {
+    if is(&[
+        "일시정지", "일시 정지", "일시정지 해", "멈춰", "잠깐 멈춰", "잠시 멈춰", "잠깐만", "pause",
+    ]) {
         return Some(vec![step(AgentStepKind::Pause)]);
     }
-    if is(&["다시 재생", "재생", "계속", "계속 재생", "이어서 재생", "이어서 틀어", "다시 틀어", "resume", "재개"]) {
+    if is(&[
+        "다시 재생", "재생", "계속", "계속 재생", "이어서 재생", "이어서 틀어", "이어 재생",
+        "이어 듣기", "이어듣기", "다시 틀어", "다시 시작", "일시정지 해제", "일시정지 풀어",
+        "멈춤 해제", "resume", "unpause", "재개", "play",
+    ]) {
         return Some(vec![step(AgentStepKind::Resume)]);
     }
-    if is(&["정지", "그만", "노래 꺼", "음악 꺼", "노래 그만", "음악 그만", "stop", "꺼"]) {
+    if is(&[
+        "정지", "중지", "재생 중지", "그만", "노래 꺼", "음악 꺼", "노래 중지", "음악 중지",
+        "노래 그만", "음악 그만", "stop", "꺼",
+    ]) {
         return Some(vec![step(AgentStepKind::Stop)]);
     }
     if is(&[
-        "다음", "다음 곡", "다음곡", "다음 노래", "다음 곡 틀어", "다음 노래 틀어", "스킵", "넘겨",
-        "skip", "next",
+        "다음", "다음 곡", "다음곡", "다음 노래", "다음노래", "다음 트랙", "다음 곡 틀어",
+        "다음 노래 틀어", "다음 곡으로", "다음곡으로", "한 곡 넘겨", "한곡 넘겨", "스킵",
+        "넘겨", "건너뛰어", "건너뛰기", "skip", "next", "next song", "next track",
     ]) {
         return Some(vec![step(AgentStepKind::Next)]);
     }
     if is(&[
-        "이전", "이전 곡", "이전곡", "이전 노래", "전 곡", "이전 곡 틀어", "이전 노래 틀어",
-        "previous", "prev",
+        "이전", "이전 곡", "이전곡", "이전 노래", "이전노래", "전 곡", "전곡", "앞 곡", "앞곡",
+        "이전 트랙", "이전 곡 틀어", "이전 노래 틀어", "이전 곡으로", "이전곡으로", "previous",
+        "prev", "previous song", "previous track", "go back",
     ]) {
         return Some(vec![step(AgentStepKind::Previous)]);
     }
-    if is(&["큐 비워", "큐 비우기", "큐 초기화", "재생목록 비워", "재생 목록 비워", "clear queue"]) {
+    if is(&[
+        "큐 비워", "큐 비우기", "큐 초기화", "재생목록 비워", "재생 목록 비워", "clear queue",
+    ]) {
         return Some(vec![step(AgentStepKind::QueueClear)]);
     }
     if is(&[
-        "자동 dj 꺼", "자동dj 꺼", "자동 디제이 꺼", "라디오 꺼", "라디오 그만", "자동 재생 꺼",
-        "자동재생 꺼", "자동 추천 꺼",
+        "자동 dj 꺼", "자동dj 꺼", "자동 디제이 꺼", "자동 dj 종료", "자동dj 종료", "라디오 꺼",
+        "라디오 종료", "라디오 그만", "자동 재생 꺼", "자동재생 꺼", "자동 재생 중지", "자동 추천 꺼",
+        "stop radio", "auto dj off", "autodj off", "turn off radio",
     ]) {
         return Some(vec![AgentStep {
             kind: AgentStepKind::AutoDj,
@@ -460,13 +639,41 @@ pub fn local_command(request: &str) -> Option<Vec<AgentStep>> {
             ..Default::default()
         }]);
     }
+    if is(&[
+        "지금 뭐야", "지금 뭐 나와", "지금 뭐나와", "지금 무슨 노래", "지금 무슨 곡",
+        "지금 나오는 노래", "지금 재생 중인 곡", "이 노래 뭐야", "이 곡 뭐야", "무슨 노래야",
+        "무슨 곡이야", "방금 그 노래 뭐야", "방금 뭐 나왔어", "현재 곡", "현재곡",
+        "now playing", "what's playing", "what song is this",
+    ]) {
+        return Some(vec![step(AgentStepKind::NowPlaying)]);
+    }
+    if is(&[
+        "내 음악 몇 곡", "라이브러리 몇 곡", "저장된 곡 몇 개", "총 몇 곡", "곡 몇 개",
+        "how many songs",
+    ]) {
+        return Some(vec![step(AgentStepKind::LibrarySummary)]);
+    }
 
     // Volume: only when the whole sentence is about the volume.
     let volume_only = text.starts_with("볼륨")
         || text.starts_with("소리")
         || text.starts_with("음량")
-        || text == "음소거";
-    if volume_only {
+        || text.starts_with("volume")
+        || text == "음소거"
+        || text == "무음"
+        || text == "mute"
+        || text == "louder"
+        || text == "quieter"
+        || text == "softer";
+    // "볼륨 낮추고 잔잔한 노래 틀어줘" asks for more than the volume.
+    let asks_more = has_any(
+        &text,
+        &[
+            "노래", "음악", "곡", "틀어", "재생", "들려", "받아", "다운", "정리", "그리고", "다음",
+            "이전", "추천", "만들", "찾아", "play", "song", "music", " and ",
+        ],
+    );
+    if volume_only && !asks_more {
         if let Some(value) = volume_from_request(&text) {
             return Some(vec![AgentStep {
                 kind: AgentStepKind::Volume,
@@ -477,7 +684,7 @@ pub fn local_command(request: &str) -> Option<Vec<AgentStep>> {
         if let Some(direction) = volume_direction(&text) {
             return Some(vec![AgentStep {
                 kind: AgentStepKind::Volume,
-                value: 0.1,
+                value: volume_delta(&text),
                 mode: if direction > 0 { "up" } else { "down" }.to_string(),
                 ..Default::default()
             }]);
@@ -494,7 +701,9 @@ pub fn local_command(request: &str) -> Option<Vec<AgentStep>> {
                         word,
                         &[
                             "처음", "앞으로", "뒤로", "이동", "부터", "넘겨", "건너", "되감", "돌려",
-                            "지점", "로", "틀어", "재생", "맨", "빨리", "감아", "다시",
+                            "지점", "으로", "로", "틀어", "재생", "맨", "빨리", "감아", "다시", "스킵",
+                            "skip", "forward", "back", "rewind", "jump", "seek", "go", "to", "from",
+                            "the", "beginning", "start", "sec", "min", "hour",
                         ],
                     )
             })
@@ -533,17 +742,59 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
     let lower = request.to_lowercase();
     let has = |words: &[&str]| has_any(&lower, words);
 
-    // 1. Steps nobody asked for are dropped (they change things).
-    let asks_volume = has(&["볼륨", "소리", "음량", "음소거", "volume", "mute", "크게", "작게"]);
+    // 1. Explicit negations win over everything else.
+    let download_negated = refuses_download(&lower);
+    let tidy_negated = refused(
+        &lower,
+        &[
+            "정리하지 마", "정리하지 말", "정리 말", "태그하지 마", "태그하지 말", "건드리지 마",
+            "건드리지 말", "변경하지 마", "변경하지 말", "옮기지 마", "옮기지 말", "don't tidy",
+            "do not tidy", "don't organize", "do not organize",
+        ],
+        &["정리", "tidy", "organize"],
+    );
+    let play_negated = refused(
+        &lower,
+        &["틀지 마", "틀지 말", "틀지마", "재생하지 마", "재생하지 말", "don't play", "do not play"],
+        &["틀어", "재생", "들려", "play"],
+    );
+    let stop_negated = refused(
+        &lower,
+        &[
+            "끄지 마", "끄지 말", "끄지마", "멈추지 마", "멈추지 말", "멈추지마", "정지하지 마",
+            "정지하지 말", "don't stop", "do not stop", "don't pause", "do not pause",
+        ],
+        &["꺼", "정지", "멈춰", "stop", "pause"],
+    );
+    let clear_negated = refused(
+        &lower,
+        &["비우지 마", "비우지 말", "초기화하지 마", "초기화하지 말", "don't clear", "do not clear"],
+        &["비워", "초기화", "clear"],
+    );
+    let next_negated = refused(
+        &lower,
+        &["넘기지 마", "넘기지 말", "스킵하지 마", "스킵하지 말", "don't skip", "do not skip"],
+        &["넘겨", "스킵", "다음 곡", "다음 노래", "skip", "next"],
+    );
+
+    // 2. Steps nobody asked for (or explicitly negated) are dropped.
+    let asks_volume = has(&["볼륨", "소리", "음량", "음소거", "무음", "volume", "mute", "크게", "작게", "louder", "quieter"]);
     let asks_seek = seek_from_request(request).is_some()
         || has(&["처음부터", "처음으로", "앞으로", "뒤로", "이동", "건너", "되감", "seek"]);
-    let asks_stop = has(&["정지", "그만", "꺼", "끄", "멈", "stop"]);
-    let asks_pause = has(&["일시", "멈", "잠깐", "잠시", "pause", "정지"]);
-    let asks_tidy = has(&["정리", "태그", "중복", "rename", "tidy", "분류", "나눠", "나누"]);
-    let asks_clear = has(&["비워", "비우", "초기화", "지워", "clear"]);
-    let asks_previous = has(&["이전", "전 곡", "전곡", "아까", "previous", "prev", "되돌"]);
+    let radio_only = has(&["자동 재생", "자동재생", "자동 dj", "자동dj", "라디오", "auto dj", "autodj", "radio"])
+        && !has(&["정지", "그만", "멈", "stop", "노래 꺼", "음악 꺼"]);
+    let asks_stop = !stop_negated && !radio_only && has(&["정지", "중지", "그만", "꺼", "끄", "멈", "stop"]);
+    let asks_pause = !stop_negated && has(&["일시", "멈", "잠깐", "잠시", "pause", "정지"]);
+    let asks_tidy = !tidy_negated && has(&["정리", "태그", "중복", "rename", "tidy", "분류", "나눠", "나누"]);
+    let asks_clear = !clear_negated
+        && (has(&["비워", "비우", "초기화", "clear"])
+            || (has(&["지워"]) && has(&["큐", "목록", "queue", "playlist"])));
+    let asks_previous = has(&["이전", "전 곡", "전곡", "앞 곡", "앞곡", "아까", "previous", "prev", "되돌"]);
     let asks_generate = super::is_music_generation_request(request);
     steps.retain(|s| match s.kind {
+        AgentStepKind::Download => !download_negated,
+        AgentStepKind::Play => !play_negated,
+        AgentStepKind::Next => !next_negated,
         AgentStepKind::Volume => asks_volume,
         AgentStepKind::Seek => asks_seek,
         AgentStepKind::Stop => asks_stop,
@@ -555,17 +806,18 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
         _ => true,
     });
 
-    // 2. Exact numbers from the request win over the model's guess.
+    // 3. Exact numbers from the request win over the model's guess.
     let request_volume = volume_from_request(request);
     let request_direction = volume_direction(&lower);
+    let request_delta = volume_delta(&lower);
     for s in steps.iter_mut().filter(|s| s.kind == AgentStepKind::Volume) {
         if let Some(value) = request_volume {
             s.value = value;
             s.mode.clear();
         } else if let Some(direction) = request_direction {
             s.mode = if direction > 0 { "up" } else { "down" }.to_string();
-            if s.value <= 0.0 || s.value > 0.5 {
-                s.value = 0.1;
+            if s.value <= 0.0 || s.value > 0.5 || (request_delta - 0.1).abs() > 0.001 {
+                s.value = request_delta;
             }
         } else if s.value > 1.0 {
             // "value": 80 means 80 %.
@@ -609,6 +861,21 @@ pub fn enforce(request: &str, steps: &mut Vec<AgentStep>) {
     // 5. "3곡 받아줘": exactly that many downloads, all different.
     if let Some(count) = requested_count(request) {
         enforce_count(count, steps);
+    } else if let Some(idx) = ordinal_index(request) {
+        // "두 번째 거 틀어줘", "2번 받아줘": target that exact result index.
+        let mut picks: Vec<&mut AgentStep> = steps
+            .iter_mut()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    AgentStepKind::Play | AgentStepKind::Download | AgentStepKind::QueueAdd
+                ) && (s.from == "last" || (!s.from.is_empty() && s.query.trim().is_empty()))
+            })
+            .collect();
+        // "1번이랑 3번 받아줘" names several: the model's own numbers stay.
+        if let [only] = picks.as_mut_slice() {
+            only.index = idx;
+        }
     }
 
     // Searches never ask for silly amounts.
@@ -744,6 +1011,42 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_negated_request_keeps_the_part_that_was_asked() {
+        let run = |request: &str, kind: AgentStepKind| {
+            let mut steps = vec![AgentStep { kind, query: "x".into(), ..Default::default() }];
+            enforce(request, &mut steps);
+            steps.len()
+        };
+        assert_eq!(run("영상은 받지 말고 음악만 받아줘", AgentStepKind::Download), 1);
+        assert_eq!(run("받지 말고 그냥 틀어줘", AgentStepKind::Download), 0);
+        assert_eq!(run("시끄러운 건 틀지 말고 잔잔한 거 틀어줘", AgentStepKind::Play), 1);
+        assert_eq!(run("틀지 말고 받기만 해줘", AgentStepKind::Play), 0);
+    }
+
+    #[test]
+    fn times_and_numbers_that_are_not_commands_are_left_alone() {
+        assert_eq!(seek_from_request("새벽 2:30에 어울리는 노래로 틀어줘"), None);
+        assert_eq!(seek_from_request("1:30부터 틀어줘"), Some(SeekRequest::To(90.0)));
+        assert_eq!(volume_from_request("풀벌레 소리 나는 노래 틀어줘"), None);
+        assert_eq!(volume_from_request("볼륨 풀로"), Some(1.0));
+        assert_eq!(ordinal_index("11번 틀어줘"), None);
+        assert!(local_command("볼륨 50으로 하고 다음 곡 틀어줘").is_none());
+
+        let pick = |index| AgentStep {
+            kind: AgentStepKind::Download,
+            from: "last".into(),
+            index,
+            ..Default::default()
+        };
+        let mut two = vec![pick(0), pick(2)];
+        enforce("1번이랑 3번 받아줘", &mut two);
+        assert_eq!((two[0].index, two[1].index), (0, 2));
+        let mut one = vec![pick(0)];
+        enforce("두 번째 거 받아줘", &mut one);
+        assert_eq!(one[0].index, 1);
+    }
+
+    #[test]
     fn counts_songs_in_digits_and_words() {
         assert_eq!(requested_count("아이유 노래 3곡 받아줘"), Some(3));
         assert_eq!(requested_count("신나는 노래 5 곡 다운받아"), Some(5));
@@ -793,11 +1096,22 @@ mod tests {
         let seek = local_command("1분 30초로 이동해줘").unwrap();
         assert_eq!(seek[0].kind, AgentStepKind::Seek);
         assert_eq!(seek[0].seconds, 90.0);
+        let colon_seek = local_command("1:30으로 이동").unwrap();
+        assert_eq!(colon_seek[0].kind, AgentStepKind::Seek);
+        assert_eq!(colon_seek[0].seconds, 90.0);
         let back = local_command("10초 뒤로").unwrap();
         assert_eq!(back[0].mode, "back");
         let radio_off = local_command("라디오 꺼줘").unwrap();
         assert_eq!(radio_off[0].kind, AgentStepKind::AutoDj);
         assert!(!radio_off[0].enabled);
+        assert_eq!(kinds(&local_command("지금 뭐 나와?").unwrap()), vec![AgentStepKind::NowPlaying]);
+        assert_eq!(kinds(&local_command("이 노래 뭐야").unwrap()), vec![AgentStepKind::NowPlaying]);
+        assert_eq!(kinds(&local_command("next track").unwrap()), vec![AgentStepKind::Next]);
+        let small_up = local_command("볼륨 조금만 키워줘").unwrap();
+        assert_eq!(small_up[0].mode, "up");
+        assert!((small_up[0].value - 0.05).abs() < 0.001);
+        let half = local_command("볼륨 절반으로 해줘").unwrap();
+        assert!((half[0].value - 0.5).abs() < 0.001);
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub enum ChatRole {
 pub struct ChatMessage {
     pub role: ChatRole,
     pub text: String,
+    #[serde(default)]
+    pub thinking: String,
 }
 
 impl ChatMessage {
@@ -21,6 +23,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             text: text.into(),
+            thinking: String::new(),
         }
     }
 
@@ -28,6 +31,15 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             text: text.into(),
+            thinking: String::new(),
+        }
+    }
+
+    pub fn assistant_with_thinking(text: impl Into<String>, thinking: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            text: text.into(),
+            thinking: thinking.into(),
         }
     }
 }
@@ -44,6 +56,8 @@ pub struct AiTabState {
     pub last_picked: String,
     /// The conversation with the assistant.
     pub messages: Vec<ChatMessage>,
+    /// Live step log shown while `busy` is true.
+    pub live_thinking: Vec<String>,
     /// A library clean-up plan waiting for the user's confirmation.
     pub pending_tidy: Vec<crate::providers::FilePlan>,
     /// Last non-trivial topic (title/keyword) the user asked about, kept
@@ -52,6 +66,31 @@ pub struct AiTabState {
     /// Rolling memory of recent user requests so older context survives the
     /// sliding window.
     pub topic_memory: Vec<String>,
+    /// Most recent search results `(url_or_path, title)` so follow-ups like
+    /// "두 번째 거 틀어줘" or "그거 받아줘" can refer to them across turns.
+    pub last_search_results: Vec<(String, String)>,
+    /// Index of the assistant bubble owned by the active request so follow-up
+    /// status lines merge into one bubble instead of splitting.
+    pub turn_msg_idx: Option<usize>,
+    /// Metadata of the most recently generated AI song for follow-up edits.
+    pub last_generated: Option<GeneratedMeta>,
+    /// Lyrics saved for AI-generated tracks keyed by file path.
+    pub lyrics_by_path: std::collections::HashMap<String, String>,
+    /// Whether the mini upcoming-queue drawer inside the now-playing card is open.
+    pub show_queue: bool,
+    /// Whether the lyrics drawer inside the now-playing card is open.
+    pub show_lyrics: bool,
+}
+
+/// Metadata remembered for a generated song so follow-ups like
+/// "아까 만든 거 2분짜리로" or "가사만 바꿔서" work seamlessly.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct GeneratedMeta {
+    pub path: String,
+    pub title: String,
+    pub caption: String,
+    pub lyrics: String,
+    pub duration: f32,
 }
 
 /// A chat-triggered download that is still running.
@@ -74,9 +113,16 @@ impl Default for AiTabState {
             busy: false,
             last_picked: String::new(),
             messages: Vec::new(),
+            live_thinking: Vec::new(),
             pending_tidy: Vec::new(),
             last_topic: String::new(),
             topic_memory: Vec::new(),
+            last_search_results: Vec::new(),
+            turn_msg_idx: None,
+            last_generated: None,
+            lyrics_by_path: std::collections::HashMap::new(),
+            show_queue: false,
+            show_lyrics: false,
         }
     }
 }
@@ -93,6 +139,15 @@ pub enum AiAction {
     Cancel,
     /// Clear the conversation and start over.
     NewChat,
+    /// Player controls from the top now-playing card.
+    PrevTrack,
+    TogglePlay,
+    NextTrack,
+    Seek(std::time::Duration),
+    /// Play an upcoming queued track immediately.
+    PlayNow(String),
+    /// Remove a track from the upcoming queue.
+    RemoveFromQueue(String),
 }
 
 pub struct AiTabView<'a> {
@@ -113,6 +168,13 @@ pub struct AiTabView<'a> {
     pub skipped_ads: usize,
     pub thumbnail_bytes: &'a std::collections::HashMap<String, Vec<u8>>,
     pub thumbnail_textures: &'a mut std::collections::HashMap<String, egui::TextureHandle>,
+    pub is_playing: bool,
+    pub position: std::time::Duration,
+    pub duration: std::time::Duration,
+    /// Upcoming tracks `(path, title)` shown in the mini queue chip.
+    pub next_up: Vec<(String, String)>,
+    /// Lyrics for the currently playing AI-generated track (if any).
+    pub current_lyrics: String,
 }
 
 impl AiTabView<'_> {
@@ -144,42 +206,313 @@ impl AiTabView<'_> {
             );
         }
 
-        // Now playing (compact) so the user always sees what is on.
+        // Now playing (compact) with basic playback controls.
         if !self.now_playing.is_empty() || !self.current_path.is_empty() {
             common::card()
                 .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        self.now_playing_cover(ui);
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                RichText::new("지금 재생 중").size(11.5).color(common::muted()),
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal(|ui| {
+                            self.now_playing_cover(ui);
+                            ui.add_space(4.0);
+                            let controls_w = 104.0;
+                            let info_w = (ui.available_width() - controls_w).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(info_w, 44.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new("지금 재생 중")
+                                            .size(11.5)
+                                            .color(common::muted()),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.now_playing)
+                                                .strong()
+                                                .color(common::text_strong()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if self.streaming {
+                                        let label = if self.skipped_ads > 0 {
+                                            format!(
+                                                "YouTube 스트리밍 · 광고 {}구간 스킵",
+                                                self.skipped_ads
+                                            )
+                                        } else {
+                                            "YouTube 스트리밍 · 광고 없음".to_string()
+                                        };
+                                        common::badge(ui, &label, common::accent());
+                                    }
+                                },
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.now_playing)
-                                        .strong()
-                                        .color(common::text_strong()),
-                                )
-                                .truncate(),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("⏭")
+                                                    .size(14.0)
+                                                    .color(common::text_strong()),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(26.0, 26.0)),
+                                        )
+                                        .on_hover_text("다음 곡")
+                                        .clicked()
+                                    {
+                                        actions.push(AiAction::NextTrack);
+                                    }
+                                    let play_icon = if self.is_playing { "⏸" } else { "▶" };
+                                    let play_tip = if self.is_playing { "일시정지" } else { "재생" };
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(30.0, 30.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let fill = if resp.hovered() {
+                                        common::accent().gamma_multiply(0.85)
+                                    } else {
+                                        common::accent()
+                                    };
+                                    ui.painter().circle_filled(rect.center(), 15.0, fill);
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        play_icon,
+                                        egui::FontId::proportional(13.0),
+                                        egui::Color32::WHITE,
+                                    );
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(play_tip)
+                                        .clicked()
+                                    {
+                                        actions.push(AiAction::TogglePlay);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("⏮")
+                                                    .size(14.0)
+                                                    .color(common::text_strong()),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(26.0, 26.0)),
+                                        )
+                                        .on_hover_text("이전 곡")
+                                        .clicked()
+                                    {
+                                        actions.push(AiAction::PrevTrack);
+                                    }
+                                },
                             );
-                            if self.streaming {
-                                let label = if self.skipped_ads > 0 {
-                                    format!(
-                                        "YouTube 스트리밍 · 광고 {}구간 스킵",
-                                        self.skipped_ads
-                                    )
-                                } else {
-                                    "YouTube 스트리밍 · 광고 없음".to_string()
-                                };
-                                common::badge(ui, &label, common::accent());
-                            }
                         });
+                        let total = self.duration.as_secs_f32();
+                        if !self.current_path.is_empty() && (total > 0.0 || !self.streaming) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(crate::player::format_time(self.position))
+                                        .size(10.5)
+                                        .color(common::muted()),
+                                );
+                                let max_secs = total.max(1.0);
+                                let mut pos = self.position.as_secs_f32().clamp(0.0, max_secs);
+                                let slider_w = (ui.available_width() - 40.0).max(60.0);
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width = slider_w;
+                                    let enabled = total > 0.0 && !self.streaming;
+                                    let resp = ui.add_enabled(
+                                        enabled,
+                                        egui::Slider::new(&mut pos, 0.0..=max_secs)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    );
+                                    if enabled && (resp.drag_stopped() || resp.changed()) {
+                                        actions.push(AiAction::Seek(
+                                            std::time::Duration::from_secs_f32(pos),
+                                        ));
+                                    }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(crate::player::format_time(self.duration))
+                                                .size(10.5)
+                                                .color(common::muted()),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                        // Compact "다음 곡" & "가사" toggles inside the now-playing card.
+                        let has_next = !self.next_up.is_empty();
+                        let has_lyrics = !self.current_lyrics.trim().is_empty();
+                        if has_next || has_lyrics {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if has_next {
+                                    let next_title = &self.next_up[0].1;
+                                    let arrow = if self.state.show_queue { "▾" } else { "▸" };
+                                    let label = if self.next_up.len() > 1 {
+                                        format!(
+                                            "{arrow} 다음 곡: {next_title} 외 {}곡",
+                                            self.next_up.len() - 1
+                                        )
+                                    } else {
+                                        format!("{arrow} 다음 곡: {next_title}")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(label)
+                                                    .size(11.0)
+                                                    .color(common::accent()),
+                                            )
+                                            .fill(common::accent_soft())
+                                            .rounding(10.0),
+                                        )
+                                        .on_hover_text("예약된 대기열 보기/편집")
+                                        .clicked()
+                                    {
+                                        self.state.show_queue = !self.state.show_queue;
+                                    }
+                                }
+                                if has_lyrics {
+                                    let arrow = if self.state.show_lyrics { "▾" } else { "▸" };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{arrow} 가사"))
+                                                    .size(11.0)
+                                                    .color(common::text_strong()),
+                                            )
+                                            .fill(common::line().gamma_multiply(0.4))
+                                            .rounding(10.0),
+                                        )
+                                        .on_hover_text("가사 보기/숨기기")
+                                        .clicked()
+                                    {
+                                        self.state.show_lyrics = !self.state.show_lyrics;
+                                    }
+                                }
+                            });
+                            if has_next && self.state.show_queue {
+                                egui::Frame::none()
+                                    .fill(common::line().gamma_multiply(0.22))
+                                    .rounding(8.0)
+                                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ai-mini-queue")
+                                            .max_height(110.0)
+                                            .show(ui, |ui| {
+                                                for (i, (q_path, q_title)) in
+                                                    self.next_up.iter().enumerate()
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("{}.", i + 1))
+                                                                .size(11.0)
+                                                                .color(common::muted()),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(q_title)
+                                                                    .size(11.5)
+                                                                    .color(common::text_strong()),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("×")
+                                                                                .size(11.5)
+                                                                                .color(
+                                                                                    common::muted(),
+                                                                                ),
+                                                                        )
+                                                                        .frame(false)
+                                                                        .small(),
+                                                                    )
+                                                                    .on_hover_text("대기열에서 제거")
+                                                                    .clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        AiAction::RemoveFromQueue(
+                                                                            q_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("▶")
+                                                                                .size(10.5)
+                                                                                .color(
+                                                                                    common::accent(),
+                                                                                ),
+                                                                        )
+                                                                        .frame(false)
+                                                                        .small(),
+                                                                    )
+                                                                    .on_hover_text("지금 바로 재생")
+                                                                    .clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        AiAction::PlayNow(
+                                                                            q_path.clone(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                    });
+                            }
+                            if has_lyrics && self.state.show_lyrics {
+                                egui::Frame::none()
+                                    .fill(common::line().gamma_multiply(0.22))
+                                    .rounding(8.0)
+                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ai-lyrics-panel")
+                                            .max_height(130.0)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(self.current_lyrics.trim())
+                                                            .size(11.5)
+                                                            .color(common::text_strong()),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+                            }
+                        }
                     });
                 });
+            if self.is_playing {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
             ui.add_space(6.0);
         }
 
@@ -203,12 +536,13 @@ impl AiTabView<'_> {
                     }
                 } else {
                     ui.add_space(4.0);
-                    for message in &self.state.messages {
-                        chat_bubble(ui, message);
+                    for (idx, message) in self.state.messages.iter().enumerate() {
+                        chat_bubble(ui, message, idx);
                         ui.add_space(6.0);
                     }
                     if self.state.busy {
-                        ui.label(RichText::new("AI DJ가 생각하는 중…").small().color(common::muted()));
+                        live_thinking_card(ui, &self.state.live_thinking);
+                        ui.add_space(6.0);
                     }
                 }
             });
@@ -481,10 +815,65 @@ impl AiTabView<'_> {
     }
 }
 
-/// One message as a bubble: mine on the right, the AI's on the left.
+/// Live progress card shown while the AI DJ is thinking or executing steps.
+fn live_thinking_card(ui: &mut egui::Ui, steps: &[String]) {
+    use crate::ui::common;
+    let max_w = (ui.available_width() * 0.78).min(640.0);
+    egui::Frame::none()
+        .fill(common::surface())
+        .stroke(egui::Stroke::new(1.0_f32, common::line()))
+        .rounding(egui::Rounding { nw: 4.0, ne: 14.0, sw: 14.0, se: 14.0 })
+        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            ui.set_max_width((max_w - 24.0).max(120.0));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let dots = match (ui.input(|i| i.time) * 2.0) as usize % 4 {
+                    0 => "",
+                    1 => ".",
+                    2 => "..",
+                    _ => "...",
+                };
+                ui.label(
+                    RichText::new(format!("AI DJ 생각 중{dots}"))
+                        .size(11.5)
+                        .strong()
+                        .color(common::accent()),
+                );
+                if steps.is_empty() {
+                    ui.label(
+                        RichText::new("· 요청 의도를 분석하고 있어요…")
+                            .size(11.5)
+                            .color(common::muted()),
+                    );
+                } else {
+                    let last_idx = steps.len() - 1;
+                    for (i, step) in steps.iter().enumerate() {
+                        let is_last = i == last_idx;
+                        let prefix = if is_last { "▸" } else { "✓" };
+                        let color = if is_last {
+                            common::text_strong()
+                        } else {
+                            common::muted()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{prefix} {step}"))
+                                    .size(11.5)
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
+        });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(350));
+}
+
 /// One message as a bubble: mine on the right, the AI's on the left.
 /// Text is selectable; right-click or the copy button copies the full message.
-fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage) {
+fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage, msg_idx: usize) {
     use crate::ui::common;
     let mine = message.role == ChatRole::User;
     let max_w = (ui.available_width() * 0.75).min(620.0);
@@ -530,11 +919,52 @@ fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage) {
                             }
                         });
                     });
+                    if !mine && !message.thinking.trim().is_empty() {
+                        let toggle_id = ui.make_persistent_id(("ai-thinking-open", msg_idx));
+                        let mut open = ui.data_mut(|d| d.get_temp::<bool>(toggle_id).unwrap_or(false));
+                        let label = if open {
+                            "▾ 생각 과정"
+                        } else {
+                            "▸ 생각 과정"
+                        };
+                        let toggle_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label).size(11.0).color(common::muted()),
+                                )
+                                .frame(false)
+                                .small(),
+                            )
+                            .on_hover_text(if open { "생각 과정 접기" } else { "생각 과정 펼치기" });
+                        if toggle_resp.clicked() {
+                            open = !open;
+                            ui.data_mut(|d| d.insert_temp(toggle_id, open));
+                        }
+                        if open {
+                            egui::Frame::none()
+                                .fill(common::line().gamma_multiply(0.32))
+                                .rounding(8.0)
+                                .inner_margin(egui::Margin::symmetric(9.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_max_width((max_w - 42.0).max(80.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(message.thinking.trim())
+                                                .size(11.2)
+                                                .color(common::muted()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
                     let mut text = message.text.clone();
                     ui.add(
                         egui::TextEdit::multiline(&mut text)
                             .desired_width((max_w - 24.0).max(80.0))
                             .frame(false)
+                            .margin(egui::vec2(0.0, 0.0))
                             .interactive(true)
                             .desired_rows(1)
                             .text_color(text_color),

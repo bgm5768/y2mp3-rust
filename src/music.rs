@@ -153,9 +153,83 @@ pub fn normalize_duration(seconds: f32) -> f32 {
     (clamped * 100.0).round() / 100.0
 }
 
+/// Write basic ID3 metadata (title, artist, comment/prompt, lyrics) to a
+/// generated MP3 file. Non-MP3 files and write errors are ignored gracefully.
+pub fn write_generated_metadata(path: &Path, title: &str, caption: &str, lyrics: &str) {
+    use id3::{frame, TagLike};
+    let is_mp3 = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+    if !is_mp3 {
+        return;
+    }
+    let mut tag = id3::Tag::read_from_path(path).unwrap_or_default();
+    if !title.trim().is_empty() {
+        tag.set_title(title.trim());
+    }
+    tag.set_artist("AI DJ");
+    if !caption.trim().is_empty() {
+        tag.add_frame(frame::Comment {
+            lang: "eng".into(),
+            description: "prompt".into(),
+            text: caption.trim().to_string(),
+        });
+    }
+    if !lyrics.trim().is_empty() {
+        tag.add_frame(frame::Lyrics {
+            lang: "kor".into(),
+            description: "AI Lyrics".into(),
+            text: lyrics.trim().to_string(),
+        });
+    }
+    let _ = tag.write_to_path(path, id3::Version::Id3v24);
+}
+
+/// Best-effort query of ComfyUI's `/queue` endpoint to report how many jobs are
+/// ahead of `prompt_id` when it is still waiting in `queue_pending`.
+fn comfy_queue_ahead(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    prompt_id: &str,
+) -> Option<usize> {
+    let resp = client.get(format!("{base}/queue")).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().ok()?;
+    comfy_queue_ahead_from_json(&body, prompt_id)
+}
+
+fn comfy_queue_ahead_from_json(body: &serde_json::Value, prompt_id: &str) -> Option<usize> {
+    let pending = body.get("queue_pending")?.as_array()?;
+    let idx = pending.iter().position(|item| {
+        item.get(1)
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id == prompt_id)
+    })?;
+    let running = body
+        .get("queue_running")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    Some(running + idx)
+}
+
 fn random_seed() -> u32 {
     use rand::Rng;
     rand::thread_rng().gen::<u32>()
+}
+
+/// Generate a random seed guaranteed to differ from `prev` (if any).
+pub fn fresh_seed(prev: Option<u32>) -> u32 {
+    let mut seed = random_seed();
+    if let Some(previous) = prev {
+        if seed == previous {
+            seed = seed.wrapping_add(1);
+        }
+    }
+    seed
 }
 
 /// Make a string safe as a Windows file name stem.
@@ -731,6 +805,7 @@ fn generate_with_comfy(
     progress("ComfyUI에서 음악 생성 중... (0초)".into());
     let started = Instant::now();
     let mut last_note = Instant::now();
+    let mut transient_retries = 0u8;
     let audio = loop {
         if is_cancelled(cancel) {
             let _ = client
@@ -743,10 +818,27 @@ fn generate_with_comfy(
             let _ = client.post(format!("{base}/interrupt")).send();
             return Err("ComfyUI 음악 생성 시간이 너무 오래 걸려 중단했습니다.".into());
         }
-        let history = client
-            .get(format!("{base}/history/{prompt_id}"))
-            .send()
-            .map_err(|e| format!("ComfyUI 상태 확인 실패: {}", short_err(&e)))?;
+        let history = match client.get(format!("{base}/history/{prompt_id}")).send() {
+            Ok(resp) => {
+                transient_retries = 0;
+                resp
+            }
+            Err(e) if transient_retries < 1 => {
+                transient_retries += 1;
+                progress(format!(
+                    "ComfyUI 연결 재시도 중... ({}초)",
+                    started.elapsed().as_secs()
+                ));
+                std::thread::sleep(Duration::from_millis(800));
+                if is_cancelled(cancel) {
+                    let _ = client.post(format!("{base}/interrupt")).send();
+                    return Err(CANCELLED_MESSAGE.to_string());
+                }
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(format!("ComfyUI 상태 확인 실패: {}", short_err(&e))),
+        };
         if !history.status().is_success() {
             return Err(format!(
                 "ComfyUI 상태 확인 오류 ({})",
@@ -765,10 +857,14 @@ fn generate_with_comfy(
         }
         if last_note.elapsed() >= Duration::from_secs(5) {
             last_note = Instant::now();
-            progress(format!(
-                "ComfyUI에서 음악 생성 중... ({}초)",
-                started.elapsed().as_secs()
-            ));
+            let elapsed = started.elapsed().as_secs();
+            if let Some(ahead) = comfy_queue_ahead(&client, &base, &prompt_id) {
+                progress(format!(
+                    "ComfyUI 대기 중... (앞에 {ahead}개, {elapsed}초)"
+                ));
+            } else {
+                progress(format!("ComfyUI에서 음악 생성 중... ({elapsed}초)"));
+            }
         }
         std::thread::sleep(Duration::from_millis(400));
     };
@@ -1613,7 +1709,7 @@ fn build_status(
     }
 }
 
-fn default_title(caption: &str) -> String {
+pub fn default_title(caption: &str) -> String {
     let trimmed = caption.trim();
     if trimmed.is_empty() || trimmed == DEFAULT_CAPTION {
         "muser_song".to_string()

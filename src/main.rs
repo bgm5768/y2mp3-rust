@@ -87,16 +87,31 @@ enum WorkerMessage {
         picks: Vec<(String, String, String)>,
     },
     /// The assistant decided what has to be done with the request.
-    AgentPlan(u64, Result<(Vec<providers::AgentStep>, String, providers::UsageInfo, String), String>),
+    AgentPlan(
+        u64,
+        Result<(Vec<providers::AgentStep>, String, String, providers::UsageInfo, String), String>,
+    ),
+    /// Background YouTube search (+ optional AI pick) finished for an agent step.
+    AgentSearchDone {
+        id: u64,
+        step: providers::AgentStep,
+        query: String,
+        items: Vec<(String, String)>,
+        remaining: Vec<providers::AgentStep>,
+        context: HashMap<String, Vec<(String, String)>>,
+        results: Vec<String>,
+        has_async: bool,
+        radio_was_on: bool,
+    },
     /// Installing `yt-dlp` / `ffmpeg` finished.
     ToolInstalled(String, Result<String, String>),
     /// A YouTube thumbnail finished downloading.
     Thumbnail(String, Vec<u8>),
     /// AI music generation progress (request id, status line).
     MusicProgress(u64, String),
-    /// AI music generation finished: the saved song or an error, and whether
-    /// the user asked to hear it right away.
-    MusicDone(u64, Result<music::GeneratedSong, String>, bool),
+    /// AI music generation finished: the saved song or an error, whether
+    /// to play immediately, and whether to queue it after the current song.
+    MusicDone(u64, Result<music::GeneratedSong, String>, bool, bool),
     /// Music backend probe finished.
     MusicStatusChecked(music::MusicBackendStatus),
     /// Progress line of the standalone ACE Music install.
@@ -603,6 +618,43 @@ pub(crate) fn video_id(url: &str) -> String {
     String::new()
 }
 
+/// Score penalty for junk YouTube results (compilations, reactions, covers, MR,
+/// slowed/nightcore, shorts, teasers, news) unless the user asked for them.
+fn junk_penalty(title_lower: &str, wanted_lower: &str) -> i32 {
+    const JUNK: &[(&[&str], i32)] = &[
+        (&["playlist", "플레이리스트", "모음", "모음집", "연속재생", "전곡"], 60),
+        (&["1시간", "2시간", "3시간", "1hour", "1 hour", "2 hour", "3 hour"], 60),
+        (&["compilation", "mixtape", "megamix", "nonstop"], 50),
+        (&["reaction", "리액션", "반응", "reacts to"], 55),
+        (&["karaoke", "노래방", "금영", "태진", "tj", "ky"], 50),
+        (&["mr", "inst", "instrumental", "반주", "off vocal", "offvocal"], 45),
+        (&["nightcore", "slowed", "reverb", "sped up", "8d audio", "bass boosted"], 45),
+        (&["#shorts", "shorts"], 35),
+        (&["teaser", "티저", "trailer", "예고편", "preview"], 45),
+        (&["뉴스", "news", "인터뷰", "interview"], 40),
+        (&["cover", "커버", "불러보았다", "불러봤"], 35),
+        (&["직캠", "fancam"], 30),
+        (&["live", "라이브", "콘서트", "concert"], 10),
+    ];
+    // Short English tags count as whole words only: "Sky" is not the karaoke "KY".
+    let mentions = |text: &str, words: &[&str]| {
+        words.iter().any(|w| {
+            if w.chars().all(|c| c.is_ascii_alphanumeric()) {
+                providers::has_ascii_word(text, &[*w])
+            } else {
+                text.contains(w)
+            }
+        })
+    };
+    let mut penalty = 0;
+    for (words, cost) in JUNK {
+        if !mentions(wanted_lower, words) && mentions(title_lower, words) {
+            penalty += cost;
+        }
+    }
+    penalty
+}
+
 /// Pick the search result that matches the wanted item best.
 fn pick_best_match(
     candidates: &[(String, String)],
@@ -610,6 +662,7 @@ fn pick_best_match(
     kind: providers::PlanKind,
 ) -> Option<(String, String)> {
     let wanted_original = wanted;
+    let wanted_lower = wanted.to_lowercase();
     let wanted = normalize_title(wanted);
     // For videos the first result of the query is the best guess.
     if kind == providers::PlanKind::Video {
@@ -618,30 +671,42 @@ fn pick_best_match(
     if wanted.is_empty() {
         return None;
     }
-    // Prefer an exact/substring title match.
-    for (title, url) in candidates {
+
+    let mut best_score: Option<(i32, usize)> = None;
+    let mut has_match = false;
+    for (idx, (title, _url)) in candidates.iter().enumerate() {
+        let title_lower = title.to_lowercase();
         let normalized = normalize_title(title);
-        if normalized.contains(&wanted) || wanted.contains(&normalized) {
-            return Some((title.clone(), url.clone()));
+        let exact_or_sub = normalized.contains(&wanted) || wanted.contains(&normalized);
+        let overlap = titles_overlap(&wanted, &normalized);
+        if exact_or_sub || overlap {
+            has_match = true;
+        }
+        let mut score: i32 = if exact_or_sub {
+            100
+        } else if overlap {
+            40
+        } else {
+            0
+        };
+        if title_lower.contains("official") || title_lower.contains("공식") {
+            score += 10;
+        }
+        // Slight preference for YouTube's higher ranking on ties.
+        score += (candidates.len().saturating_sub(idx)).min(8) as i32;
+        score -= junk_penalty(&title_lower, &wanted_lower);
+        match best_score {
+            None => best_score = Some((score, idx)),
+            Some((cur, _)) if score > cur => best_score = Some((score, idx)),
+            _ => {}
         }
     }
-    // Otherwise accept a candidate that shares at least a meaningful
-    // fragment with the requested title (avoids playing completely unrelated
-    // videos that YouTube returned for a vague query).
-    for (title, url) in candidates {
-        let normalized = normalize_title(title);
-        if titles_overlap(&wanted, &normalized) {
-            return Some((title.clone(), url.clone()));
-        }
-    }
-    // A concrete song query (e.g. a Korean transliteration like "멜라" whose
-    // YouTube result is "Mela!") may not share any characters with the title.
-    // YouTube already ranked the results for this query, so take the top one.
-    // Mood/theme sentences must never fall back to an unrelated result.
-    if providers::precision::is_theme_request(wanted_original) {
+
+    // A mood/theme sentence must never fall back to an unrelated result.
+    if !has_match && providers::precision::is_theme_request(wanted_original) {
         return None;
     }
-    candidates.first().cloned()
+    best_score.map(|(_, idx)| candidates[idx].clone())
 }
 
 /// True when two normalized titles share a fragment of at least two
@@ -691,6 +756,14 @@ struct MuserApp {
     ai_busy_since: Option<Instant>,
     /// Cancel flag of the running AI music generation (kept while active).
     music_cancel: Option<Arc<AtomicBool>>,
+    /// Metadata captured for the in-flight AI music generation.
+    pending_music_meta: Option<crate::ui::ai_tab::GeneratedMeta>,
+    /// Active continuous AI music generation session (keeps generating next tracks).
+    continuous_music_spec: Option<providers::AgentStep>,
+    /// Number of tracks started in the current continuous session (1-indexed).
+    continuous_music_count: u32,
+    /// Last seed used for AI music generation so consecutive tracks never repeat.
+    last_music_seed: Option<u32>,
     /// Download jobs that should start playing as soon as they finish.
     agent_autoplay_jobs: std::collections::HashSet<usize>,
     /// Download jobs that should be added to the queue when they finish.
@@ -809,6 +882,10 @@ impl MuserApp {
             ai_request_id: 0,
             ai_busy_since: None,
             music_cancel: None,
+            pending_music_meta: None,
+            continuous_music_spec: None,
+            continuous_music_count: 0,
+            last_music_seed: None,
             agent_autoplay_jobs: std::collections::HashSet::new(),
             agent_queue_jobs: HashMap::new(),
             radio: None,
@@ -1099,6 +1176,14 @@ impl MuserApp {
 
     /// Next / previous song of the current queue.
     fn step_queue(&mut self, forward: bool) {
+        // A song reserved as "next" goes first, like when a song ends.
+        while forward && !self.up_next.is_empty() {
+            let path = self.up_next.pop_front().unwrap_or_default();
+            if self.player.play_file(&path).is_ok() {
+                self.maybe_schedule_continuous_music(false);
+                return;
+            }
+        }
         let queue = if self.player_tab.queue.is_empty() {
             self.tracks.clone()
         } else {
@@ -1459,6 +1544,8 @@ impl MuserApp {
         } else {
             music::DEFAULT_DURATION
         };
+        let seed = music::fresh_seed(self.last_music_seed);
+        self.last_music_seed = Some(seed);
         let request = music::SongRequest {
             caption: step.query.clone(),
             lyrics: if step.lyrics.trim().is_empty() {
@@ -1472,25 +1559,34 @@ impl MuserApp {
                 Some(step.title.clone())
             },
             duration,
-            seed: None,
+            seed: Some(seed),
         };
         logging::append(
             "music",
             format!(
-                "start caption='{}' lyrics_chars={} title='{}' duration={:.0}s autoplay={}",
+                "start caption='{}' lyrics_chars={} title='{}' duration={:.0}s seed={} autoplay={}",
                 request.caption,
                 request.lyrics.as_ref().map(|s| s.chars().count()).unwrap_or(0),
                 request.title.clone().unwrap_or_default(),
                 request.duration,
+                seed,
                 step.autoplay
             ),
         );
         let config = music::MusicConfig::from_settings(&self.settings);
         let autoplay = step.autoplay;
+        let queue_next = step.queue_next;
         let tx = self.worker_tx.clone();
         let id = self.next_request_id();
         let cancel = Arc::new(AtomicBool::new(false));
         self.music_cancel = Some(cancel.clone());
+        self.pending_music_meta = Some(crate::ui::ai_tab::GeneratedMeta {
+            path: String::new(),
+            title: request.title.clone().unwrap_or_default(),
+            caption: request.caption.clone(),
+            lyrics: request.lyrics.clone().unwrap_or_default(),
+            duration: request.duration,
+        });
         self.ai_tab.busy = true;
         self.ai_busy_since = Some(Instant::now());
         self.ai_tab.status = "음악을 생성하는 중...".into();
@@ -1503,15 +1599,61 @@ impl MuserApp {
                 music::generate(&request, &config, &progress, &cancel)
             }))
             .unwrap_or_else(|_| Err("음악 생성 중 오류가 발생했습니다.".to_string()));
-            let _ = tx.send(WorkerMessage::MusicDone(id, result, autoplay));
+            let _ = tx.send(WorkerMessage::MusicDone(id, result, autoplay, queue_next));
         });
+    }
+
+    /// Schedule the next track for continuous AI music mode with light variation
+    /// so consecutive tracks do not clone the exact same title, vibe, or lyrics.
+    fn maybe_schedule_continuous_music(&mut self, autoplay: bool) {
+        const VARIATIONS: &[&str] = &[
+            "gentle melodic variation",
+            "warm acoustic texture variation",
+            "softer ambient layer variation",
+            "subtle rhythmic shift variation",
+            "rich atmospheric progression",
+        ];
+        if self.music_cancel.is_some() || !self.up_next.is_empty() {
+            return;
+        }
+        let Some(mut next_spec) = self.continuous_music_spec.clone() else {
+            return;
+        };
+        self.continuous_music_count = self.continuous_music_count.saturating_add(1).max(2);
+        let track_num = self.continuous_music_count;
+        let base_title = if next_spec.title.trim().is_empty() {
+            music::default_title(&next_spec.query)
+        } else {
+            next_spec.title.trim().to_string()
+        };
+        next_spec.title = format!("{base_title} #{track_num}");
+        let variation = VARIATIONS[(track_num as usize) % VARIATIONS.len()];
+        next_spec.query = format!("{}, {}", next_spec.query.trim(), variation);
+        // Avoid repeating the exact same drafted lyrics verbatim on subsequent tracks.
+        if !next_spec.lyrics.trim().is_empty() {
+            next_spec.lyrics.clear();
+        }
+        next_spec.autoplay = autoplay;
+        next_spec.queue_next = !autoplay;
+        self.start_music_generation(&next_spec);
+    }
+
+    /// Returns true for transient network/timeout errors worth retrying once.
+    fn is_transient_ai_error(err: &str) -> bool {
+        let lower = err.to_lowercase();
+        [
+            "timeout", "timed out", "시간", "연결", "network", "connection",
+            "502", "503", "504", "429", "일시적", "temporary", "reset", "eof",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
     }
 
     /// Plan a music generation request locally (no AI account or model failure).
     ///
     /// Returns true when the request was a song-creation request and generation
     /// has been started.
-    fn plan_music_locally(&mut self, prompt: &str) -> bool {
+    fn plan_music_locally(&mut self, prompt: &str, fallback_reason: Option<&str>) -> bool {
         if !providers::is_music_generation_request(prompt) {
             return false;
         }
@@ -1528,7 +1670,22 @@ impl MuserApp {
             providers::fill_local_lyrics(step, prompt);
         }
         self.ai_tab.last_prompt = prompt.to_string();
-        self.run_agent_plan(steps, String::new());
+        let (reply, thinking) = match fallback_reason {
+            Some(reason) => {
+                self.ai_tab.status = format!("AI 실패로 로컬 규칙 전환: {reason}");
+                (
+                    format!("AI 연결 오류로 로컬 규칙으로 전환해 음악을 생성합니다. ({reason})"),
+                    format!(
+                        "AI 응답 실패로 로컬 규칙으로 폴백했습니다.\n원인: {reason}\n로컬 음악 생성 요청으로 판단해 AI 생성 도구를 실행했습니다."
+                    ),
+                )
+            }
+            None => (
+                "로컬 음악 생성 규칙으로 실행합니다.".to_string(),
+                "로컬 음악 생성 요청으로 판단해 AI 생성 도구를 실행했습니다.".to_string(),
+            ),
+        };
+        self.run_agent_plan(steps, reply, thinking);
         true
     }
 
@@ -1963,22 +2120,62 @@ impl MuserApp {
                         return;
                     }
                     match result {
-                        Ok((steps, reply, usage, _model)) => {
+                        Ok((steps, reply, thinking, usage, _model)) => {
                             self.apply_usage_info(&usage);
-                            logging::append("ai", format!("plan ok: steps={} reply_len={}", steps.len(), reply.chars().count()));
-                            self.run_agent_plan(steps, reply);
+                            logging::append(
+                                "ai",
+                                format!(
+                                    "plan ok: steps={} reply_len={} thinking_len={}",
+                                    steps.len(),
+                                    reply.chars().count(),
+                                    thinking.chars().count()
+                                ),
+                            );
+                            self.run_agent_plan(steps, reply, thinking);
                         }
                         Err(e) => {
                             logging::append("ai", format!("plan error: {}", e));
                             let prompt = self.ai_tab.last_prompt.clone();
-                            if !self.plan_music_locally(&prompt) {
+                            if !self.plan_music_locally(&prompt, Some(&e)) {
                                 self.ai_tab.busy = false;
+                                self.ai_tab.live_thinking.clear();
                                 self.ai_tab.status = e.clone();
                                 self.ai_tab.messages.push(ChatMessage::assistant(e.clone()));
                                 self.show_toast(&e, true);
                             }
                         }
                     }
+                }
+                WorkerMessage::AgentSearchDone {
+                    id,
+                    step,
+                    query,
+                    items,
+                    remaining,
+                    mut context,
+                    mut results,
+                    has_async,
+                    radio_was_on,
+                } => {
+                    if id != self.ai_request_id {
+                        return;
+                    }
+                    let count = items.len();
+                    if !items.is_empty() {
+                        self.ai_tab.last_search_results = items.clone();
+                    }
+                    Self::remember_agent_items(&mut context, &step, items);
+                    self.ai_tab
+                        .live_thinking
+                        .push(format!("YouTube 검색 완료: '{}' ({}개)", query, count));
+                    results.push(format!("YouTube에서 '{}' 검색: {}개", query, count));
+                    // Only a search was asked: show the numbers to pick from.
+                    if remaining.is_empty() {
+                        for (i, (_, title)) in self.ai_tab.last_search_results.iter().take(count).enumerate() {
+                            results.push(format!("{}. {title}", i + 1));
+                        }
+                    }
+                    self.run_agent_steps(remaining, context, results, has_async, radio_was_on);
                 }
                 WorkerMessage::LibraryPlan(id, result) => {
                     if id != self.ai_request_id {
@@ -2206,43 +2403,126 @@ impl MuserApp {
                 WorkerMessage::MusicProgress(id, line) => {
                     if id == self.ai_request_id {
                         self.ai_busy_since = Some(Instant::now());
+                        push_live_thinking(&mut self.ai_tab.live_thinking, line.clone());
                         self.ai_tab.status = line;
                     }
                 }
-                WorkerMessage::MusicDone(id, result, autoplay) => {
+                WorkerMessage::MusicDone(id, result, autoplay, queue_next) => {
                     if id != self.ai_request_id {
                         continue;
                     }
                     self.music_cancel = None;
+                    let pending_meta = self.pending_music_meta.take();
                     self.ai_tab.busy = false;
+                    self.ai_tab.live_thinking.clear();
                     self.ai_busy_since = None;
                     match result {
                         Ok(song) => {
                             let path = song.path.to_string_lossy().to_string();
+                            let meta_caption = pending_meta
+                                .as_ref()
+                                .map(|m| m.caption.clone())
+                                .unwrap_or_default();
+                            let meta_lyrics = pending_meta
+                                .as_ref()
+                                .map(|m| m.lyrics.clone())
+                                .unwrap_or_default();
+                            let meta_duration = pending_meta
+                                .as_ref()
+                                .map(|m| m.duration)
+                                .unwrap_or(music::DEFAULT_DURATION);
+                            music::write_generated_metadata(
+                                &song.path,
+                                &song.title,
+                                &meta_caption,
+                                &meta_lyrics,
+                            );
+                            let file_size = std::fs::metadata(&song.path)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let modified_at = std::fs::metadata(&song.path)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let ext = song
+                                .path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("mp3")
+                                .to_string();
+                            let file_name = song
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&song.title)
+                                .to_string();
+                            let new_track = crate::library::Track {
+                                id: path.clone(),
+                                path: path.clone(),
+                                file_name,
+                                title: song.title.clone(),
+                                artist: "AI DJ".to_string(),
+                                album: "AI 생성 곡".to_string(),
+                                ext,
+                                size: file_size,
+                                modified_at,
+                            };
+                            if let Some(existing) =
+                                self.tracks.iter_mut().find(|t| t.path == path)
+                            {
+                                *existing = new_track;
+                            } else {
+                                self.tracks.push(new_track);
+                            }
+                            if !meta_lyrics.trim().is_empty() {
+                                self.ai_tab
+                                    .lyrics_by_path
+                                    .insert(path.clone(), meta_lyrics.clone());
+                            }
+                            self.ai_tab.last_generated = Some(crate::ui::ai_tab::GeneratedMeta {
+                                path: path.clone(),
+                                title: song.title.clone(),
+                                caption: meta_caption,
+                                lyrics: meta_lyrics,
+                                duration: meta_duration,
+                            });
                             logging::append("music", format!("done title='{}' backend='{}' path='{}'", song.title, song.backend, song.path.display()));
-                            let message = format!(
+                            let mut message = format!(
                                 "🎵 '{}' 생성 완료! ({})\n저장 위치: {}",
                                 song.title, song.backend, path
                             );
                             self.ai_tab.status = format!("음악 생성 완료: {}", song.title);
-                            self.ai_tab.messages.push(ChatMessage::assistant(message));
-                            if autoplay {
+                            if queue_next && !self.player.current_path().is_empty() {
+                                let note = self.queue_next_local_track(&path, &song.title);
+                                self.player_tab.status = note.clone();
+                                self.ai_tab.status = note.clone();
+                                message.push('\n');
+                                message.push_str(&note);
+                            } else if autoplay || queue_next {
                                 match self.player.play_file(&path) {
                                     Ok(()) => {
                                         self.remember_play(&path);
                                         let note = format!("▶ 자동 재생: {}", song.title);
                                         self.player_tab.status = note.clone();
                                         self.ai_tab.status = note.clone();
-                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                        message.push('\n');
+                                        message.push_str(&note);
                                     }
                                     Err(e) => {
                                         let note = format!("생성한 곡을 재생할 수 없습니다: {e}");
                                         self.player_tab.status = note.clone();
-                                        self.ai_tab.messages.push(ChatMessage::assistant(note));
+                                        message.push('\n');
+                                        message.push_str(&note);
                                     }
                                 }
                             }
+                            self.push_or_append_turn_assistant(&message);
                             self.show_toast(&format!("음악 저장 완료: {path}"), false);
+                            // Continuous AI music mode: keep the next song pre-generated
+                            // (1 track ahead) without interrupting what is currently playing.
+                            self.maybe_schedule_continuous_music(false);
                         }
                         Err(e) => {
                             logging::append("music", format!("failed: {}", e));
@@ -2253,12 +2533,13 @@ impl MuserApp {
                                 format!("음악 생성 실패: {e}")
                             };
                             self.ai_tab.status = message.clone();
-                            self.ai_tab.messages.push(ChatMessage::assistant(message.clone()));
+                            self.push_or_append_turn_assistant(&message);
                             if !cancelled {
                                 self.show_toast(&message, true);
                             }
                         }
                     }
+                    self.ai_tab.turn_msg_idx = None;
                 }
                 WorkerMessage::MusicStatusChecked(status) => {
                     self.settings_tab.music_checking = false;
@@ -2540,18 +2821,43 @@ impl MuserApp {
         self.ai_request_id
     }
 
+    /// Append a status/result line to the active request's assistant bubble
+    /// when one already exists, otherwise start a new assistant bubble.
+    fn push_or_append_turn_assistant(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.ai_tab.turn_msg_idx {
+            if let Some(msg) = self.ai_tab.messages.get_mut(idx) {
+                if msg.role == crate::ui::ai_tab::ChatRole::Assistant {
+                    if !msg.text.is_empty() {
+                        msg.text.push('\n');
+                    }
+                    msg.text.push_str(trimmed);
+                    return;
+                }
+            }
+        }
+        self.ai_tab.messages.push(ChatMessage::assistant(trimmed));
+        self.ai_tab.turn_msg_idx = Some(self.ai_tab.messages.len() - 1);
+    }
+
     /// Stop the running request (the late result is ignored).
     fn cancel_ai_request(&mut self) {
         if let Some(flag) = self.music_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        self.pending_music_meta = None;
+        self.continuous_music_spec = None;
+        self.continuous_music_count = 0;
         self.ai_request_id += 1;
         self.ai_tab.busy = false;
+        self.ai_tab.live_thinking.clear();
         self.ai_busy_since = None;
         self.ai_tab.status = "요청을 취소했습니다.".into();
-        self.ai_tab
-            .messages
-            .push(ChatMessage::assistant("요청을 취소했습니다."));
+        self.push_or_append_turn_assistant("요청을 취소했습니다.");
+        self.ai_tab.turn_msg_idx = None;
     }
 
     /// Start a request. The assistant is the DJ: it decides every action.
@@ -2559,12 +2865,13 @@ impl MuserApp {
         if self.ai_tab.busy {
             return;
         }
+        self.ai_tab.turn_msg_idx = None;
         // Plain player commands ("다음 곡", "볼륨 30", "1분 30초로") are done
         // right away, exactly as typed, without asking the AI.
         if let Some(steps) = providers::precision::local_command(prompt) {
             self.ai_tab.messages.push(ChatMessage::user(prompt));
             self.ai_tab.last_prompt = prompt.to_string();
-            self.run_agent_plan(steps, String::new());
+            self.run_agent_plan(steps, String::new(), String::new());
             return;
         }
         let Some(account) = self.active_ai_account() else {
@@ -2572,7 +2879,7 @@ impl MuserApp {
             self.ai_tab.messages.push(ChatMessage::user(prompt));
             self.ai_tab.last_prompt = prompt.to_string();
             // AI music generation runs locally and does not need an AI account.
-            if self.plan_music_locally(prompt) {
+            if self.plan_music_locally(prompt, None) {
                 return;
             }
             self.ai_tab.messages.push(ChatMessage::assistant(
@@ -2670,6 +2977,8 @@ impl MuserApp {
         }
         self.ai_tab.last_prompt = prompt.to_string();
         self.ai_tab.busy = true;
+        self.ai_tab.live_thinking.clear();
+        self.ai_tab.live_thinking.push("요청 의도 분석 중…".into());
         self.ai_tab.status = "AI가 생각하는 중...".into();
 
         let mut account = account;
@@ -2680,7 +2989,29 @@ impl MuserApp {
         let hits = library_hits(&self.tracks, &prompt);
         if !hits.is_empty() {
             library_summary.push_str(&format!("\n요청에 나온 라이브러리 곡: {}", hits.join(", ")));
+            self.ai_tab
+                .live_thinking
+                .push(format!("라이브러리 일치 곡 발견: {}", hits.join(", ")));
         }
+        if let Some(gen) = &self.ai_tab.last_generated {
+            let lyrics_hint = if gen.lyrics.trim().is_empty() {
+                "없음"
+            } else {
+                "있음"
+            };
+            library_summary.push_str(&format!(
+                "\n최근 생성한 곡: 제목='{}', 길이={:.0}초, 스타일='{}', 가사={}",
+                gen.title, gen.duration, gen.caption, lyrics_hint
+            ));
+        }
+        let model_name = if account.model.trim().is_empty() {
+            kind.label().to_string()
+        } else {
+            account.model.clone()
+        };
+        self.ai_tab
+            .live_thinking
+            .push(format!("AI DJ({model_name})에게 실행 계획 요청 중…"));
         let mut now_playing = self.now_playing_text();
         // Tell the assistant (and thus the user) about downloads that are
         // still running so a long video does not look like "nothing happens".
@@ -2730,6 +3061,20 @@ impl MuserApp {
         if !self.ai_tab.last_topic.is_empty() {
             history_parts.push(format!("현재 주제: {}", self.ai_tab.last_topic));
         }
+        if !self.ai_tab.last_search_results.is_empty() {
+            let numbered: Vec<String> = self
+                .ai_tab
+                .last_search_results
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, (_, title))| format!("{}. {}", i + 1, title))
+                .collect();
+            history_parts.push(format!(
+                "최근 검색 결과 (from:\"last\", index: 번호-1):\n{}",
+                numbered.join("\n")
+            ));
+        }
         let recent: Vec<String> = self
             .ai_tab
             .messages
@@ -2753,18 +3098,37 @@ impl MuserApp {
         let tx = self.worker_tx.clone();
         let id = self.next_request_id();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                providers::plan_agent(kind, &account, &prompt, &library_summary, &now_playing, &history)
-            }))
-            .unwrap_or_else(|_| {
-                Err("요청 처리 중 오류가 발생했습니다.".to_string())
-            });
+            let run_once = || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    providers::plan_agent_with_thinking(
+                        kind,
+                        &account,
+                        &prompt,
+                        &library_summary,
+                        &now_playing,
+                        &history,
+                    )
+                }))
+                .unwrap_or_else(|_| {
+                    Err("요청 처리 중 오류가 발생했습니다.".to_string())
+                })
+            };
+            let mut result = run_once();
+            if let Err(ref first_err) = result {
+                if Self::is_transient_ai_error(first_err) {
+                    logging::append(
+                        "ai",
+                        format!("transient plan error, retrying once: {}", first_err),
+                    );
+                    result = run_once();
+                }
+            }
             let _ = tx.send(WorkerMessage::AgentPlan(id, result));
         });
     }
 
     /// Execute the plan the assistant returned.
-    fn run_agent_plan(&mut self, steps: Vec<providers::AgentStep>, reply: String) {
+    fn run_agent_plan(&mut self, steps: Vec<providers::AgentStep>, reply: String, thinking: String) {
         let radio_was_on = self.player_tab.auto_dj
             && self.radio.as_ref().is_some_and(|radio| radio.fetches_new_songs());
         let plan_summary = steps
@@ -2774,20 +3138,45 @@ impl MuserApp {
             .join(",");
         logging::append(
             "plan",
-            format!("steps=[{}] reply={}", plan_summary, reply.trim()),
+            format!("steps=[{}] reply={} thinking_len={}", plan_summary, reply.trim(), thinking.chars().count()),
         );
-        // The conversation shows the assistant's reply first.
+        if !steps.is_empty() {
+            push_live_thinking(
+                &mut self.ai_tab.live_thinking,
+                format!("실행 단계: [{plan_summary}]"),
+            );
+        }
+        // The conversation shows the assistant's reply first; subsequent step
+        // statuses for this same request merge into this bubble.
         if !reply.is_empty() {
-            self.ai_tab.messages.push(ChatMessage::assistant(reply));
+            self.ai_tab
+                .messages
+                .push(ChatMessage::assistant_with_thinking(reply, thinking));
+            self.ai_tab.turn_msg_idx = Some(self.ai_tab.messages.len() - 1);
         }
 
-        // A context map: step index -> resolved items (title, url, path).
+        // Pre-seed "last" with the previous turn's search results so follow-ups
+        // like "두 번째 거 틀어줘" or "그거 저장해줘" resolve across turns.
         let mut context: std::collections::HashMap<String, Vec<(String, String)>> =
             std::collections::HashMap::new();
-        let mut results: Vec<String> = Vec::new();
-        let mut has_async = false;
+        if !self.ai_tab.last_search_results.is_empty() {
+            context.insert("last".to_string(), self.ai_tab.last_search_results.clone());
+        }
+        self.run_agent_steps(steps, context, Vec::new(), false, radio_was_on);
+    }
 
-        for step in &steps {
+    /// Execute remaining plan steps sequentially, yielding to a background
+    /// thread whenever a YouTube search (+ optional AI pick) is needed so the
+    /// UI never freezes.
+    fn run_agent_steps(
+        &mut self,
+        steps: Vec<providers::AgentStep>,
+        mut context: std::collections::HashMap<String, Vec<(String, String)>>,
+        mut results: Vec<String>,
+        mut has_async: bool,
+        radio_was_on: bool,
+    ) {
+        for (step_idx, step) in steps.iter().enumerate() {
             match step.kind {
                 providers::AgentStepKind::Download => {
                     let result = self.agent_download(step, &mut context);
@@ -2816,45 +3205,17 @@ impl MuserApp {
                     results.push("재생을 재개합니다.".into());
                 }
                 providers::AgentStepKind::Stop => {
+                    self.continuous_music_spec = None;
+                    self.continuous_music_count = 0;
                     self.player.stop();
                     results.push("정지했습니다.".into());
                 }
                 providers::AgentStepKind::Next => {
-                    let queue = if self.player_tab.queue.is_empty() {
-                        self.tracks.clone()
-                    } else {
-                        self.player_tab.queue.clone()
-                    };
-                    let mut view = ui::player_tab::PlayerTabView {
-                        tracks: &self.tracks,
-                        tree: &self.tree,
-                        player: &mut self.player,
-                        state: &mut self.player_tab,
-                        queue,
-                        on_open_folder: &self.settings.audio_root(),
-                        thumbnail_bytes: None,
-                        thumbnail_textures: None,
-                    };
-                    view.play_next();
+                    self.step_queue(true);
                     results.push("다음 곡".into());
                 }
                 providers::AgentStepKind::Previous => {
-                    let queue = if self.player_tab.queue.is_empty() {
-                        self.tracks.clone()
-                    } else {
-                        self.player_tab.queue.clone()
-                    };
-                    let mut view = ui::player_tab::PlayerTabView {
-                        tracks: &self.tracks,
-                        tree: &self.tree,
-                        player: &mut self.player,
-                        state: &mut self.player_tab,
-                        queue,
-                        on_open_folder: &self.settings.audio_root(),
-                        thumbnail_bytes: None,
-                        thumbnail_textures: None,
-                    };
-                    view.play_previous();
+                    self.step_queue(false);
                     results.push("이전 곡".into());
                 }
                 providers::AgentStepKind::Seek => {
@@ -3000,6 +3361,9 @@ impl MuserApp {
                         }
                     }
                     let count = matches.len();
+                    if !matches.is_empty() {
+                        self.ai_tab.last_search_results = matches.clone();
+                    }
                     Self::remember_agent_items(&mut context, step, matches);
                     if count == 0 {
                         results.push(format!("내 음악에 '{}' 곡이 없어요.", step.query));
@@ -3010,69 +3374,96 @@ impl MuserApp {
                 providers::AgentStepKind::SearchYoutube => {
                     let ytdlp = converter::ytdlp_path("");
                     let limit = if step.limit == 0 { 3 } else { step.limit };
-                    let ytdlp_for_search = ytdlp.clone();
-                    let mut items: Vec<(String, String)> = match ytdlp_for_search {
-                        Some(tool) => converter::search_youtube(&tool, &step.query, limit)
-                            .into_iter()
-                            .map(|(title, url)| (url, title))
-                            .collect(),
-                        None => Vec::new(),
+                    let query = step.query.clone();
+                    let last = self.ai_tab.last_prompt.to_lowercase();
+                    let wants_new = last.contains("새로") || last.contains("다른") || last.contains("새");
+                    let existing: Vec<String> = if wants_new {
+                        self.tracks
+                            .iter()
+                            .map(|t| {
+                                t.title
+                                    .chars()
+                                    .filter(|c| c.is_alphanumeric())
+                                    .flat_map(|c| c.to_lowercase())
+                                    .collect::<String>()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
                     };
-                    // If the only result does not even contain the query, retry
-                    // with a refined query (helps '심장이아파' -> '심장이 아파').
-                    if items.len() == 1 {
-                        let normalize = |s: &str| -> String {
-                            s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+                    let ai_account = self
+                        .active_ai_account()
+                        .and_then(|acc| ProviderKind::from_slug(&acc.kind).map(|k| (k, acc)));
+                    let step_owned = step.clone();
+                    let remaining = steps[step_idx + 1..].to_vec();
+                    let tx = self.worker_tx.clone();
+                    let id = self.ai_request_id;
+                    self.ai_tab.busy = true;
+                    self.ai_tab.status = format!("YouTube에서 '{}' 검색 중...", query);
+                    std::thread::spawn(move || {
+                        let mut items: Vec<(String, String)> = match ytdlp.clone() {
+                            Some(tool) => converter::search_youtube(&tool, &query, limit)
+                                .into_iter()
+                                .map(|(title, url)| (url, title))
+                                .collect(),
+                            None => Vec::new(),
                         };
-                        let qn = normalize(&step.query);
-                        let tn = normalize(&items[0].1);
-                        if !qn.is_empty() && !tn.contains(&qn) && qn.len() >= 2 {
-                            if let Some(tool) = ytdlp {
-                                let refined = format!("{} 노래", step.query.trim());
-                                let extra = converter::search_youtube(&tool, &refined, limit)
-                                    .into_iter()
-                                    .map(|(title, url)| (url, title))
-                                    .collect::<Vec<_>>();
-                                if !extra.is_empty() {
-                                    items = extra;
+                        // If the only result does not even contain the query, retry
+                        // with a refined query (helps '심장이아파' -> '심장이 아파').
+                        if items.len() == 1 {
+                            let normalize = |s: &str| -> String {
+                                s.chars()
+                                    .filter(|c| c.is_alphanumeric())
+                                    .flat_map(|c| c.to_lowercase())
+                                    .collect()
+                            };
+                            let qn = normalize(&query);
+                            let tn = normalize(&items[0].1);
+                            if !qn.is_empty() && !tn.contains(&qn) && qn.len() >= 2 {
+                                if let Some(tool) = ytdlp {
+                                    let refined = format!("{} 노래", query.trim());
+                                    let extra = converter::search_youtube(&tool, &refined, limit)
+                                        .into_iter()
+                                        .map(|(title, url)| (url, title))
+                                        .collect::<Vec<_>>();
+                                    if !extra.is_empty() {
+                                        items = extra;
+                                    }
                                 }
                             }
                         }
-                    }
-                    // For "새로/다른" requests, drop candidates already in the
-                    // library so we do not re-download the same song.
-                    let last = self.ai_tab.last_prompt.to_lowercase();
-                    let wants_new = last.contains("새로") || last.contains("다른") || last.contains("새");
-                    if wants_new && !items.is_empty() {
-                        let existing: Vec<String> = self
-                            .tracks
-                            .iter()
-                            .map(|t| {
-                                t.title.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect::<String>()
-                            })
-                            .collect();
-                        let filtered: Vec<(String, String)> = items
-                            .iter()
-                            .filter(|(_, title)| {
-                                let tn: String = title.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
-                                !existing.iter().any(|e| !e.is_empty() && (tn.contains(e) || e.contains(&tn)))
-                            })
-                            .cloned()
-                            .collect();
-                        if !filtered.is_empty() {
-                            items = filtered;
+                        // For "새로/다른" requests, drop candidates already in the
+                        // library so we do not re-download the same song.
+                        if wants_new && !items.is_empty() {
+                            let filtered: Vec<(String, String)> = items
+                                .iter()
+                                .filter(|(_, title)| {
+                                    let tn: String = title
+                                        .chars()
+                                        .filter(|c| c.is_alphanumeric())
+                                        .flat_map(|c| c.to_lowercase())
+                                        .collect();
+                                    !existing
+                                        .iter()
+                                        .any(|e| !e.is_empty() && (tn.contains(e) || e.contains(&tn)))
+                                })
+                                .cloned()
+                                .collect();
+                            if !filtered.is_empty() {
+                                items = filtered;
+                            }
                         }
-                    }
-                    // When several results come back, ask the AI to pick the
-                    // actual song (not a sports clip / compilation) so the
-                    // first result is the one we download by default.
-                    if items.len() > 1 {
-                        if let Some(account) = self.active_ai_account() {
-                            if let Some(kind) = ProviderKind::from_slug(&account.kind) {
-                                let candidates: Vec<(String, String)> =
-                                    items.iter().map(|(url, title)| (title.clone(), url.clone())).collect();
+                        // When several results come back, ask the AI to pick the
+                        // actual song (not a sports clip / compilation) so the
+                        // first result is the one we download by default.
+                        if items.len() > 1 {
+                            if let Some((kind, account)) = ai_account {
+                                let candidates: Vec<(String, String)> = items
+                                    .iter()
+                                    .map(|(url, title)| (title.clone(), url.clone()))
+                                    .collect();
                                 if let Ok((url, _usage, _model)) =
-                                    providers::pick_song(kind, &account, &step.query, &candidates)
+                                    providers::pick_song(kind, &account, &query, &candidates)
                                 {
                                     if let Some(pos) = items.iter().position(|(u, _)| *u == url) {
                                         if pos != 0 {
@@ -3083,10 +3474,19 @@ impl MuserApp {
                                 }
                             }
                         }
-                    }
-                    let count = items.len();
-                    Self::remember_agent_items(&mut context, step, items);
-                    results.push(format!("YouTube에서 '{}' 검색: {}개", step.query, count));
+                        let _ = tx.send(WorkerMessage::AgentSearchDone {
+                            id,
+                            step: step_owned,
+                            query,
+                            items,
+                            remaining,
+                            context,
+                            results,
+                            has_async,
+                            radio_was_on,
+                        });
+                    });
+                    return;
                 }
                 providers::AgentStepKind::NowPlaying => {
                     results.push(self.now_playing_text());
@@ -3100,10 +3500,29 @@ impl MuserApp {
                     } else {
                         music::DEFAULT_DURATION
                     };
-                    results.push(format!(
-                        "🎵 AI 음악을 생성합니다... (약 {:.0}초, 다운로드 폴더에 저장)",
-                        seconds
-                    ));
+                    if step.continuous {
+                        self.continuous_music_spec = Some(step.clone());
+                        self.continuous_music_count = 1;
+                    } else {
+                        self.continuous_music_spec = None;
+                        self.continuous_music_count = 0;
+                    }
+                    if step.continuous {
+                        results.push(format!(
+                            "🎵 AI 음악을 생성합니다... (곡 길이 약 {:.0}초, 연속 생성 ON · 다음 곡도 자동 생성·예약)",
+                            seconds
+                        ));
+                    } else if step.queue_next && !self.player.current_path().is_empty() {
+                        results.push(format!(
+                            "🎵 AI 음악을 생성합니다... (곡 길이 약 {:.0}초, 현재 곡 유지 · 끝나면 다음 곡으로 재생)",
+                            seconds
+                        ));
+                    } else {
+                        results.push(format!(
+                            "🎵 AI 음악을 생성합니다... (곡 길이 약 {:.0}초, 다운로드 폴더에 저장)",
+                            seconds
+                        ));
+                    }
                     self.start_music_generation(step);
                     has_async = true;
                 }
@@ -3163,13 +3582,13 @@ impl MuserApp {
         }
 
         if !results.is_empty() {
-            self.ai_tab
-                .messages
-                .push(ChatMessage::assistant(results.join("\n")));
+            self.push_or_append_turn_assistant(&results.join("\n"));
         }
         if !has_async {
             self.ai_tab.busy = false;
+            self.ai_tab.live_thinking.clear();
             self.ai_tab.status = "완료".into();
+            self.ai_tab.turn_msg_idx = None;
         }
     }
 
@@ -3485,9 +3904,19 @@ impl MuserApp {
     /// case streaming mode must not take over.
     fn explicit_download_requested(&self) -> bool {
         let prompt = self.ai_tab.last_prompt.to_lowercase();
+        if providers::precision::refuses_download(&prompt) {
+            return false;
+        }
         prompt.contains("다운")
             || prompt.contains("저장")
             || prompt.contains("소장")
+            || prompt.contains("내려받")
+            || prompt.contains("받아")
+            || prompt.contains("받고")
+            || prompt.contains("받기")
+            || prompt.contains("받으")
+            || prompt.contains("mp3")
+            || prompt.contains("mp4")
             || prompt.contains("download")
     }
 
@@ -3576,6 +4005,38 @@ impl MuserApp {
             self.up_next.push_back(path.to_string());
         }
         format!("큐에 추가: {title}")
+    }
+
+    /// Insert a track right after the currently playing song so it plays next
+    /// without interrupting what the user is listening to.
+    fn queue_next_local_track(&mut self, path: &str, title: &str) -> String {
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| track.path == path)
+            .cloned()
+            .unwrap_or_else(|| crate::library::Track {
+                id: path.to_string(),
+                path: path.to_string(),
+                file_name: title.to_string(),
+                title: title.to_string(),
+                artist: String::new(),
+                album: String::new(),
+                ext: "mp3".into(),
+                size: 0,
+                modified_at: 0,
+            });
+        self.player_tab.queue.retain(|t| t.path != path);
+        let current = self.player.current_path();
+        if let Some(pos) = self.player_tab.queue.iter().position(|t| t.path == current) {
+            let insert_at = (pos + 1).min(self.player_tab.queue.len());
+            self.player_tab.queue.insert(insert_at, track);
+        } else {
+            self.player_tab.queue.push(track);
+        }
+        self.up_next.retain(|p| p != path);
+        self.up_next.push_front(path.to_string());
+        format!("⏭ 다음 곡 예약: {title} (현재 곡이 끝나면 재생)")
     }
 
     /// A short description of the library (used by the assistant).
@@ -3803,6 +4264,12 @@ impl MuserApp {
         }
         if !current.is_empty() {
             self.remember_play(&current);
+            // Started some other way than by its reservation: do not play it twice.
+            let reserved = self.up_next.len();
+            self.up_next.retain(|path| path != &current);
+            if self.up_next.len() != reserved {
+                self.maybe_schedule_continuous_music(false);
+            }
             if !current.starts_with("http") {
                 *self.player_tab.play_counts.entry(current).or_insert(0) += 1;
             }
@@ -4415,9 +4882,51 @@ impl MuserApp {
     }
 }
 
+/// Push a live progress step, updating the last line in-place when it belongs
+/// to the same progress stage (e.g. "ComfyUI에서 음악 생성 중... (5초)" -> "(10초)").
+fn push_live_thinking(steps: &mut Vec<String>, line: String) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let stage = progress_stage_prefix(trimmed);
+    if let Some(last) = steps.last_mut() {
+        if last == trimmed {
+            return;
+        }
+        if !stage.is_empty() && progress_stage_prefix(last) == stage {
+            *last = trimmed.to_string();
+            return;
+        }
+    }
+    steps.push(trimmed.to_string());
+    if steps.len() > 8 {
+        let drop = steps.len() - 8;
+        steps.drain(0..drop);
+    }
+}
+
+/// Extract the stage prefix from lines ending with an elapsed/progress suffix
+/// such as " (0초)", " (72초)", or " (45%)".
+fn progress_stage_prefix(line: &str) -> &str {
+    if let Some(idx) = line.rfind(" (") {
+        let suffix = &line[idx + 2..];
+        if let Some(inner) = suffix.strip_suffix(')') {
+            let looks_like_counter = inner
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '초' | '%' | '/' | ' '))
+                && inner.chars().any(|c| c.is_ascii_digit());
+            if looks_like_counter {
+                return line[..idx].trim_end();
+            }
+        }
+    }
+    ""
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{blocked_recent_paths, remember_recent_play};
+    use super::{blocked_recent_paths, progress_stage_prefix, push_live_thinking, remember_recent_play};
     use super::{
         context_item, empty_play_title, find_local_or_downloading, match_library_track,
         pick_best_match, prepare_similar_radio, EmptyPlay, Resolved,
@@ -4433,6 +4942,38 @@ mod tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn junk_words_inside_other_words_do_not_count() {
+        assert_eq!(super::junk_penalty("sky full of stars", "stars"), 0);
+        assert_eq!(super::junk_penalty("olive - discover", "olive"), 0);
+        assert!(super::junk_penalty("밤편지 (ky 노래방)", "밤편지") > 0);
+        assert!(super::junk_penalty("밤편지 cover by a", "밤편지") > 0);
+        assert_eq!(super::junk_penalty("밤편지 cover by a", "밤편지 cover"), 0);
+    }
+
+    #[test]
+    fn live_thinking_updates_same_progress_stage_in_place() {
+        let mut steps = Vec::new();
+        push_live_thinking(&mut steps, "ComfyUI에서 음악 생성 중... (0초)".into());
+        push_live_thinking(&mut steps, "ComfyUI에서 음악 생성 중... (5초)".into());
+        push_live_thinking(&mut steps, "ComfyUI에서 음악 생성 중... (72초)".into());
+        assert_eq!(steps, vec!["ComfyUI에서 음악 생성 중... (72초)"]);
+
+        push_live_thinking(&mut steps, "ComfyUI에서 오디오를 내려받는 중...".into());
+        assert_eq!(
+            steps,
+            vec![
+                "ComfyUI에서 음악 생성 중... (72초)",
+                "ComfyUI에서 오디오를 내려받는 중...",
+            ]
+        );
+        assert_eq!(
+            progress_stage_prefix("ComfyUI에서 음악 생성 중... (12초)"),
+            "ComfyUI에서 음악 생성 중..."
+        );
+        assert_eq!(progress_stage_prefix("요청 의도 분석 중…"), "");
     }
 
     #[test]
@@ -5455,13 +5996,21 @@ impl eframe::App for MuserApp {
 
         // Auto DJ: when the track ends the assistant picks the next one.
         if self.player.take_finished() {
-            if self.music_cancel.is_some() {
+            if let Some(next_path) = self.up_next.pop_front() {
+                if let Ok(()) = self.player.play_file(&next_path) {
+                    self.remember_play(&next_path);
+                } else {
+                    self.on_song_finished();
+                }
+            } else if self.music_cancel.is_some() {
                 // An AI song is being generated: let it finish first.
             } else if self.player_tab.auto_dj {
                 self.start_auto_dj();
             } else {
                 self.on_song_finished();
             }
+            let autoplay = !self.player_tab.auto_dj && !self.player.is_playing();
+            self.maybe_schedule_continuous_music(autoplay);
         }
 
         // Watchdog: a request that never answers must not block the app.
@@ -5780,6 +6329,73 @@ impl eframe::App for MuserApp {
                 let current_path = self.player.current_path().to_string();
                 let streaming = self.player.is_stream();
                 let skipped_ads = self.player.skipped_ads();
+                let is_playing = self.player.is_playing();
+                let position = self.player.position();
+                let duration = self.player.duration();
+                let current_lyrics = self
+                    .ai_tab
+                    .lyrics_by_path
+                    .get(&current_path)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut next_up: Vec<(String, String)> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                if !current_path.is_empty() {
+                    seen.insert(current_path.clone());
+                }
+                let title_for_path = |p: &str| -> String {
+                    self.tracks
+                        .iter()
+                        .find(|t| t.path == p)
+                        .or_else(|| self.player_tab.queue.iter().find(|t| t.path == p))
+                        .map(|t| {
+                            if !t.title.trim().is_empty() {
+                                t.title.clone()
+                            } else {
+                                t.file_name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(p)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(p)
+                                .to_string()
+                        })
+                };
+                for p in &self.up_next {
+                    if seen.insert(p.clone()) {
+                        next_up.push((p.clone(), title_for_path(p)));
+                    }
+                }
+                if let Some(cur_pos) = self
+                    .player_tab
+                    .queue
+                    .iter()
+                    .position(|t| t.path == current_path)
+                {
+                    for t in self.player_tab.queue.iter().skip(cur_pos + 1) {
+                        if seen.insert(t.path.clone()) {
+                            let label = if !t.title.trim().is_empty() {
+                                t.title.clone()
+                            } else {
+                                t.file_name.clone()
+                            };
+                            next_up.push((t.path.clone(), label));
+                        }
+                    }
+                } else {
+                    for t in &self.player_tab.queue {
+                        if seen.insert(t.path.clone()) {
+                            let label = if !t.title.trim().is_empty() {
+                                t.title.clone()
+                            } else {
+                                t.file_name.clone()
+                            };
+                            next_up.push((t.path.clone(), label));
+                        }
+                    }
+                }
                 let mut view = AiTabView {
                     state: &mut self.ai_tab,
                     accounts,
@@ -5793,6 +6409,11 @@ impl eframe::App for MuserApp {
                     skipped_ads,
                     thumbnail_bytes: &self.thumbnail_bytes,
                     thumbnail_textures: &mut self.thumbnail_textures,
+                    is_playing,
+                    position,
+                    duration,
+                    next_up,
+                    current_lyrics,
                 };
                 let account_before = view.state.selected_account.clone();
                 let actions = view.show(ui);
@@ -5805,6 +6426,19 @@ impl eframe::App for MuserApp {
                         AiAction::Send(prompt) => self.start_ai_request(&prompt),
                         AiAction::ApplyTidy => self.apply_library_plan(),
                         AiAction::Cancel => self.cancel_ai_request(),
+                        AiAction::PlayNow(path) => {
+                            if let Ok(()) = self.player.play_file(&path) {
+                                self.remember_play(&path);
+                            }
+                        }
+                        AiAction::RemoveFromQueue(path) => {
+                            self.up_next.retain(|p| p != &path);
+                            self.player_tab.queue.retain(|t| t.path != path);
+                        }
+                        AiAction::PrevTrack => self.step_queue(false),
+                        AiAction::TogglePlay => self.player.toggle(),
+                        AiAction::NextTrack => self.step_queue(true),
+                        AiAction::Seek(pos) => self.player.seek(pos),
                         AiAction::CopyChat => {
                             let mut out = String::new();
                             for msg in &self.ai_tab.messages {
@@ -5827,6 +6461,7 @@ impl eframe::App for MuserApp {
                             self.ai_tab.messages.clear();
                             self.ai_tab.pending_tidy.clear();
                             self.ai_tab.status.clear();
+                            self.ai_tab.turn_msg_idx = None;
                             self.save();
                         }
                         AiAction::RefreshUsage => {
