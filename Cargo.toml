@@ -1,6 +1,6 @@
 [package]
 name = "muser"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 license = "MIT"
 description = "muser - AI music player, YouTube streamer and downloader (Rust / egui)"
